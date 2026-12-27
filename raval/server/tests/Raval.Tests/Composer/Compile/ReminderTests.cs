@@ -1,0 +1,198 @@
+using System.Text.Json.Nodes;
+using Raval.Modules.Bpm.Model;
+using Raval.Modules.Composer.Model;
+using static Raval.Tests.Composer.Compiler.Kit;
+
+namespace Raval.Tests.Composer.Compiler;
+
+/// <summary>Messages while a step waits to be done and the levels of its being late (docs/spec/COMPOSER.md §3.4), in the engine's shapes and in the preview's words.</summary>
+public class ReminderTests
+{
+    private static PlanStep Step(string? due, params PlanReminder[] reminders) => new()
+    {
+        Id = "s1", Name = "بررسی", Kind = StepKinds.Task, Actor = Person("احمدی"), Due = due, Reminders = [.. reminders],
+    };
+
+    private static PlanReminder At(string at, PlanActor? to = null, string? every = null) => new() { At = at, To = to, Every = every };
+
+    private static async Task<(Composition Made, FlowNode Node, List<string> Late)> Made(PlanStep step, params PlanField[] fields)
+    {
+        var c = await Compile(Plan("خرید", [step], fields.Length > 0 ? fields : [Field("شرح")]));
+        return (c, Model(c).Node("Activity_s1"), Kit.Step(c, "s1").Late);
+    }
+
+    private static string? Text(JsonNode? node, string key) => node?[key]?.ToString();
+
+    [Fact]
+    public async Task Before_the_deadline_whoever_has_it_is_warned_then()
+    {
+        var (c, node, late) = await Made(Step("P5D", At("[مهلت] - P1D")));
+        Clean(c);
+        Assert.Equal(("P5D", "P1D"), (Text(node.Obj("due"), "duration"), Text(node.Obj("due"), "warnBefore")));
+        // (the engine says that the deadline comes near by itself: nothing goes twice)
+        Assert.Null(node.Arr("reminders"));
+        Assert.Null(node.Arr("escalations"));
+        Assert.Equal(["۱ روز کاری پیش از پایان مهلت به انجام‌دهنده یادآوری می‌شود"], late);
+    }
+
+    [Fact]
+    public async Task Before_the_deadline_somebody_else_is_told()
+    {
+        var (c, node, late) = await Made(Step("P5D", At("[مهلت] - P2D", Role("کارشناس اعتبارات"))));
+        Clean(c);
+        Assert.Equal("P2D", Text(node.Obj("due"), "warnBefore"));
+        var level = Assert.Single(node.Arr("escalations")!);
+        Assert.Equal(("goal", "notify", "candidates"), (Text(level, "on"), Text(level, "action"), Text(level!["to"], "rule")));
+        Assert.Equal(["۲ روز کاری پیش از پایان مهلت به «کارشناس اعتبارات» خبر داده می‌شود"], late);
+    }
+
+    [Fact]
+    public async Task Twice_before_the_deadline_the_other_counts_from_the_beginning()
+    {
+        var (c, node, late) = await Made(Step("P5D", At("[مهلت] - P1D"), At("[مهلت] - P3D"), At("[مهلت] - P3D", Role("کارشناس اعتبارات"))));
+        Clean(c);
+        Assert.Equal("P1D", Text(node.Obj("due"), "warnBefore"));
+        Assert.Equal(("P2D", "true"), (Text(Assert.Single(node.Arr("reminders")!), "after"), Text(node.Arr("reminders")![0], "businessTime")));
+        Assert.Equal(("start", "P2D"), (Text(Assert.Single(node.Arr("escalations")!), "on"), Text(node.Arr("escalations")![0], "after")));
+        Assert.Equal(3, late.Count);
+    }
+
+    [Fact]
+    public async Task By_a_date_a_second_one_before_it_is_told_to_be_left_out()
+    {
+        var (c, node, late) = await Made(Step("[تاریخ تحویل]", At("[مهلت] - P1D"), At("[مهلت] - P3D")), Field("تاریخ تحویل", "date", true, "start"));
+        Assert.False(c.HasErrors, Describe(c));
+        Assert.Equal("P1D", Text(node.Obj("due"), "warnBefore"));
+        Assert.Contains(c.Issues, i => i.Ref == "s1" && i.Severity == ComposerIssue.Warning && i.Message.Contains("۳ روز کاری پیش از پایان مهلت گذاشته نشد"));
+        Assert.Single(late);
+    }
+
+    [Theory]
+    // as the deadline passes, and past it: a reminder counts from the beginning of the step
+    [InlineData("P3D", "[مهلت]", "P3D")]
+    [InlineData("P3D", "[مهلت] + P2D", "P5D")]
+    [InlineData("P3D", "P2D", "P2D")]
+    [InlineData(null, "P2D", "P2D")]
+    public async Task So_long_after_it_began(string? due, string at, string after)
+    {
+        var (c, node, _) = await Made(Step(due, At(at)));
+        Assert.False(c.HasErrors, Describe(c));
+        Assert.Equal(after, Text(Assert.Single(node.Arr("reminders")!), "after"));
+        Assert.Null(Text(node.Obj("due"), "warnBefore"));
+    }
+
+    [Fact]
+    public async Task Past_a_date_whoever_has_it_is_told_by_a_level_of_their_own()
+    {
+        var (c, node, _) = await Made(Step("[تاریخ تحویل]", At("[مهلت] + P1D")), Field("تاریخ تحویل", "date", true, "start"));
+        Clean(c);
+        var level = Assert.Single(node.Arr("escalations")!);
+        Assert.Equal(("pastDeadline", "P1D", "notify", "user"), (Text(level, "on"), Text(level, "after"), Text(level, "action"), Text(level!["to"], "rule")));
+        Assert.Null(node.Arr("reminders"));
+    }
+
+    [Theory]
+    [InlineData("", "P1D", "P1D", "هر روز کاری به انجام‌دهنده یادآوری می‌شود")]
+    [InlineData("", "PT4H", "PT4H", "هر ۴ ساعت کاری به انجام‌دهنده یادآوری می‌شود")]
+    [InlineData("P2D", "P1D", "P2D", "۲ روز کاری پس از رسیدن کار، هر روز کاری به انجام‌دهنده یادآوری می‌شود")]
+    [InlineData("[مهلت]", "P1D", "P3D", "در پایان مهلت، هر روز کاری به انجام‌دهنده یادآوری می‌شود")]
+    public async Task Again_and_again_until_it_is_done(string at, string every, string after, string text)
+    {
+        var (c, node, late) = await Made(Step("P3D", At(at, every: every)));
+        Clean(c);
+        var own = Assert.Single(node.Arr("reminders")!);
+        Assert.Equal((after, every, "100"), (Text(own, "after"), Text(own, "repeat"), Text(own, "times")));
+        Assert.Equal([text], late);
+    }
+
+    [Fact]
+    public async Task The_manager_of_whoever_has_it_is_whom_the_engine_tells_where_nobody_is_named()
+    {
+        var (c, node, late) = await Made(Step("P3D", new PlanReminder { At = "[مهلت] - P1D", Manager = true }));
+        Clean(c);
+        var level = Assert.Single(node.Arr("escalations")!);
+        Assert.Equal("goal", Text(level, "on"));
+        Assert.Null(level!["to"]);
+        Assert.Equal(["۱ روز کاری پیش از پایان مهلت به مدیر انجام‌دهنده خبر داده می‌شود"], late);
+    }
+
+    [Fact]
+    public async Task First_a_reminder_then_handed_over()
+    {
+        var step = Step("P2D", At("[مهلت]"));
+        step.Escalation = new PlanEscalation { After = "P2D", Action = "reassign", To = Role("کارشناس اعتبارات") };
+        var (c, node, late) = await Made(step);
+        Clean(c);
+        Assert.Equal("P2D", Text(Assert.Single(node.Arr("reminders")!), "after"));
+        var level = Assert.Single(node.Arr("escalations")!);
+        Assert.Equal(("pastDeadline", "P2D", "reassign"), (Text(level, "on"), Text(level, "after"), Text(level, "action")));
+        Assert.Equal(["اگر ۲ روز کاری از مهلت گذشت، به «کارشناس اعتبارات» سپرده می‌شود", "در پایان مهلت به انجام‌دهنده یادآوری می‌شود"], late);
+    }
+
+    [Theory]
+    [InlineData(null, "[مهلت] - P1D", "مهلت ندارد")]
+    [InlineData("P3D", "[تاریخ جلسه] - P1D", "از رسیدن کار یا از پایان مهلت آن شمرده می‌شود")]
+    [InlineData("P3D", "", "گفته نشده یادآوری")]
+    public async Task What_cannot_be_sent_is_told(string? due, string at, string says)
+    {
+        var (c, node, late) = await Made(Step(due, At(at)));
+        Assert.False(c.HasErrors, Describe(c));
+        Assert.Contains(c.Issues, i => i.Ref == "s1" && i.Severity == ComposerIssue.Warning && i.Message.Contains(says));
+        Assert.Null(node.Arr("reminders"));
+        Assert.Null(node.Arr("escalations"));
+        Assert.Empty(late);
+    }
+
+    [Fact]
+    public async Task Sooner_than_the_step_begins_it_goes_at_once_and_is_told()
+    {
+        var (c, _, _) = await Made(Step("P2D", At("[مهلت] - P3D")));
+        Assert.False(c.HasErrors, Describe(c));
+        Assert.Contains(c.Issues, i => i.Ref == "s1" && i.Message.Contains("همان ابتدای کار"));
+    }
+
+    [Fact]
+    public async Task Whoever_is_not_found_is_asked_for_once_and_an_answer_is_theirs()
+    {
+        var step = Step("P5D", At("[مهلت] - P2D", Role("ناظر")), At("[مهلت]", Role("ناظر")));
+        var asked = await Compile(Plan("خرید", [step], Field("شرح")));
+        var question = Assert.Single(asked.Questions);
+        Assert.Equal("actor:s1.reminder1", question.Id);
+        var c = await Compile(Plan("خرید", [step], Field("شرح")), answers: [Answer(question.Id, "user:" + Ahmadi)]);
+        Clean(c);
+        Assert.All(Model(c).Node("Activity_s1").Arr("escalations")!, e => Assert.Equal("user", Text(e!["to"], "rule")));
+    }
+
+    // ------------------------------------------------------------------------------------------ a day of the clock
+
+    [Theory]
+    [InlineData("PT24H", "P1D", "۱ روز کاری")]
+    [InlineData("PT48H", "P2D", "۲ روز کاری")]
+    [InlineData("PT36H", "P1DT4H", "۱ روز و ۴ ساعت کاری")]
+    public async Task A_day_and_a_night_are_one_working_day(string said, string due, string text)
+    {
+        var (c, node, _) = await Made(Step(said));
+        Clean(c);
+        Assert.Equal(due, Text(node.Obj("due"), "duration"));
+        Assert.Equal(text, Kit.Step(c, "s1").Due);
+        Assert.Contains(c.Issues, i => i.Ref == "s1" && i.Severity == ComposerIssue.Info && i.Message.Contains(text));
+    }
+
+    [Theory]
+    [InlineData("PT4H")]
+    [InlineData("PT8H")]
+    [InlineData("P2D")]
+    public async Task Hours_of_one_day_stay_working_hours(string said)
+    {
+        var (c, node, _) = await Made(Step(said));
+        Clean(c);
+        Assert.Equal(said, Text(node.Obj("due"), "duration"));
+    }
+
+    [Fact]
+    public async Task What_a_case_waits_for_counts_by_the_clock()
+    {
+        var c = await Compile(Plan("خرید", [new PlanStep { Id = "w", Name = "انتظار", Kind = StepKinds.Wait, Wait = "PT48H" }, Step(null)], Field("شرح")));
+        Assert.Equal("PT48H", Model(c).Node("Event_w").Event!.Timer!.Value);
+    }
+}

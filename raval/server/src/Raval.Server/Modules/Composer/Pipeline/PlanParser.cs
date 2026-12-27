@@ -47,7 +47,7 @@ public static partial class PlanParser
     public static readonly string[] Picks = ["claim", "roundRobin", "leastLoaded"];
     public static readonly string[] Channels = ["inbox", "email", "sms"];
     public static readonly string[] OperationTypes = ["record", "decision", "inquiry"];
-    public static readonly string[] EscalationActions = ["remind", "reassign", "notify"];
+    public static readonly string[] EscalationActions = ["remind", "reassign", "notify", "end", "continue"];
 
     // ================================================================== structure
 
@@ -70,7 +70,7 @@ public static partial class PlanParser
         {
             result.Name = Short(Str(root["name"]) ?? Str(root["title"]), NameLength);
             result.Summary = Short(Str(root["summary"]) ?? Str(root["description"]), TextLength);
-            result.CaseDue = Duration(Str(root["caseDue"]) ?? Str(root["due"]));
+            result.CaseDue = When(Str(root["caseDue"]) ?? Str(root["due"]));
             steps = root["steps"] as JsonArray ?? root["nodes"] as JsonArray ?? root["tasks"] as JsonArray;
         }
         else if (json is JsonArray list) steps = list;
@@ -100,7 +100,7 @@ public static partial class PlanParser
         if (result.Steps is not [{ Kind: StepKinds.Task, Actor.Kind: ActorKinds.Initiator, OnlyIf: null, Branches.Count: 0 } first, _, ..]) return;
         result.Steps.RemoveAt(0);
         foreach (var s in Flatten(result.Steps))
-            foreach (var a in new[] { s.Actor, s.Notice?.To, s.Escalation?.To })
+            foreach (var a in s.Everybody())
                 if (a is { Kind: ActorKinds.SameAs } && string.Equals(a.Step, first.Id, StringComparison.OrdinalIgnoreCase))
                 {
                     a.Kind = ActorKinds.Initiator;
@@ -316,11 +316,11 @@ public static partial class PlanParser
             Actor = Actor(o["actor"] ?? o["assignee"] ?? o["who"]),
             Fills = Labels(o["fills"] ?? o["fields"] ?? o["inputs"], MaxFills),
             Hides = Labels(o["hides"], MaxFills),
-            Due = Duration(Str(o["due"]) ?? Str(o["deadline"])),
+            Due = When(Str(o["due"]) ?? Str(o["deadline"])),
             OnReject = Pick(Str(o["onReject"]), RejectActions),
             OnlyIf = Condition(o["onlyIf"] ?? o["condition"], nested: false),
             Outcomes = Labels(o["outcomes"], MaxOutcomes).Where(x => OutcomeKey(x) is null).ToList(),
-            Wait = Duration(Str(o["wait"]) ?? Str(o["duration"])),
+            Wait = When(Str(o["wait"]) ?? Str(o["duration"])),
         };
         var notice = o["notice"] as JsonObject;
         if (notice is not null || kind == StepKinds.Notify)
@@ -344,8 +344,12 @@ public static partial class PlanParser
         // «operation» for what a person does (a review, a check): a task; a record, a decision table or an inquiry stays one
         if (kind == StepKinds.Operation && step.Operation is null && step.Actor is { } doer && doer.Kind != ActorKinds.System)
             step.Kind = kind = StepKinds.Task;
-        if (o["escalation"] is JsonObject esc && Duration(Str(esc["after"])) is { } after)
-            step.Escalation = new PlanEscalation { After = after, Action = Pick(Str(esc["action"]), EscalationActions) ?? "remind", To = Actor(esc["to"]) };
+        // (without a time of its own it is for when the deadline passes)
+        if (o["escalation"] is JsonObject esc)
+        {
+            var (after, act) = (When(Str(esc["after"])), Pick(Str(esc["action"]), EscalationActions));
+            if (after is not null || act is not null && step.Due is not null) step.Escalation = new PlanEscalation { After = after ?? "", Action = act ?? "remind", To = Actor(esc["to"]) };
+        }
         step.Name = Short(Str(o["name"]) ?? Str(o["title"]), NameLength) ?? DefaultName(step, ctx.Count);
         return step;
     }
@@ -680,9 +684,7 @@ public static partial class PlanParser
     {
         foreach (var s in Flatten(steps))
         {
-            Remap(s.Actor, ids);
-            Remap(s.Notice?.To, ids);
-            Remap(s.Escalation?.To, ids);
+            foreach (var a in s.Everybody()) Remap(a, ids);
             Remap(s.OnlyIf, ids);
             foreach (var b in s.Branches) Remap(b.When, ids);
         }
@@ -731,9 +733,7 @@ public static partial class PlanParser
             }
             foreach (var s in Flatten(part.Steps))
             {
-                if (s.Actor is { } a) a.Step = To(a.Step);
-                if (s.Notice?.To is { } r) r.Step = To(r.Step);
-                if (s.Escalation?.To is { } e) e.Step = To(e.Step);
+                foreach (var a in s.Everybody()) a.Step = To(a.Step);
                 s.RejectTo = To(s.RejectTo);
                 Condition(s.OnlyIf);
                 foreach (var b in s.Branches) Condition(b.When);
@@ -746,7 +746,7 @@ public static partial class PlanParser
     }
 
     /// <summary>What the agents' JSON has no place for, kept in a plan a model revised: others who may do a step instead, whose manager does it,
-    /// and the named step a refusal goes back to — of the steps it left as they were.</summary>
+    /// who is reminded while it waits, and the named step a refusal goes back to — of the steps it left as they were.</summary>
     public static void Keep(IEnumerable<PlanStep> before, IReadOnlyList<PlanStep> now)
     {
         var steps = Flatten(now).GroupBy(s => s.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
@@ -759,6 +759,7 @@ public static partial class PlanParser
                 if (old?.Or is { Count: > 0 } or && one is { Or: null } && one.Kind == old.Kind && ComposerText.Norm(one.Name ?? one.Text) == ComposerText.Norm(old.Name ?? old.Text)) one.Or = or;
             }
             if (was.RejectTo is { } back && step is { OnReject: "previous", RejectTo: null } && steps.ContainsKey(back)) step.RejectTo = back;
+            if (step.Reminders.Count == 0) step.Reminders = was.Reminders;
         }
     }
 
@@ -1128,9 +1129,10 @@ public static partial class PlanParser
         {
             var node = (JsonObject)ComposerJson.ToNode(s)!;
             node.Remove("form");
+            node.Remove("reminders");
             Private(node);
             foreach (var b in node["branches"] as JsonArray ?? [])
-                foreach (var bs in (b?["steps"] as JsonArray ?? []).OfType<JsonObject>()) { bs.Remove("form"); bs.Remove("branches"); }
+                foreach (var bs in (b?["steps"] as JsonArray ?? []).OfType<JsonObject>()) { bs.Remove("form"); bs.Remove("branches"); bs.Remove("reminders"); }
             steps.Add(Prune(node));
         }
         o["steps"] = steps;
@@ -1273,6 +1275,20 @@ public static partial class PlanParser
     [GeneratedRegex(@"(?<n>(?<!\d)\d+(?:[.,]\d+)?|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|بیست|سی)\s*(?<u>روز|ساعت|هفته|ماه|دقیقه|سال|days?|hours?|weeks?|months?|minutes?|years?)",
         RegexOptions.IgnoreCase)]
     private static partial Regex DurationWords();
+
+    /// <summary>
+    /// A deadline, or what is waited for: a length of time (<see cref="Duration"/>), or a day the case knows as the plan writes it (<see cref="PlanMoment"/>: «[تاریخ سفر] - P3D»،
+    /// also with the length in words).
+    /// </summary>
+    public static string? When(string? text)
+    {
+        if (PlanMoment.Of(text) is { } day) return (day.Shift is null || !IsoDuration.TryParse(day.Shift, out var by) || !by.IsZero ? day : day with { Shift = null, Before = false }).ToString();
+        return text is not null && text.Contains('[') && Shifted().Match(PersianText.ToLatinDigits(text)) is { Success: true } m && Duration(m.Groups["d"].Value) is { } length && IsoDuration.TryParse(length, out _)
+            ? new PlanMoment(m.Groups["l"].Value.Trim(), length, m.Groups["s"].Value != "+").ToString() : Duration(text);
+    }
+
+    [GeneratedRegex(@"^\s*\[(?<l>[^\[\]]{1,200})\]\s*(?<s>[+\-−–])\s*(?<d>[^\[\]]{1,60})$")]
+    private static partial Regex Shifted();
 
     /// <summary>
     /// A duration as ISO 8601 (P2D, PT4H): an ISO duration as written, or Persian/English words («۲ روز کاری», «سه

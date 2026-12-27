@@ -53,6 +53,7 @@ internal static class PlanLines
         if (s.OnlyIf is { } on) parts.Add("if " + Condition(on));
         if (s.OnReject is { } back) parts.Add("reject " + (s.RejectTo is { } where ? "to " + where : back));
         if (s.Escalation is { } late) parts.Add($"late {late.After} {late.Action}{(late.To is { } to ? " " + Who(to) : "")}");
+        foreach (var r in s.Reminders) parts.Add(string.Join(" ", new[] { "remind", r.At, r.Every is { } every ? "every " + every : "", r.Manager ? "to manager" : r.To is { } whom ? "to " + Who(whom) : "" }.Where(x => x.Length > 0)));
         return string.Join(" ", parts);
     }
 

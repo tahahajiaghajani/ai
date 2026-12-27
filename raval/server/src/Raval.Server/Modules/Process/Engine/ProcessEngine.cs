@@ -892,7 +892,7 @@ public sealed partial class ProcessEngine(
     /// <summary>
     /// An escalation level fires: it notifies its target, or hands the task to it — the target is an assignment rule like a
     /// task's (a person, a role in a unit, a unit's head, a group, an expression …; by default the manager of whoever holds
-    /// the task, or of the initiator). A person away is replaced by their deputy; a queue target (several holders of a role,
+    /// the task, or of the initiator; with «queueManager» of a queued one the manager its people share). A person away is replaced by their deputy; a queue target (several holders of a role,
     /// a group, a unit) is notified as its members (at most ProcessSettings.LivePushLimit) and takes the task as its shared
     /// queue. Each firing is recorded under the level's label in the case history and the audit log, with whom it reached
     /// or why it reached nobody; a level with «repeat» plans its next round (a later round of a reassignment only notifies).
@@ -912,7 +912,7 @@ public sealed partial class ProcessEngine(
         var to = e["to"] as JsonObject;
         if (to?["rule"].S() is null or "assigneeManager")
         {
-            var holder = task.AssigneeId ?? inst.Row.InitiatorId;
+            var holder = task.AssigneeId ?? (e["queueManager"].B() ? await OneOfTheQueue(run, task, ct) : null) ?? inst.Row.InitiatorId;
             if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m)
             {
                 // the manager who is a person the step is about is passed over for the manager above them, climbing while it is
@@ -1034,6 +1034,20 @@ public sealed partial class ProcessEngine(
             await Enqueue(run.Tx, "bpm.sla", new { taskId = task.Id, kind = "escalate", index, round = round + 1 },
                 cal.Add(run.Now, repeat, EngineRun.BusinessTime(task, "escalations", index)), $"bpm:sla:{task.Id}:esc{index}r{round + 1}", ct);
         }
+    }
+
+    /// <summary>
+    /// Whose manager «the holder's manager» is for a level with «queueManager» while a task is still in its queue: one of the people it waits for whose
+    /// manager more than half of them share — not whoever started the case, whose manager has nothing to do with their being late. Null when they are
+    /// of different managers.
+    /// </summary>
+    private static async Task<Guid?> OneOfTheQueue(EngineRun run, TaskRow task, CancellationToken ct)
+    {
+        var people = (await run.NoticeHolders(task)).Take(20).ToList();
+        var under = new List<(Guid Person, Guid Manager)>();
+        foreach (var person in people)
+            if (await AssignmentResolver.ManagerOf(run.Tx, person, ct) is { } manager) under.Add((person, manager));
+        return under.GroupBy(x => x.Manager).FirstOrDefault(g => g.Count() * 2 > people.Count)?.First().Person;
     }
 
     /// <summary>A person's name whatever their status (the person a clearance is about may have left).</summary>

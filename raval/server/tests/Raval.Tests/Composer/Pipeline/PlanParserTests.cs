@@ -184,6 +184,60 @@ public class PlanParserTests
         Assert.Null(other.Steps[1].RejectTo);
     }
 
+    /// <summary>A deadline, a wait and the time of the whole case are a length of time or a day the case knows, however a model writes them.</summary>
+    [Theory]
+    [InlineData("P3D", "P3D")]
+    [InlineData("۳ روز کاری", "P3D")]
+    [InlineData("[تاریخ تحویل]", "[تاریخ تحویل]")]
+    [InlineData(" [ تاریخ سفر ] - p3d", "[تاریخ سفر] - P3D")]
+    [InlineData("[تاریخ سفر] – ۳ روز", "[تاریخ سفر] - P3D")]
+    [InlineData("[تاریخ سفر] + یک هفته", "[تاریخ سفر] + P1W")]
+    [InlineData("[تاریخ سفر] - P0D", "[تاریخ سفر]")]
+    // (what is none of them stays as it is written, for the compiler to say so)
+    [InlineData("تا تاریخ تحویل", "تا تاریخ تحویل")]
+    public void A_time_is_a_length_or_a_day_the_case_knows(string written, string read)
+    {
+        var r = Parse(new JsonObject
+        {
+            ["caseDue"] = written,
+            ["steps"] = new JsonArray(
+                new JsonObject { ["id"] = "s1", ["name"] = "خرید", ["kind"] = "task", ["actor"] = new JsonObject { ["text"] = "مدیر مالی", ["kind"] = "role" }, ["due"] = written },
+                new JsonObject { ["id"] = "s2", ["name"] = "انتظار", ["kind"] = "wait", ["wait"] = written }),
+        }.ToJsonString());
+        Assert.Equal((read, read, read), (r.CaseDue, r.Steps[0].Due, r.Steps[1].Wait));
+        Assert.Equal(read, new ComposerPlan { Steps = { r.Steps[0] } } is var plan ? PlanParser.StructureJson(plan)["steps"]![0]!["due"]!.GetValue<string>() : null);
+    }
+
+    [Theory]
+    [InlineData("""{"action":"end"}""", "P2D", "end", "")]
+    [InlineData("""{"after":"","action":"continue"}""", "P2D", "continue", "")]
+    [InlineData("""{"after":"P1D","action":"reassign"}""", null, "reassign", "P1D")]
+    [InlineData("""{"after":"P1D"}""", "P2D", "remind", "P1D")]
+    // neither a deadline nor a time: nothing can come of it
+    [InlineData("""{"action":"notify"}""", null, null, null)]
+    [InlineData("""{"after":""}""", "P2D", null, null)]
+    public void What_comes_of_a_late_step_is_as_the_deadline_passes_where_no_time_is_said(string escalation, string? due, string? action, string? after)
+    {
+        var step = new JsonObject { ["id"] = "s1", ["name"] = "خرید", ["kind"] = "task", ["escalation"] = JsonNode.Parse(escalation) };
+        if (due is not null) step["due"] = due;
+        var late = Assert.Single(Parse(new JsonObject { ["steps"] = new JsonArray(step) }.ToJsonString()).Steps).Escalation;
+        Assert.Equal((action, after), (late?.Action, late?.After));
+    }
+
+    /// <summary>Who is reminded while a step waits: the agents' JSON has no place for it, and it stays with the step a model leaves.</summary>
+    [Fact]
+    public void Reminders_are_kept_for_the_steps_a_model_leaves()
+    {
+        PlanStep Step(string id) => new() { Id = id, Name = id, Kind = StepKinds.Task, Due = "P5D" };
+        var before = new ComposerPlan { Steps = { Step("s1"), Step("s2") } };
+        before.Steps[0].Reminders.Add(new PlanReminder { At = "[مهلت] - P1D" });
+        Assert.DoesNotContain("reminders", PlanParser.StructureJson(before).ToJsonString(), StringComparison.Ordinal);
+        var now = new ComposerPlan { Steps = { Step("s1"), Step("s3") } };
+        PlanParser.Keep(before.Steps, now.Steps);
+        Assert.Equal("[مهلت] - P1D", Assert.Single(now.Steps[0].Reminders).At);
+        Assert.Empty(now.Steps[1].Reminders);
+    }
+
     /// <summary>What only a condition names is entered at the start, in a type it can be compared in.</summary>
     [Theory]
     [InlineData("میانگین نمره", ConditionOps.Lt, "۳", "number")]

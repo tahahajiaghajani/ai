@@ -279,7 +279,11 @@ function StepsTable({ preview }: { preview: Composition }) {
             );
           },
         },
-        { title: "مهلت", width: 110, render: (_, s) => s.due ?? <span className="muted">—</span> },
+        {
+          title: "مهلت", width: 190, render: (_, s) => s.due || s.late?.length ? (
+            <span>{s.due}{s.late?.map((x) => <div key={x} className="muted" style={{ fontSize: 12 }}>{x}</div>)}</span>
+          ) : <span className="muted">—</span>,
+        },
         { title: "شرط", width: 200, render: (_, s) => s.condition ?? <span className="muted">—</span> },
       ]}
     />

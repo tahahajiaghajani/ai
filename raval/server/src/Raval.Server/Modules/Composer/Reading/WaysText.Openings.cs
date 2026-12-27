@@ -103,8 +103,11 @@ internal sealed partial class WaysText
         On("را? برای/به {app} پس می? فرستد/میفرستد/بفرستد/فرسته/میفرسته/بفرسته/دهد/میدهد/بدهد/ده/میده/بده", m => $"را به {m["app"]} برمی‌گرداند"),
         // «سالم بودن آن را ثبت می‌کند»: whether it is so
         On("{s} بودن/نبودن ان/انها/ان_ها را ثبت/وارد/مشخص/اعلام/تعیین <do>", m => m.Words("s").Count() == 1 && (Lexicon.State(m.Word("s")) || m.Word("s") is "موجود") ? $"مشخص می‌کند که {m["s"]} است یا نه" : null),
-        // «اگر تا سه روز انجام نشد به مدیر مالی اطلاع داده شود و اگر تا پنج روز انجام نشد به مدیر امور شعب»: a step has one thing to do past its deadline
-        On("و <if> تا/ظرف/طی {dur} {x}? انجام/پاسخ/تایید/اقدام/جواب {y}? نشد/نکرد/نداد/نشود/نکند/ندهد/نشده_بود ،? به {who2} {z$}?", m => m.Words("x").Count() <= 3 && m.Words("y").Count() <= 2 && m.Words("z").Count() <= 6 ? Second(m) : null),
+        // «تا وقتی تأیید نکرده هر روز به او یادآوری شود»: again and again, until it is done
+        On("^ تا/مادامی وقتی/زمانی/موقعی/هنگامی? که? {x}? نکرده/نداده/نشده/نکند/ندهد/نشود/نکرد/نداد/نشد است? ،? {rest$}", m => m.Words("x").Count() <= 6 && m.Holds("rest", "یاداوری", "هشدار", "تذکر") && m.Holds("rest", "هر", "روزانه", "روزی", "مرتب", "مرتبا", "مدام", "هفتگی") ? m["rest"] : null),
+        // «اگر تا سه روز انجام نشد به مدیر مالی اطلاع داده شود و اگر تا پنج روز انجام نشد به مدیر امور شعب»: the same is done for them
+        On("به {who} {v} و <if> تا/ظرف/طی {dur} {x}? انجام/پاسخ/تایید/اقدام/جواب نشد/نکرد/نداد/نشود/نکند/ندهد/نشده_بود ،? به {who2} $", m => m.Words("v").ToList() is { Count: >= 2 and <= 4 } v && (Lexicon.Inform.Contains(v[0]) || v[0] is "ارجاع" or "هشدار" or "یاداوری" or "خبر" or "سپرده" or "واگذار") && m.Words("x").Count() <= 3
+            ? $"به {m["who"]} {m["v"]} و اگر تا {m["dur"]} {m["x"]} انجام نشد به {m["who2"]} {m["v"]}" : null),
         // «مدیر مالی بررسی می‌کند و اگر موافق بود تأیید می‌کند وگرنه دلیلش را می‌نویسد»، «اگر موافقت کرد تأیید و در غیر این صورت رد می‌کند»: that is what approving is, and what comes of a refusal
         .. from look in new[] { "", "{z} <do> ،? و ", "{z} <do> . ", "{s}? می? بیند/میبیند/ببیند/ببینه/میبینه/خواند/میخواند/بخواند/میخونه/بخونه ،? و " }
            from agrees in new[] { "{x} بداند/بدونه/دانست/ببیند/ببینه/دید/تشخیص_دهد/تشخیص_بدهد/تشخیص_داد/بود/باشد/باشه", "موافقت/قبول <did>", "موافقت/رضایت داشت/داشته_باشد/داشته_باشه/دارد/داره" }
@@ -148,11 +151,17 @@ internal sealed partial class WaysText
     {
         if (m.Holds("to", "اگر", "وگرنه")) return null;
         var w = m.Words("to").ToList();
+        // («… وگرنه درخواست خودکار رد می‌شود»، «… به مرحله بعد می‌رود»: what the case does then)
+        if (Itself(w)) return m["to"];
         if (w.Count > 3 && !w.Any(x => Lexicon.Inform.Contains(x) || Lexicon.Remind.Contains(x) || x is "گزارش" or "هشدار" or "تذکر") && w[0] is "کار" or "پرونده" or "درخواست" or "موضوع" && w[1] is "به" or "برای" or "پیش" or "نزد" && w[^1] is "رود" or "میرود" or "برود" or "بره" or "میره" or "شود" or "میشود" or "بشود" or "یابد"
             && m.Lead("to", x => x is "رود" or "میرود" or "برود" or "بره" or "میره" or "می" or "شود" or "میشود" or "بشود" or "سپرده" or "داده" or "منتقل" or "ارجاع" or "واگذار" or "محول" or "انتقال" or "یابد" or "ارسال" or "فرستاده") is { Length: > 0 } whom && whom.IndexOf(' ') is > 0 and var space)
             return $"{whom[(space + 1)..].Trim()} ارجاع می‌شود";
-        return w.Count <= 16 && w.Any(x => Lexicon.Inform.Contains(x) || Lexicon.Remind.Contains(x) || x is "ارجاع" or "هشدار" or "تذکر" or "گزارش") ? m["to"] : null;
+        return w.Count <= (w.Any(x => x is "دیگر" or "دیگه" or "بعد" or "پس") ? 30 : 16) && w.Any(x => Lexicon.Inform.Contains(x) || Lexicon.Remind.Contains(x) || x is "ارجاع" or "هشدار" or "تذکر" or "گزارش") ? m["to"] : null;
     }
+
+    /// <summary>What a case does with nobody: it is refused, called off, or goes on.</summary>
+    private static bool Itself(List<string> w) => w.Count is >= 2 and <= 12 && w[^1] is "شود" or "میشود" or "بشود" or "گردد" or "میگردد" or "شه" or "میشه" or "بشه" or "رود" or "میرود" or "برود" or "بره" or "میره" or "یابد" or "مییابد" && !w.Any(Lexicon.Negative.Contains) && !w.Contains("نمی")
+        && (w.Any(x => x is "رد" or "لغو" or "بسته" or "منتفی" or "باطل" or "مختومه" or "حذف" or "کنسل" or "منقضی") && !w.Any(x => x is "را" or "توسط") || w.Contains("بعد") && w.Any(x => x is "مرحله" or "گام") || w.Contains("ادامه") || w.Any(x => x is "تلقی" or "محسوب" or "خودکار") && w.Any(Lexicon.Approve.Contains));
 
     /// <summary>By how much something rose or fell, compared: «افزایش قیمت بیشتر از ۱۰ درصد باشد»; null where no percentage is said.</summary>
     private static string? Rose(Said m)
@@ -191,12 +200,6 @@ internal sealed partial class WaysText
 
     /// <summary>Something is there or not («بودجه»، «ظرفیت»): no fault that is found.</summary>
     private static bool There(Said m) => m.Words("x").Count() is >= 1 and <= 4 && !m.Words("x").Any(w => Lexicon.Findings.Contains(w) || Lexicon.Flaws.Contains(w) || Lexicon.Refusal.Contains(w) || w is "که" or "را" or "مشکل" or "تایید" or "و" or "یا") && m.Named("x") is null or { Guess: true };
-
-    private static string Second(Said m)
-    {
-        m.Note($"شرح می‌گوید اگر تا {m["dur"]} انجام نشد به «{m["who2"]}» هم خبر داده شود. در این طرح هر مرحله یک اقدام پس از مهلت دارد؛ اقدام دوم را در طراح فرایند به مهلت همان مرحله اضافه کنید.");
-        return "";
-    }
 
     /// <summary>Cases told by a choice of one information and a choice of another.</summary>
     private static string? OfTwo(Said m, string joined) => m.Label("opt") is { Length: > 0 } one && m.Label("opt2") is { Length: > 0 } other && one != other && !m.Holds("rest", "بقیه", "برای", "مابقی", "سایر")
@@ -273,7 +276,8 @@ internal sealed partial class WaysText
             // («فیلدها: …» under «مرحله ۱»: a line of its stage)
             if (_text.Clauses.Any(c => c.Key is not null && c.Sentence == _text.SentenceOf(at) && (c.Stage > 0 || began)) || Held(After(at), end) is not { } held)
             {
-                began |= _text.Clauses.Any(c => c.HasVerb && c.At.Count > 1 && c.At[0] >= at && c.At[^1] < end && Doers(c).Count > 0);
+                // («ثبت درخواست تعمیر توسط کارمند.»: begun too, without a verb)
+                began |= _text.Clauses.Any(c => (c.HasVerb || c.At.Any(i => Word(i) == "توسط")) && c.At.Count > 1 && c.At[0] >= at && c.At[^1] < end && Doers(c).Count > 0);
                 continue;
             }
             var to = held.To < Count && _text.Tokens[held.To - 1].InParens && _text.Tokens[held.To - 1].End < _text.Source.Length && _text.Source[_text.Tokens[held.To - 1].End] is ')' or ']' ? _text.Tokens[held.To - 1].End + 1 : _text.Tokens[held.To - 1].End;

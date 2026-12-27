@@ -99,6 +99,9 @@ public sealed class ComposedStep
     public List<string> Hidden { get; set; } = [];
     /// <summary>The deadline in Persian («۲ روز کاری»).</summary>
     public string? Due { get; set; }
+    /// <summary>What happens while the step waits and when it is late, in Persian and in the plan's own words for people («۱ روز کاری پیش از پایان مهلت یادآوری می‌شود»، «اگر در مهلت
+    /// انجام نشد، پرونده خودکار پایان می‌یابد»).</summary>
+    public List<string> Late { get; set; } = [];
     /// <summary>When the step happens, in Persian (its OnlyIf or its branch's condition).</summary>
     public string? Condition { get; set; }
     /// <summary>The compiled expression of that condition.</summary>

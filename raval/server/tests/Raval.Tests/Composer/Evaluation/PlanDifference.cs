@@ -69,6 +69,7 @@ internal static class PlanDifference
             var before = want.TakeWhile(p => p != w).LastOrDefault(p => p.Step.Kind is StepKinds.Task or StepKinds.Approval)?.Step.Actor?.Kind == ActorKinds.Initiator;
             var (a, b) = (x.OnReject ?? "end", y.OnReject ?? "end");
             if (x.Kind == StepKinds.Approval && a != b && !(before && new[] { a, b }.All(r => r is "initiator" or "previous"))) e.Add($"refusal {a} ≠ {b}");
+            if (string.Join("|", x.Reminders.Select(r => $"{r.At} {r.Every} {r.Manager} {Key(r.To)}").Order(StringComparer.Ordinal)) != string.Join("|", y.Reminders.Select(r => $"{r.At} {r.Every} {r.Manager} {Key(r.To)}").Order(StringComparer.Ordinal))) e.Add($"reminders {string.Join(", ", x.Reminders.Select(r => $"{r.At} {r.Every}"))} ≠ {string.Join(", ", y.Reminders.Select(r => $"{r.At} {r.Every}"))}");
             if (x.Escalation is null != y.Escalation is null) e.Add("escalation");
             else if (x.Escalation is { } late && y.Escalation is { } too && (Key(late.To) != Key(too.To) || !SameTime(late.After, too.After))) e.Add($"late {late.After} {Who(late.To)} ≠ {too.After} {Who(too.To)}");
         }

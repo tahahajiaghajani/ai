@@ -63,6 +63,17 @@ public static class ComposerText
         return n.Length > 0 && h.Contains(" " + n + " ", StringComparison.Ordinal);
     }
 
+    /// <summary>One name is the plural of the other, word by word («کارپرداز» — «کارپردازان»، «کارشناس حقوقی» — «کارشناسان حقوقی»، «نماینده فروش» — «نمایندگان فروش»).</summary>
+    public static bool OneOfMany(string? one, string? many)
+    {
+        var (a, b) = (Words(one), Words(many));
+        return a.Length > 0 && a.Length == b.Length && !a.SequenceEqual(b) && a.Zip(b).All(x => x.First == x.Second || Many(x.First, x.Second) || Many(x.Second, x.First));
+        static bool Many(string w, string of) => w.Length > 2 && of.Length > w.Length && of.StartsWith(w[^1] == 'ه' ? w[..^1] : w, StringComparison.Ordinal) && (of[w.Length..] is "ان" or "ها" or "های" or "یان" || w[^1] == 'ه' && of[(w.Length - 1)..] == "گان");
+    }
+
+    /// <summary>Whether a title is of one branch («معاون شعبه»: true), of the branches («معاون شعب»، «مدیر امور شعب»: false) or of neither (null).</summary>
+    public static bool? OneBranch(string? name) => Words(name).Skip(1).LastOrDefault(w => w is "شعب" or "شعبه") is { } w ? w == "شعبه" : null;
+
     private static List<string> Trigrams(string s)
     {
         var list = new List<string>();

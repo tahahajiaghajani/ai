@@ -47,7 +47,8 @@ internal static class ConditionRanges
         // («بیشتر از یک سال» lets through less than «بیشتر از شش ماه»; one said without its unit is in the other's)
         var unit = Time(a) ?? Time(b);
         if (Range(a, Tomans(a) ?? toman, unit) is { } x && Range(b, Tomans(b) ?? toman, unit) is { } y)
-            return x == y ? ConditionRelation.Same : x.And(y) is var both && both.Empty ? ConditionRelation.Apart : both == x ? ConditionRelation.Narrower : both == y ? ConditionRelation.Wider : ConditionRelation.Across;
+            // («تا ۲۰۰ میلیون» and «بین ۲۰۰ تا ۵۰۰ میلیون»: they meet at one value only, which is of the one told first)
+            return x == y ? ConditionRelation.Same : x.And(y) is var both && (both.Empty || both.Low == both.High && x.Low != x.High && y.Low != y.High) ? ConditionRelation.Apart : both == x ? ConditionRelation.Narrower : both == y ? ConditionRelation.Wider : ConditionRelation.Across;
         if (Choices(a) is { } m && Choices(b) is { } n)
         {
             var common = m.Values.Intersect(n.Values).Count();

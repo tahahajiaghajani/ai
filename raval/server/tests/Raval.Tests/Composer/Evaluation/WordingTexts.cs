@@ -41,11 +41,14 @@ internal sealed class WordingTexts(string file)
     private static readonly string[] Entered = ["شماره سند", "تاریخ پرداخت", "نتیجه بررسی", "شماره قرارداد", "تاریخ تحویل", "شرح اقدام"];
     private static readonly (string Label, string Value)[] Numbers = [("مبلغ", "۵۰ میلیون تومان"), ("تعداد روز", "۵ روز"), ("مبلغ درخواست", "۲ میلیارد ریال"), ("مبلغ", "۱۰۰ میلیون تومان")];
     private static readonly (string Label, string[] Options)[] Choices = [("نوع درخواست", ["عادی", "فوری"]), ("نوع خرید", ["کالا", "خدمات"]), ("نوع درخواست", ["معمولی", "ویژه"])];
+    /// <summary>What is asked for, and two kinds of it.</summary>
+    private static readonly (string Thing, string[] Kinds)[] Things = [("خرید", ["جزئی", "عمده"]), ("مرخصی", ["استحقاقی", "استعلاجی"]), ("وام", ["ضروری", "مسکن"]), ("کارت", ["نقدی", "اعتباری"]), ("قرارداد", ["داخلی", "خارجی"]), ("تعمیر", ["فوری", "عادی"])];
     private static readonly (string Said, string Iso)[] Times = [("۲ روز", "P2D"), ("سه روز کاری", "P3D"), ("یک هفته", "P7D"), ("۴ ساعت کاری", "PT4H")];
 
     private static string Join(IReadOnlyList<string> list) => list.Count == 1 ? list[0] : string.Join("، ", list.Take(list.Count - 1)) + " و " + list[^1];
     private static PlanActor Actor(Someone p) => new() { Text = p.Said, Kind = p.Kind, Name = p.Name };
     private static PlanActor Initiator => new() { Text = "متقاضی", Kind = ActorKinds.Initiator };
+    private static PlanReminder Reminded(string meaning, PlanActor? to) => meaning.EndsWith("again", StringComparison.Ordinal) ? new() { Every = "P1D", To = to } : new() { At = $"[{PlanMoment.Deadline}] - P1D", To = to };
 
     // ================================================================== whole processes
 
@@ -114,6 +117,13 @@ internal sealed class WordingTexts(string file)
                 else if (way == "due in") body = $"{p.Said} {said} {body[(p.Said.Length + 1)..]}";
                 else if (way == "due end") body += said;
                 else after.Add(said);
+                if (Chance(0.3))
+                {
+                    var soon = Pick(["reminded, before the deadline", "told, before the deadline", "reminded, again and again"]);
+                    var q = soon.StartsWith("told", StringComparison.Ordinal) ? free.Dequeue() : null;
+                    after.Add(Say(soon).Said.Replace("{q}", q?.Said));
+                    step.Reminders.Add(Reminded(soon, q is null ? null : Actor(q)));
+                }
                 if (Chance(0.35))
                 {
                     var q = free.Dequeue();
@@ -171,7 +181,7 @@ internal sealed class WordingTexts(string file)
         var (choice, options) = Choices[n % Choices.Length];
         var option = options[1];
         var (d, iso) = Times[n % Times.Length];
-        var chooses = w.Meaning.Contains("kind", StringComparison.Ordinal);
+        var chooses = w.Meaning.Contains("kind", StringComparison.Ordinal) && !w.Meaning.StartsWith("kinds", StringComparison.Ordinal);
         var counts = w.Meaning.Contains("more", StringComparison.Ordinal) && !w.Meaning.Contains("one more", StringComparison.Ordinal) || w.Meaning.Contains("below", StringComparison.Ordinal) || w.Meaning.Contains("less", StringComparison.Ordinal) || w.Meaning.Contains("at least", StringComparison.Ordinal) || w.Meaning.Contains("number", StringComparison.Ordinal);
         var start = new List<string> { Fields[(n + w.Said.Length) % Fields.Length], Fields[(n + w.Said.Length + 2) % Fields.Length] };
         if (counts) start.Insert(1, number);
@@ -237,6 +247,24 @@ internal sealed class WordingTexts(string file)
                 steps.Add(Task(p, "نظر"));
                 After();
                 break;
+            // (how the kinds are told, with what is done in each; and what is done in each, with how they are told)
+            case "kinds, told" or "kinds, and who does what":
+                var tells = w.Meaning == "kinds, told";
+                var with = All.Where(x => x.Meaning == (tells ? "kinds, and who does what" : "kinds, told")).ToList();
+                var beside = with[(n * 7 + w.Said.Length) % with.Count].Said;
+                var (lists, does) = tells ? (w.Said, beside) : (beside, w.Said);
+                // (kinds nobody lists are known only where each is told with its thing)
+                if (lists == "—" && !does.Contains("{x} {b}", StringComparison.Ordinal) && !does.Contains("{x}های {b}", StringComparison.Ordinal)) if (tells) does = with[0].Said; else lists = with[1].Said;
+                var (thing, kinds) = Things[(n * 5 + w.Said.Length) % Things.Length];
+                string Of(string x) => x.Replace("{x}", thing).Replace("{a}", kinds[0]).Replace("{b}", kinds[1]).Replace("{p}", p.Said).Replace("{q}", q.Said);
+                text = [$"{s} درخواست {thing} را با {Join(start)} ثبت می‌کند."];
+                if (lists != "—") text.Add(Of(lists));
+                text.Add(Of(does));
+                (chooses, choice, options) = (true, $"نوع {thing}", kinds);
+                start.Add(choice);
+                PlanCondition Kind(int k) => new() { Text = kinds[k], Field = choice, Op = ConditionOps.Eq, Value = kinds[k] };
+                steps.Add(new() { Id = $"s{++made}", Kind = StepKinds.Decision, Name = "تصمیم", Branches = [Way(Kind(0), Approval(p)), Way(does.Contains("بقیه", StringComparison.Ordinal) ? null : Kind(1), Approval(q))] });
+                break;
             case "a choice whoever starts makes" or "something they may leave empty":
                 var more = w.Meaning.StartsWith("a choice", StringComparison.Ordinal) ? "نوع درخواست" : Fields[(n + w.Said.Length + 4) % Fields.Length];
                 said = said.Replace("{x}", more);
@@ -272,6 +300,13 @@ internal sealed class WordingTexts(string file)
                 var late = Said(n % 3 != 0, v => $"{p.Said} ظرف {d} {v}. {said}");
                 late.Due = iso;
                 late.Escalation = w.Meaning.Contains("remind", StringComparison.Ordinal) ? new PlanEscalation { Action = "remind" } : new PlanEscalation { Action = w.Meaning.Contains("reassign", StringComparison.Ordinal) ? "reassign" : "notify", To = Actor(q) };
+                break;
+            case "reminded, before the deadline" or "told, before the deadline" or "reminded, again and again":
+                Before();
+                var soon = Said(n % 3 != 0, v => $"{p.Said} ظرف {d} {v}. {said}");
+                soon.Due = iso;
+                soon.Reminders.Add(Reminded(w.Meaning, w.Said.Contains("{q}", StringComparison.Ordinal) ? Actor(q) : null));
+                After();
                 break;
             case "late notify, since the start":
                 Before();

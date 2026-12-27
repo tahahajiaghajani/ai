@@ -606,8 +606,13 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
                     return Noted(await RoleRule(roles[0], unit ?? rest), "سمت");
             }
             if (!Directory) return null;
-            if (skip != ActorKinds.Group && (await Groups()).Where(g => Same(Strip(ComposerText.Norm(g.Name), Leading), Strip(n, Leading))).ToList() is [var group])
-                return Noted(GroupRule(group), "گروه");
+            if (skip != ActorKinds.Group)
+            {
+                var (groups, bare) = (await Groups(), Strip(n, Leading));
+                if (groups.Where(g => Same(Strip(ComposerText.Norm(g.Name), Leading), bare)).ToList() is [var group]) return Noted(GroupRule(group), "گروه");
+                // «کارپرداز خرید می‌کند» where the group is «کارپردازان»: one of them
+                if (groups.Where(g => ComposerText.OneOfMany(bare, Strip(ComposerText.Norm(g.Name), Leading))).ToList() is [var many]) return Noted(GroupRule(many), "گروه");
+            }
             if (skip != ActorKinds.Unit && (await Units()).Where(u => Same(Strip(ComposerText.Norm(u.Name), Leading), Strip(n, Leading))).ToList() is [var unitRow])
                 return Noted(UnitRule(unitRow), "واحد");
             return null;
@@ -659,7 +664,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
                          || (bare.Length > 0 && (ComposerText.ContainsWords(stripped, bare) || ComposerText.ContainsWords(bare, stripped))))
                     list.Add((item, 1, ComposerText.Similarity(full, n)));
                 else if (Math.Max(ComposerText.Similarity(full, n), ComposerText.Similarity(stripped, bare)) is var s && s >= Near)
-                    list.Add((item, 2, s));
+                    // («معاون شعب» — of all the branches — is not «معاون شعبه»: a letter apart, and somebody else: asked)
+                    list.Add((item, 2, ComposerText.OneBranch(full) != ComposerText.OneBranch(n) ? Math.Min(s, Sure - 0.01) : s));
             }
             return list;
         }

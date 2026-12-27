@@ -20,13 +20,16 @@ public sealed class SimpleNode
 {
     public string Id { get; set; } = "";
     /// <summary>start | end | userTask | manualTask | serviceTask | scriptTask | businessRuleTask | sendTask | receiveTask | callActivity |
-    /// exclusiveGateway | parallelGateway | inclusiveGateway | eventBasedGateway | timer | message | signal | errorEnd | terminateEnd</summary>
+    /// exclusiveGateway | parallelGateway | inclusiveGateway | eventBasedGateway | timer | message | signal | errorEnd | terminateEnd |
+    /// boundaryTimer (on the activity <see cref="AttachedTo"/>, which it interrupts)</summary>
     public string Type { get; set; } = "userTask";
     public string? Name { get; set; }
     /// <summary>raval:config of the element.</summary>
     public JsonObject? Config { get; set; }
-    /// <summary>timer: ISO duration; message/signal events: the name; errorEnd: the code; scriptTask: the script.</summary>
+    /// <summary>timer, boundaryTimer: ISO duration, or a date (<see cref="BpmnWriter.DateValue"/>); message/signal events: the name; errorEnd: the code; scriptTask: the script.</summary>
     public string? Value { get; set; }
+    /// <summary>boundaryTimer: the activity it stands on.</summary>
+    public string? AttachedTo { get; set; }
 }
 
 public sealed class SimpleFlow
@@ -56,7 +59,7 @@ public static class BpmnWriter
         ["callActivity"] = "callActivity", ["exclusiveGateway"] = "exclusiveGateway", ["gateway"] = "exclusiveGateway", ["xor"] = "exclusiveGateway",
         ["parallelGateway"] = "parallelGateway", ["parallel"] = "parallelGateway", ["and"] = "parallelGateway",
         ["inclusiveGateway"] = "inclusiveGateway", ["or"] = "inclusiveGateway", ["eventBasedGateway"] = "eventBasedGateway",
-        ["timer"] = "timer", ["wait"] = "timer", ["message"] = "message", ["signal"] = "signal",
+        ["boundaryTimer"] = "boundaryTimer", ["timer"] = "timer", ["wait"] = "timer", ["message"] = "message", ["signal"] = "signal",
         ["errorEnd"] = "errorEnd", ["terminateEnd"] = "terminateEnd",
     };
 
@@ -71,11 +74,22 @@ public static class BpmnWriter
             if (!Aliases.TryGetValue(n.Type ?? "", out var type)) type = "userTask";
             var id = UniqueId(n.Id, type, used);
             if (!string.IsNullOrWhiteSpace(n.Id)) idMap.TryAdd(n.Id, id);
-            m.Nodes.Add(new SimpleNode { Id = id, Type = type, Name = n.Name?.Trim(), Config = n.Config?.DeepClone() as JsonObject, Value = n.Value });
+            m.Nodes.Add(new SimpleNode { Id = id, Type = type, Name = n.Name?.Trim(), Config = n.Config?.DeepClone() as JsonObject, Value = n.Value, AttachedTo = n.AttachedTo });
         }
+        // a timer on an activity that is none of the model's is no event of it
+        foreach (var n in m.Nodes.Where(n => n.Type == "boundaryTimer").ToList())
+        {
+            n.AttachedTo = idMap.GetValueOrDefault(n.AttachedTo ?? "");
+            if (m.Nodes.Any(h => h.Id == n.AttachedTo && IsActivity(h.Type))) continue;
+            m.Nodes.Remove(n);
+            foreach (var key in idMap.Where(x => x.Value == n.Id).Select(x => x.Key).ToList()) idMap.Remove(key);
+        }
+        foreach (var n in m.Nodes.Where(n => n.Type != "boundaryTimer")) n.AttachedTo = null;
         foreach (var f in input.Flows)
         {
             if (!idMap.TryGetValue(f.From ?? "", out var from) || !idMap.TryGetValue(f.To ?? "", out var to) || from == to) continue;
+            // nothing leads to an event on an activity
+            if (m.Nodes.Any(n => n.Id == to && n.Type == "boundaryTimer")) continue;
             m.Flows.Add(new SimpleFlow { From = from, To = to, Name = f.Name?.Trim(), Condition = string.IsNullOrWhiteSpace(f.Condition) ? null : f.Condition.Trim(), Default = f.Default });
         }
         // exactly one start
@@ -84,7 +98,7 @@ public static class BpmnWriter
         if (starts.Count == 0)
         {
             var start = new SimpleNode { Id = UniqueId("StartEvent", "start", used), Type = "start", Name = "شروع" };
-            var first = m.Nodes.FirstOrDefault(n => m.Flows.All(f => f.To != n.Id)) ?? m.Nodes.FirstOrDefault();
+            var first = m.Nodes.FirstOrDefault(n => n.Type != "boundaryTimer" && m.Flows.All(f => f.To != n.Id)) ?? m.Nodes.FirstOrDefault();
             m.Nodes.Insert(0, start);
             if (first is not null) m.Flows.Add(new SimpleFlow { From = start.Id, To = first.Id });
         }
@@ -119,7 +133,7 @@ public static class BpmnWriter
     {
         var prefix = type switch
         {
-            "start" => "StartEvent", "end" or "errorEnd" or "terminateEnd" => "EndEvent", "timer" or "message" or "signal" => "Event",
+            "start" => "StartEvent", "end" or "errorEnd" or "terminateEnd" => "EndEvent", "timer" or "message" or "signal" or "boundaryTimer" => "Event",
             _ when type.EndsWith("Gateway", StringComparison.Ordinal) => "Gateway", _ => "Activity",
         };
         var sb = new StringBuilder();
@@ -134,10 +148,25 @@ public static class BpmnWriter
 
     private static (int W, int H) Size(string type) => type switch
     {
-        "start" or "end" or "errorEnd" or "terminateEnd" or "timer" or "message" or "signal" => (36, 36),
+        "start" or "end" or "errorEnd" or "terminateEnd" or "timer" or "message" or "signal" or "boundaryTimer" => (36, 36),
         _ when type.EndsWith("Gateway", StringComparison.Ordinal) => (50, 50),
         _ => (100, 80),
     };
+
+    /// <summary>Types an event can stand on.</summary>
+    private static bool IsActivity(string type) => type.EndsWith("Task", StringComparison.Ordinal) || type == "callActivity";
+
+    private const string DatePrefix = "date:";
+
+    /// <summary>A timer's value that is a date (ISO or Jalali, or an expression «${…}» that gives one) and not a length of time.</summary>
+    public static string DateValue(string date) => DatePrefix + date;
+
+    /// <summary>A timer's definition: a duration, or a date (<see cref="DateValue"/>).</summary>
+    private static XElement TimerDefinition(SimpleNode n)
+    {
+        var (name, value) = n.Value is { } v && v.StartsWith(DatePrefix, StringComparison.Ordinal) ? ("timeDate", v[DatePrefix.Length..]) : ("timeDuration", string.IsNullOrWhiteSpace(n.Value) ? "P1D" : n.Value);
+        return new XElement(B + "timerEventDefinition", new XAttribute("id", n.Id + "_def"), new XElement(B + name, new XAttribute(Xsi + "type", "bpmn:tFormalExpression"), value));
+    }
 
     public static string Write(SimpleModel input)
     {
@@ -177,6 +206,7 @@ public static class BpmnWriter
                 "start" => new XElement(B + "startEvent"),
                 "end" or "errorEnd" or "terminateEnd" => new XElement(B + "endEvent"),
                 "timer" or "message" or "signal" => new XElement(B + "intermediateCatchEvent"),
+                "boundaryTimer" => new XElement(B + "boundaryEvent", new XAttribute("attachedToRef", n.AttachedTo!), new XAttribute("cancelActivity", "true")),
                 _ => new XElement(B + n.Type),
             };
             el.Add(new XAttribute("id", n.Id));
@@ -188,9 +218,8 @@ public static class BpmnWriter
             foreach (var f in outs) el.Add(new XElement(B + "outgoing", flowIds[f]));
             switch (n.Type)
             {
-                case "timer":
-                    el.Add(new XElement(B + "timerEventDefinition", new XAttribute("id", n.Id + "_def"),
-                        new XElement(B + "timeDuration", new XAttribute(Xsi + "type", "bpmn:tFormalExpression"), string.IsNullOrWhiteSpace(n.Value) ? "P1D" : n.Value)));
+                case "timer" or "boundaryTimer":
+                    el.Add(TimerDefinition(n));
                     break;
                 case "message":
                     el.Add(new XElement(B + "messageEventDefinition", new XAttribute("id", n.Id + "_def"), new XAttribute("messageRef", Ref(messages, "Message", n.Value ?? n.Name ?? n.Id))));
@@ -245,14 +274,16 @@ public static class BpmnWriter
         foreach (var g in m.Nodes.GroupBy(n => layer[n.Id]).OrderBy(g => g.Key))
         {
             var i = 0;
-            foreach (var n in g) rows[n.Id] = i++;
+            foreach (var n in g.Where(n => n.AttachedTo is null)) rows[n.Id] = i++;
         }
         var center = new Dictionary<string, (double X, double Y, int W, int H)>();
-        foreach (var n in m.Nodes)
+        foreach (var n in m.Nodes.OrderBy(n => n.AttachedTo is null ? 0 : 1))
         {
             var (w, h) = Size(n.Type);
-            center[n.Id] = (160 + layer[n.Id] * 180, 140 + rows[n.Id] * 130, w, h);
+            // an event on an activity sits on its lower edge
+            center[n.Id] = n.AttachedTo is { } host ? (center[host].X + center[host].W / 2.0 - 22, center[host].Y + center[host].H / 2.0, w, h) : (160 + layer[n.Id] * 180, 140 + rows[n.Id] * 130, w, h);
         }
+        var onEdge = m.Nodes.Where(n => n.AttachedTo is not null).Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
         var maxY = center.Values.Select(c => c.Y + c.H / 2.0).DefaultIfEmpty(200).Max();
         var plane = new XElement(BDi + "BPMNPlane", new XAttribute("id", "BPMNPlane_1"), new XAttribute("bpmnElement", processId));
         foreach (var n in m.Nodes)
@@ -263,6 +294,8 @@ public static class BpmnWriter
             shape.Add(Bounds(c.X - c.W / 2.0, c.Y - c.H / 2.0, c.W, c.H));
             if (n.Type is "start" or "end" or "errorEnd" or "terminateEnd" or "timer" or "message" or "signal" || n.Type.EndsWith("Gateway", StringComparison.Ordinal))
                 shape.Add(new XElement(BDi + "BPMNLabel", Bounds(c.X - 50, c.Y + c.H / 2.0 + 6, 100, 27)));
+            // (its way out goes down from it: the name stands before it)
+            else if (n.AttachedTo is not null) shape.Add(new XElement(BDi + "BPMNLabel", Bounds(c.X - 86, c.Y + 8, 66, 14)));
             plane.Add(shape);
         }
         var lane = 0;
@@ -272,7 +305,18 @@ public static class BpmnWriter
             var t = center[f.To];
             var edge = new XElement(BDi + "BPMNEdge", new XAttribute("id", flowIds[f] + "_di"), new XAttribute("bpmnElement", flowIds[f]));
             var points = new List<(double, double)>();
-            if (layer[f.To] > layer[f.From])
+            if (onEdge.Contains(f.From) && layer[f.To] > layer[f.From])
+            {
+                // down between the rows, along, and into the left side of where it goes
+                var y = s.Y + s.H / 2.0 + 14;
+                var tx = t.X - t.W / 2.0;
+                points.Add((s.X, s.Y + s.H / 2.0));
+                points.Add((s.X, y));
+                points.Add((tx - 20, y));
+                points.Add((tx - 20, t.Y));
+                points.Add((tx, t.Y));
+            }
+            else if (layer[f.To] > layer[f.From])
             {
                 var sx = s.X + s.W / 2.0;
                 var tx = t.X - t.W / 2.0;
@@ -323,6 +367,9 @@ public static class BpmnWriter
     private static Dictionary<string, int> Layers(SimpleModel m)
     {
         var outs = m.Flows.GroupBy(f => f.From).ToDictionary(g => g.Key, g => g.Select(f => f.To).ToList());
+        // an event on an activity begins where the activity is
+        var events = m.Nodes.Where(n => n.AttachedTo is not null).ToList();
+        foreach (var n in events) (outs.TryGetValue(n.AttachedTo!, out var list) ? list : outs[n.AttachedTo!] = []).Add(n.Id);
         var back = new HashSet<(string, string)>();
         var state = new Dictionary<string, int>();
         void Dfs(string id)
@@ -343,6 +390,7 @@ public static class BpmnWriter
         for (var pass = 0; pass < m.Nodes.Count; pass++)
         {
             var changed = false;
+            foreach (var n in events) if (layer[n.Id] != layer[n.AttachedTo!]) { layer[n.Id] = layer[n.AttachedTo!]; changed = true; }
             foreach (var f in m.Flows)
             {
                 if (back.Contains((f.From, f.To))) continue;

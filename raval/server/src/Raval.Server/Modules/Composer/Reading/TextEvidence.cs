@@ -26,12 +26,12 @@ internal sealed class TextEvidence(ProcessReading reading)
     {
         var gaps = new List<Gap>();
         var steps = PlanParser.Flatten(plan.Steps).ToList();
-        var actors = steps.SelectMany(s => new[] { s.Actor, s.Notice?.To, s.Escalation?.To }).OfType<PlanActor>().SelectMany(Each).ToList();
+        var actors = steps.SelectMany(s => s.Everybody()).SelectMany(Each).ToList();
         foreach (var (actor, clause) in reading.People())
             if (!Each(actor).All(x => actors.Any(a => Covers(a, x))) && gaps.All(g => g.Words != actor.Text)) gaps.Add(new Gap(Gap.Actor, _text.Raw(clause.At)));
-        var times = Times(plan, steps).ToList();
+        var times = Times(plan, steps).Concat(steps.SelectMany(s => s.Reminders).Select(r => r.Every).OfType<string>()).ToList();
         foreach (var d in reading.Times())
-            if (!times.Any(t => ProcessText.SameTime(t, d.Iso))) gaps.Add(new Gap(Gap.Duration, _text.Raw(_text.ClauseAt(d.From).At)));
+            if (!times.Any(t => SameTime(t, d.Iso))) gaps.Add(new Gap(Gap.Duration, _text.Raw(_text.ClauseAt(d.From).At)));
         var compared = Conditions(steps).Select(c => PersianAmount.TryParse(c.Value, out var v) ? (decimal?)v.Value : null).OfType<decimal>().ToHashSet();
         foreach (var (value, clause) in reading.ComparedAmounts())
             if (!compared.Contains(value) && !compared.Contains(value * 10) && !compared.Contains(value / 10)) gaps.Add(new Gap(Gap.Amount, _text.Raw(clause.At)));
@@ -62,7 +62,12 @@ internal sealed class TextEvidence(ProcessReading reading)
         return gaps;
     }
 
-    public bool SaysTime(string? iso) => string.IsNullOrWhiteSpace(iso) || _text.Durations.Any(d => ProcessText.SameTime(d.Iso, iso));
+    public bool SaysTime(string? iso) => string.IsNullOrWhiteSpace(iso) || _text.Durations.Any(d => SameTime(iso, d.Iso));
+
+    /// <summary>A time of a plan is one the text says: as long, or the same day of the case.</summary>
+    private bool SameTime(string plan, string said) => PlanMoment.Of(plan) is { } day
+        ? new[] { false, true }.Any(wait => PlanMoment.Of(reading.Moments.Of(said, wait)) is { } its && PlanParser.SameLabel(day.Label, its.Label) && day.Before == its.Before && (day.Shift is null ? its.Shift is null : ProcessText.SameTime(day.Shift, its.Shift)))
+        : ProcessText.SameTime(plan, said);
 
     /// <summary>A number a condition compares with is one the text says (a choice or a text always passes here).</summary>
     public bool SaysAmount(PlanCondition c) =>
@@ -73,6 +78,9 @@ internal sealed class TextEvidence(ProcessReading reading)
         a.Kind is ActorKinds.Initiator or ActorKinds.SameAs or ActorKinds.System or ActorKinds.PreviousManager || a.Text.Length == 0
         || _text.Covers(a.Text) >= 0.5 || (a.Name is { Length: > 0 } name && _text.Covers(name) >= 0.5)
         || (a.Kind is ActorKinds.InitiatorManager or ActorKinds.ManagerChain or ActorKinds.UnitManager && _text.Tokens.Any(t => Lexicon.Heads.Contains(t.Word) || t.Word is "مدیران" or "مافوق"));
+
+    /// <summary>The text says what becomes of something not done in time.</summary>
+    public bool SaysLate => reading.Passages.Any(p => p.Act == Act.Escalate) || _text.Clauses.Any(reading.Late);
 
     /// <summary>The text says somebody is told something.</summary>
     public bool SaysNotices => _text.Tokens.Any(t => Lexicon.Inform.Contains(t.Word)) || _text.Clauses.Any(c => c.HasVerb && reading.VerbNoun(c) is "اعلام" or "ابلاغ" or "یاداوری");
@@ -92,7 +100,7 @@ internal sealed class TextEvidence(ProcessReading reading)
     // ================================================================== a plan's facts
 
     private static IEnumerable<string> Times(ComposerPlan plan, List<PlanStep> steps) =>
-        steps.SelectMany(s => new[] { s.Due, s.Wait, s.Escalation?.After }).Append(plan.CaseDue).OfType<string>().Where(t => t.Length > 0);
+        steps.SelectMany(s => new[] { s.Due, s.Wait, s.Escalation?.After }.Concat(s.Reminders.Select(r => PlanMoment.Of(r.At) is { Label: PlanMoment.Deadline } m ? m.Shift : r.At))).Append(plan.CaseDue).OfType<string>().Where(t => t.Length > 0);
 
     public static IEnumerable<PlanCondition> Conditions(IEnumerable<PlanStep> steps) =>
         steps.SelectMany(s => s.Branches.Select(b => b.When).Append(s.OnlyIf)).OfType<PlanCondition>().SelectMany(c => c.All.Concat(c.Any).Append(c));

@@ -286,7 +286,7 @@ internal sealed partial class CompileRun
     }
 
     /// <summary>The step happens whenever the path reaches it: no condition of its own nor of a block it sits in.</summary>
-    private static bool Unconditional(StepInfo s) => s.Plan.OnlyIf is null && s.Ancestors().All(a => a.Plan.OnlyIf is null);
+    private static bool Unconditional(StepInfo s) => s.Plan.OnlyIf is null && ByItself(s) != "continue" && s.Ancestors().All(a => a.Plan.OnlyIf is null);
 
     private static string? Rule(JsonObject? assignment) =>
         assignment?["rule"] is JsonValue v && v.TryGetValue<string>(out var r) ? r : null;
@@ -469,7 +469,7 @@ internal sealed partial class CompileRun
     /// </summary>
     private async Task ResolveEscalations()
     {
-        foreach (var s in _all.Where(x => x.Person && x.Plan.Escalation is not null))
+        foreach (var s in _all.Where(x => x.Person && x.Plan.Escalation is not null && ByItself(x) is null))
         {
             ct.ThrowIfCancellationRequested();
             var e = s.Plan.Escalation!;
@@ -479,28 +479,36 @@ internal sealed partial class CompileRun
                 Warning($"کنش «{e.Action}» برای پیگیری «{s.Name}» شناخته نیست؛ یادآوری گذاشته شد.", s.Id);
                 action = "remind";
             }
-            var after = string.IsNullOrWhiteSpace(e.After) ? (IsoDuration?)null : Duration(e.After, $"زمان پیگیری «{s.Name}»", s.Id);
-            if (after is null && !string.IsNullOrWhiteSpace(e.After)) continue; // bad_duration already said
+            var after = After(e, s, $"زمان پیگیری «{s.Name}»");
+            if (after is null && !string.IsNullOrWhiteSpace(e.After) && PlanMoment.Of(e.After) is null) continue; // bad_duration already said
+            var timed = s.Due is not null || s.DueBy is not null;
+            // («اگر در مهلت انجام نشد»، «اگر ۲ روز از مهلت گذشت»، and without a deadline «اگر تا ۲ روز انجام نشد»)
+            var when = !timed ? $"اگر تا {(after is { } since ? CompileText.Duration(since, true) : "")} انجام نشد" : after is { } gone ? $"اگر {CompileText.Duration(gone, true)} از مهلت گذشت" : "اگر در مهلت انجام نشد";
             if (action == "remind")
             {
-                IsoDuration at;
-                if (s.Due is { } due) at = after is { } a ? Sum(due, a) : due;
-                else if (after is { } a2)
-                {
-                    at = a2;
-                    Warning($"«{s.Name}» مهلت ندارد؛ یادآوری پس از {CompileText.Duration(a2, true)} از ساختن کار فرستاده می‌شود.", s.Id);
-                }
-                else
+                if (!timed && after is null)
                 {
                     Warning($"یادآوری «{s.Name}» نه مهلت دارد نه زمان؛ گذاشته نشد.", s.Id);
                     continue;
                 }
+                s.Late.Add($"{when}، به انجام‌دهنده یادآوری می‌شود");
+                // (a reminder counts from the task's beginning: at a day of the case it is a notice to whoever has it)
+                if (s.DueBy is not null)
+                {
+                    var own = new JsonObject { ["on"] = after is null ? "deadline" : "pastDeadline", ["action"] = "notify", ["label"] = after is { } late ? $"یادآوری {CompileText.Duration(late, true)} پس از مهلت" : "یادآوری در پایان مهلت" };
+                    if (after is { } more) own["after"] = more.ToString();
+                    if (s.Assignment is { } its) own["to"] = its.DeepClone();
+                    s.Escalations = [own];
+                    continue;
+                }
+                if (s.Due is null) Warning($"«{s.Name}» مهلت ندارد؛ یادآوری پس از {CompileText.Duration(after!.Value, true)} از ساختن کار فرستاده می‌شود.", s.Id);
+                var at = s.Due is { } due ? after is { } a ? Sum(due, a) : due : after!.Value;
                 s.Reminders = [new JsonObject { ["after"] = at.ToString(), ["businessTime"] = true }];
                 continue;
             }
             var level = new JsonObject();
             var verb = action == "reassign" ? "واگذاری" : "اعلان";
-            if (s.Due is not null)
+            if (timed)
             {
                 if (after is { } a)
                 {
@@ -527,41 +535,35 @@ internal sealed partial class CompileRun
                 continue;
             }
             level["action"] = action;
+            s.Late.Add($"{when}، به {(IsSystemActor(e.To) ? "مدیر انجام‌دهنده" : $"«{PlanParser.Said(e.To)}»")} {(action == "reassign" ? "سپرده" : "خبر داده")} می‌شود");
             // «به مدیر مالی و معاون شعبه خبر داده شود»: a level for each of them; handed over, whoever of them takes it
-            if (action == "notify" && e.To is { Or.Count: > 0 })
+            s.Escalations = [];
+            foreach (var to in IsSystemActor(e.To) ? [null] : await Reached(e.To!, s.Id + ".escalation", s, over: action == "reassign"))
             {
-                var levels = new JsonArray();
-                var asked = false;
-                foreach (var one in Alternatives(e.To, s))
-                {
-                    var r = await Each(one, s.Id + ".escalation", s, asked);
-                    if (r.Rule is not { } its) { asked = true; continue; }
-                    var next = level.DeepClone().AsObject();
-                    next["to"] = its.DeepClone();
-                    levels.Add(next);
-                }
-                if (levels.Count == 0) Warning($"«{PlanParser.Said(e.To)}» برای پیگیری «{s.Name}» پیدا نشد؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
-                s.Escalations = levels.Count > 0 ? levels : [level];
-                continue;
+                var one = level.DeepClone().AsObject();
+                if (to is not null) one["to"] = to.DeepClone();
+                else one["queueManager"] = true;
+                s.Escalations.Add(one);
             }
-            // «اگر پاسخ نداد به مدیر آن واحد هشدار داده شود»: of the unit the case names
-            if (!IsSystemActor(e.To) && e.To!.Or is not { Count: > 0 } && (await InUnitOfField(s, e.To, s.Id + ".escalation") ?? OfField(s, e.To, s.Id + ".escalation") ?? ManagerOfField(s, e.To, s.Id + ".escalation")) is { } ofCase) level["to"] = ofCase.Rule;
-            else if (!IsSystemActor(e.To))
-            {
-                var resolution = e.To!.Or is { Count: > 0 } ? await OneOf(e.To, s.Id + ".escalation", s, $"شرح می‌گوید اگر «{s.Name}» دیر شد به «{{0}}» سپرده شود. ", "کار را بگیرد") : await Resolve(e.To, s.Id + ".escalation", s);
-                if (resolution.Rule is { } to && Rule(to) == "sameAs" && s.Before.All(b => !b.Person || b.NodeId != (to["nodeId"] is JsonValue nv && nv.TryGetValue<string>(out var nid) ? nid : null)))
-                    Warning($"پیگیری «{s.Name}» به انجام‌دهندهٔ مرحله‌ای سپرده شده که پیش از آن انجام نمی‌شود؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
-                else if (resolution.Rule is { } to2) level["to"] = to2.DeepClone();
-                else Warning($"«{PersianText.Clean(e.To!.Text)}» برای پیگیری «{s.Name}» پیدا نشد؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
-            }
-            s.Escalations = [level];
         }
+    }
+
+    /// <summary>How long past the deadline (without one, since the step began) something comes of it; a day of the case it is said to be instead is told, and it is as the deadline passes.</summary>
+    private IsoDuration? After(PlanEscalation e, StepInfo s, string what)
+    {
+        if (string.IsNullOrWhiteSpace(e.After)) return null;
+        if (PlanMoment.Of(e.After) is not { } day) return Duration(e.After, what, s.Id);
+        Warning($"«{s.Name}» مهلت خودش را دارد و پیگیری‌اش به «{day.Label}» بسته شده؛ پیگیری در پایان مهلت انجام می‌شود.", s.Id);
+        return null;
     }
 
     /// <summary>The process's config: the case deadline.</summary>
     private JsonObject? ProcessConfig()
     {
         if (string.IsNullOrWhiteSpace(plan.CaseDue)) return null;
+        // «کل پرونده باید تا تاریخ تحویل تمام شود»: a day the start form holds
+        if (PlanMoment.Of(plan.CaseDue) is { } day)
+            return Moment(day, null, "مهلت پرونده", wait: false) is { } by ? new JsonObject { ["due"] = new JsonObject { ["expression"] = by.Expr, ["businessTime"] = true } } : null;
         var due = Duration(plan.CaseDue, "مهلت پرونده", null);
         return due is null ? null : new JsonObject { ["due"] = new JsonObject { ["duration"] = due.Value.ToString(), ["businessTime"] = true } };
     }

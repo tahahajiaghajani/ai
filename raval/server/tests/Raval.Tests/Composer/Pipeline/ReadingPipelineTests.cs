@@ -430,6 +430,28 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         Assert.Equal(formula is null, read.Notes.Any(n => n.Contains($"شرح نمی‌گوید چه کسی «{label}» را وارد می‌کند", StringComparison.Ordinal)));
     }
 
+    /// <summary>What a model says of times stays only where the text says it: a day of the case by its own name, what comes of being late only where being late is spoken of.</summary>
+    [Fact]
+    public async Task A_day_and_what_comes_of_being_late_stay_only_where_the_text_says_them()
+    {
+        var reader = new ComposerReader(new Two(), NullLogger<ComposerReader>.Instance);
+        var who = ComposerTestApp.Ctx(Guid.NewGuid(), "someone");
+        PlanStep Step(string id, string? due, string? late = null) => new() { Id = id, Name = id, Kind = StepKinds.Task, Actor = new PlanActor { Text = "رئیس شعبه", Kind = ActorKinds.Role, Name = "رئیس شعبه" }, Due = due, Escalation = late is null ? null : new PlanEscalation { Action = late } };
+        async Task<(ComposerPlan Plan, List<string> Dropped)> Held(string text, params PlanStep[] steps)
+        {
+            var plan = new ComposerPlan { Name = "الف", Steps = [.. steps] };
+            return (plan, [.. (await reader.Hold(who, plan, text, [])).Dropped]);
+        }
+        var (plan, dropped) = await Held("کارمند عنوان سفر و تاریخ سفر را ثبت می‌کند. رئیس شعبه تا سه روز قبل از تاریخ سفر تأیید می‌کند.", Step("s1", "[تاریخ سفر] - P3D"), Step("s2", "[تاریخ سفر]"), Step("s3", "[تاریخ خرید] - P3D"), Step("s4", "P3D", "end"));
+        Assert.Equal(["[تاریخ سفر] - P3D", null, null, null], plan.Steps.Select(s => s.Due));
+        Assert.Null(plan.Steps[3].Escalation);
+        Assert.Contains("مهلت «s2»", dropped);
+        Assert.Contains("پیگیری «s4»", dropped);
+        (plan, dropped) = await Held("کارمند عنوان سفر را ثبت می‌کند. رئیس شعبه ظرف سه روز تأیید می‌کند. اگر مهلت گذشت درخواست خودکار رد شود.", Step("s1", "P3D", "end"));
+        Assert.Equal(("P3D", "end"), (plan.Steps[0].Due, plan.Steps[0].Escalation!.Action));
+        Assert.Empty(dropped);
+    }
+
     [Fact]
     public async Task A_text_the_rules_stumble_over_is_one_they_do_not_read()
     {

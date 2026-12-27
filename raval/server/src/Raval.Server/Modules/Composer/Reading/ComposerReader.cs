@@ -111,13 +111,14 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
             if (PlanParser.FindField(plan, f) is null && !Counted(plan, reading, read.Notes, f)) read.Notes.Add($"شرح نمی‌گوید چه کسی «{f}» را وارد می‌کند؛ در فرم آغاز پرسیده می‌شود.");
         var evidence = new TextEvidence(reading);
         var unread = Quoted(read.Unread.Where(c => c.Part == 0).GroupBy(c => c.Sentence).Select(g => reading.Text.Raw([.. g.SelectMany(c => c.At).Order()]))
-            .Concat(evidence.Missing(plan, start).Select(g => g.Words)));
+            .Concat(evidence.Missing(plan, start).Select(g => g.Words)).Select(reading.Moments.Words));
         PlanParser.EnsureForms(plan, fillGaps: true);
         if (added.Count > 0) read.Notes.Add($"این فیلدهای اختیاری برای ثبت نتیجهٔ کارها گذاشته شدند و در شرح نیستند: {string.Join("، ", added.Select(a => $"«{a.Label}»").Distinct())}.");
         if (read.Starter is { } starter) read.Notes.Add($"شرح می‌گوید «{starter}» درخواست را ثبت می‌کند؛ پس از ساخت، دسترسی «شروع فرایند» را به همان‌ها بدهید.");
         // an approval the text does not say the refusal of ends the case
         if (PlanParser.Flatten(plan.Steps).Where(s => s.Kind == StepKinds.Approval && s.OnReject is null).Select(s => $"«{s.Name}»").ToList() is { Count: > 0 } silent)
             read.Notes.Add($"شرح نمی‌گوید اگر {string.Join(" یا ", silent.Take(MaxQuoted))} رد شود چه شود؛ پرونده پایان می‌یابد. اگر باید برای اصلاح برگردد، بگویید.");
+        for (var i = 0; i < read.Notes.Count; i++) read.Notes[i] = reading.Moments.Words(read.Notes[i]);
         // (a step's words with the condition it stands under)
         var words = read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => (g.First().Passage.When is { At.Count: > 0 } when ? reading.Text.Raw(when.At) + " " : "") + Said(reading, g.First().Passage), StringComparer.Ordinal);
         if (starts is not null) words[SaidIn.Start] = Said(reading, starts);
@@ -160,7 +161,7 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
     }
 
     /// <summary>What the text says about a passage, in its own words.</summary>
-    private static string Said(ProcessReading reading, Passage p) => string.Join(' ', p.Clauses.Where(c => c.At.Count > 0).Select(c => reading.Text.Raw(c.At)));
+    private static string Said(ProcessReading reading, Passage p) => reading.Moments.Words(string.Join(' ', p.Clauses.Where(c => c.At.Count > 0).Select(c => reading.Text.Raw(c.At))));
 
     /// <summary>The steps in one line, as the preview's summary.</summary>
     private static string? Summary(ComposerPlan plan)
@@ -208,7 +209,7 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
                 var s = steps[i];
                 if (s.Kind == StepKinds.Notify && !evidence.SaysNotices) { steps.RemoveAt(i); Say($"اطلاع‌رسانی «{s.Name}»"); continue; }
                 if (s.Due is not null && !evidence.SaysTime(s.Due)) { s.Due = null; Say($"مهلت «{s.Name}»"); }
-                if (s.Escalation is { } e && !evidence.SaysTime(e.After)) { s.Escalation = null; Say($"پیگیری «{s.Name}»"); }
+                if (s.Escalation is { } e && !(evidence.SaysTime(e.After) && (e.After.Length > 0 || evidence.SaysLate))) { s.Escalation = null; Say($"پیگیری «{s.Name}»"); }
                 if (s.OnlyIf is not null) s.OnlyIf = Held(s.OnlyIf, s.Name);
                 // somebody nobody named: the person is asked
                 if (s.Kind is StepKinds.Task or StepKinds.Approval && s.Actor is { } a && !evidence.SaysActor(a)) { s.Actor = new PlanActor { Text = "" }; Say($"انجام‌دهندهٔ «{s.Name}»"); }

@@ -775,13 +775,14 @@ internal static class LabelReader
     /// <param name="any">Also what no list of words says is information («مشکل کولر»).</param>
     /// <param name="any">Whatever it is called, when several words tell it («مشکل کولر»).</param>
     /// <param name="one">One word is enough («طرح»).</param>
-    public static List<SaidLabel> Object(ProcessText text, Clause c, List<SaidActor> who, bool any = false, bool one = false)
+    /// <param name="things">Also a paper itself («قرارداد»), which is given as a file.</param>
+    public static List<SaidLabel> Object(ProcessText text, Clause c, List<SaidActor> who, bool any = false, bool one = false, bool things = false)
     {
         var ra = c.At.FindIndex(i => text.Word(i) == "را" && !text.Tokens[i].InParens);
         if (ra < 1) return [];
         var from = Math.Max(0, who.Select(w => c.At.IndexOf(w.To)).Where(x => x >= 0 && x < ra).DefaultIfEmpty(-1).Max() + 1);
         while (from < ra && (text.Starts(c.At[from], Lexicon.Leads) > 0 || text.Word(c.At[from]) is "باید" or "هم" or "نیز")) from++;
-        if (any) return [.. List(text, c.At.Skip(from).Take(ra - from).ToList()).Where(l => ComposerText.Words(l.Label) is { Length: > 0 } w && (w.Length > 1 || one && w[0].Length > 2 && !Lexicon.Filler.Contains(w[0])) && !Lexicon.Things.Contains(w[0]))];
+        if (any) return [.. List(text, c.At.Skip(from).Take(ra - from).ToList()).Where(l => ComposerText.Words(l.Label) is { Length: > 0 } w && (w.Length > 1 || one && w[0].Length > 2 && !Lexicon.Filler.Contains(w[0])) && (things || !Lexicon.Things.Contains(w[0]))).Select(l => things && ComposerText.Words(l.Label) is var p && Lexicon.Paper(p[0], p.Length > 1 ? p[1] : "") ? l with { Paper = true } : l)];
         return [.. List(text, c.At.Skip(from).Take(ra - from).ToList()).Where(l => Lexicon.IsData([.. ComposerText.Words(l.Label).Select(Lexicon.Read)]) && ComposerText.Words(l.Label).Length > 1)];
     }
 
@@ -1234,8 +1235,15 @@ internal static class LabelReader
             if (t.Word is "یا" or "و" && parts[^1].Count == 0) continue;
             parts[^1].Add(i);
         }
-        return parts.Where(p => p.Count is > 0 and <= 5).Select(p => text.Raw(p).Trim(' ', '،', ',', '«', '»')).Where(o => o.Length > 0)
-            // («یک روز»: a length of time among them)
-            .Where(o => ComposerText.Words(o) is [var many, var of] && (PersianAmount.TryParse(many, out _) || char.IsDigit(many[0])) && Measures.Contains(of) || !ComposerText.Words(o).All(w => TypeWords.Contains(w) || Optional.Contains(w) || Required.Contains(w))).Distinct().ToList();
+        var all = parts.Where(p => p.Count is > 0 and <= 5).Select(p => text.Raw(p).Trim(' ', '،', ',', '«', '»')).Where(o => o.Length > 0).ToList();
+        static bool Setting(string o) => ComposerText.Words(o).All(w => TypeWords.Contains(w) || Optional.Contains(w) || Required.Contains(w));
+        // («نوع درخواست (عادی، ضروری)»: a kind like the other, not that it must be filled in)
+        var plain = all.Where(o => !Setting(o)).Select(o => ComposerText.Words(o)).ToList();
+        var kind = plain.Any(w => w is [var one] && Ordinary.Contains(one)) || plain.Count >= 2 && plain.All(w => w.Length <= 2 && !w.Any(x => char.IsDigit(x[0]) || Lexicon.Limits.Any(l => l[0] == x)));
+        // («یک روز»: a length of time among them)
+        return all.Where(o => ComposerText.Words(o) is [var many, var of] && (PersianAmount.TryParse(many, out _) || char.IsDigit(many[0])) && Measures.Contains(of) || !Setting(o) || kind && ComposerText.Norm(o) is "ضروری").Distinct().ToList();
     }
+
+    /// <summary>What stands beside «ضروری» where it is a kind of request.</summary>
+    internal static readonly HashSet<string> Ordinary = Lexicon.Set("عادی معمولی غیرضروری فوری اضطراری خیلی‌فوری مسکن ازدواج درمان درمانی رفاهی خودرو تعمیرات جاری غیرفوری اورژانسی بحرانی");
 }

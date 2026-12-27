@@ -402,4 +402,72 @@ public class ModelTests
         Assert.All(m.Nodes, n => Assert.Matches("^[A-Za-z_][A-Za-z0-9_-]*$", n.Id));
         Assert.DoesNotContain(m.Flows, f => f.To == "ghost");
     }
+
+    private static SimpleModel Timed(string value, string on = "a") => new()
+    {
+        Name = "خرید",
+        Nodes =
+        [
+            new SimpleNode { Id = "a", Type = "userTask", Name = "تأیید", Config = new System.Text.Json.Nodes.JsonObject { ["assignment"] = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""") } },
+            new SimpleNode { Id = "late", Type = "boundaryTimer", Name = "پایان مهلت", AttachedTo = on, Value = value, Config = new System.Text.Json.Nodes.JsonObject { ["businessTime"] = true } },
+            new SimpleNode { Id = "done", Type = "end", Name = "پایان" },
+            new SimpleNode { Id = "over", Type = "end", Name = "مهلت گذشت" },
+        ],
+        Flows = [new SimpleFlow { From = "a", To = "done" }, new SimpleFlow { From = "late", To = "over" }],
+    };
+
+    [Theory]
+    [InlineData("P3D", "duration", "P3D")]
+    [InlineData("date:${due}", "date", "${due}")]
+    public async Task ATimerOnATaskIsWrittenOnItsEdgeAndReadBack(string value, string type, string read)
+    {
+        var xml = BpmnWriter.Write(Timed(value));
+        var r = await Linter.Run(xml, Expr, null);
+        Assert.True(r.CanPublish, string.Join(" | ", r.Issues.Select(i => i.Message)));
+        // the timer is the task's deadline: none is missed
+        Assert.DoesNotContain(r.Issues, i => i.Code == "no_due");
+        var timer = Assert.Single(r.Model!.BoundariesOf("a"));
+        Assert.Equal(("late", true, type, read, true), (timer.Id, timer.CancelActivity, timer.Event!.Timer!.Type, timer.Event.Timer.Value, timer.Event.Timer.BusinessTime));
+        Assert.Equal("over", r.Model.Flows[Assert.Single(timer.Outgoing)].Target);
+        Assert.Empty(timer.Incoming);
+
+        var doc = System.Xml.Linq.XDocument.Parse(xml);
+        (double X, double Y, double W, double H) Bounds(string id)
+        {
+            var b = doc.Descendants(BpmnParser.BpmnDi + "BPMNShape").Single(s => (string?)s.Attribute("bpmnElement") == id).Element(BpmnParser.Dc + "Bounds")!;
+            double Of(string name) => double.Parse(b.Attribute(name)!.Value, System.Globalization.CultureInfo.InvariantCulture);
+            return (Of("x"), Of("y"), Of("width"), Of("height"));
+        }
+        var (task, own, over, done) = (Bounds("a"), Bounds("late"), Bounds("over"), Bounds("done"));
+        // its middle is on the task's lower edge, within the task's width
+        Assert.Equal(task.Y + task.H, own.Y + own.H / 2);
+        Assert.InRange(own.X + own.W / 2, task.X, task.X + task.W);
+        // where it leads stands apart from where the task does
+        Assert.True(over.X > task.X && Math.Abs(over.Y - done.Y) >= 36, $"{over} {done}");
+    }
+
+    [Theory]
+    [InlineData("ghost")]
+    [InlineData("done")]
+    [InlineData(null)]
+    public void ATimerOnNoActivityIsLeftOut(string? on)
+    {
+        var model = Timed("P3D", on!);
+        model.Flows.Add(new SimpleFlow { From = "a", To = "late" });
+        var m = BpmnWriter.Normalize(model);
+        Assert.DoesNotContain(m.Nodes, n => n.Type == "boundaryTimer");
+        Assert.DoesNotContain(m.Flows, f => f.From == "late" || f.To == "late");
+        Assert.Contains(m.Flows, f => f.To == "a" && m.Nodes.Single(n => n.Id == f.From).Type == "start");
+    }
+
+    [Fact]
+    public void NothingLeadsToATimerOnATask()
+    {
+        var model = Timed("P3D");
+        model.Nodes.Reverse();
+        model.Flows.Add(new SimpleFlow { From = "a", To = "late" });
+        var m = BpmnWriter.Normalize(model);
+        Assert.DoesNotContain(m.Flows, f => f.To == "late");
+        Assert.Contains(m.Flows, f => f.To == "a" && m.Nodes.Single(n => n.Id == f.From).Type == "start");
+    }
 }

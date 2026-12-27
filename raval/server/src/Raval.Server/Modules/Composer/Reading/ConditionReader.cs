@@ -66,7 +66,9 @@ internal static partial class ConditionReader
         }
         if (Between(text, c, labels, said, negative) is { } two0) return Known(two0);
         // «اگر باز هم پرداخت نشد»: asked once more, not what was answered before
-        var again = c.At.FindIndex(i => text.Word(i) is "باز" or "دوباره" or "مجددا" or "همچنان" or "هنوز" || text.Word(i) == "بازهم") is >= 0 and <= 3 and var once && text.Clauses.Any(x => x.IsCondition && x.Index < c.Index && x.Part == c.Part && c.At.Skip(once + 1).Select(text.Word).Count(w => Lexicon.Work.Contains(w) && x.At.Any(i => text.Word(i) == w)) > 0);
+        var again = c.At.FindIndex(i => text.Word(i) is "باز" or "دوباره" or "مجددا" or "همچنان" or "هنوز" || text.Word(i) == "بازهم") is >= 0 and <= 3 and var once && text.Clauses.Any(x => x.IsCondition && x.Index < c.Index && x.Part == c.Part && c.At.Skip(once + 1).Select(text.Word).Count(w => Lexicon.Work.Contains(w) && x.At.Any(i => text.Word(i) == w)) > 0
+            // («کتاب را پس نداد … باز هم پس نداد»: the same words, whatever the work is called)
+            || text.Clauses.Any(x => x.IsCondition && x.Index < c.Index && x.Part == c.Part && c.At.Skip(once + 1).Select(text.Word).Where(w => w is not ("هم" or "را" or "رو")).ToList() is { Count: > 0 } said2 && said2.All(w => x.At.Any(i => text.Word(i) == w))));
         if (again && !reading.Approved(c) && !reading.SaidNo(c))
         {
             var fact1 = "این بار " + Fact(text, c.With([.. c.At.Where(i => text.Word(i) is not ("باز" or "بازهم" or "دوباره" or "مجددا" or "همچنان" or "هنوز" or "هم"))]));
@@ -151,6 +153,8 @@ internal static partial class ConditionReader
     {
         var found = new List<PlanCondition>();
         var past = 0;
+        // («اگر مشتری تا ۳ تماس پاسخ نداد»، «بعد از سه بار مراجعه نکرد»: how often it was tried, nothing is compared)
+        if (c.At.Count > 3 && Lexicon.Negative.Contains(text.Word(c.At[^1])) && text.Word(c.At[^1]) is not ("نبود" or "نباشد" or "نباشه" or "نیست") && Enumerable.Range(1, c.At.Count - 2).Any(k => text.Word(c.At[k]) is "تماس" or "بار" or "نوبت" or "مرتبه" or "دفعه" or "تذکر" or "اخطار" or "پیگیری" or "مراجعه" && (text.Tokens[c.At[k - 1]].Number || PersianAmount.TryParse(text.Word(c.At[k - 1]), out _)))) return found;
         for (var k = 0; k < c.At.Count; k++)
         {
             var (op, length) = text.Starts(c.At[k], Lexicon.More) is > 0 and var more ? (ConditionOps.Gt, more)
@@ -576,10 +580,14 @@ internal static partial class ConditionReader
         else if (state && (at.Count > 1 || at.Count == 1 && text.Word(at[0]) is var said0 && (Lexicon.State(said0) || said0.Length > 4 && said0.EndsWith('ی') || said0 is "موجود" or "معتبر" or "خالی" or "ازاد" or "فعال" or "سالم" or "ممکن" or "مجاز"))) raw += " است";
         // («اگر جا باشد»)
         else if (state && at.Count == 1 && text.Word(at[0]) is "جا" or "ظرفیت" or "فضا" or "موجودی" or "اعتبار" or "بودجه" or "سهمیه" or "وقت") raw += " هست";
-        else if ((at.Count > 1 || at.Count == 1 && text.Word(at[0]) is "حل" or "رفع" or "تعمیر" or "پیدا" or "تکمیل" or "تسویه" or "انجام" or "نصب") && last is "شد" or "نشد" or "شود" or "نشود") raw += " شد";
+        else if ((at.Count > 1 || at.Count == 1 && text.Word(at[0]) is "حل" or "رفع" or "تعمیر" or "پیدا" or "تکمیل" or "تسویه" or "انجام" or "نصب" or "پرداخت" or "واریز" or "وصول" or "برگردانده" or "تحویل" or "ارسال" or "دریافت" or "فرستاده") && last is "شد" or "نشد" or "شود" or "نشود") raw += " شد";
         // the fact in the affirmative, whatever the condition asks
         foreach (var (no, yes) in new[] { ("نداشته است", "دارد"), ("داشته است", "دارد"), ("نشده", "شده"), ("نکرده", "کرده"), ("نداده", "داده"), ("نرسیده", "رسیده"), ("نداشت", "دارد"), ("ندارد", "دارد"), ("نداره", "دارد"), ("نکرد", "کرد"), ("نداد", "داد"), ("نپذیرفت", "پذیرفت"), ("داشت", "دارد") })
             raw = System.Text.RegularExpressions.Regex.Replace(raw, $@"(?<!\p{{L}}){no}(?!\p{{L}})", yes);
+        // («تجهیزات تا فردا برنگشت»: «برگشت»)
+        if (at.Count > 0 && Lexicon.Came.TryGetValue(text.Word(at[^1]), out var came) && text.Raw(at[^1], at[^1]) is var not && raw.EndsWith(not, StringComparison.Ordinal))
+            // («برگشت» alone is a noun: «برگشته است»)
+            raw = at.Count == 1 ? (came is "آمد" or "رسید" or "خرید" or "فرستاد" or "برگرداند" ? came == "آمد" ? "آمده" : came + "ه" : came.EndsWith('ه') ? came : came + "ه") + " است" : raw[..^not.Length] + came;
         // «انبار قطعه را تحویل می‌دهد و اگر در انبار نبود …»: what was just spoken of
         if (at.Count > 1 && text.Word(at[0]) == "در" && state && text.Clauses.LastOrDefault(x => x.Index < c.Index && x.Sentence == c.Sentence && x.HasVerb) is { } before && before.At.FindIndex(i => text.Word(i) == "را") is > 0 and var ra
             && !Lexicon.Finite.Contains(text.Word(before.At[ra - 1])) && text.Word(before.At[ra - 1]) is not ("ان" or "این" or "انها" or "خود")) raw = text.Raw(before.At[ra - 1], before.At[ra - 1]) + " " + raw;

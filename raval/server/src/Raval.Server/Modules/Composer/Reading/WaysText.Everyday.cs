@@ -395,7 +395,7 @@ internal sealed partial class WaysText
 
         // ------------------------------------------------------------- how long: of what they do elsewhere
         On("^ {who} باید? حداکثر? ظرف/حداکثر/تا/طی/در_مدت/در_عرض {dur} این/ان? کار/کارش/کارشان را? انجام <do> $", m => m.Acts("who") ? $"{m["who"]} {m["dur"]} مهلت دارد" : null),
-        On("^ {who} باید? حداکثر? ظرف/حداکثر/تا/طی/در_مدت/در_عرض {dur} پاسخ/جواب/پاسخش/جوابش/نظر/نظرش را? <do> $", m => m.Acts("who") ? $"{m["who"]} {m["dur"]} مهلت دارد" : null),
+        On("^ {who} باید? حداکثر? ظرف/حداکثر/تا/طی/در_مدت/در_عرض {dur} پاسخ/جواب/پاسخش/جوابش/نظر/نظرش را? <do> $", m => m.Acted("who") ? $"{m["who"]} {m["dur"]} مهلت دارد" : null),
         On("^ همه/تمام/کل این/ان مراحل/کارها/مرحله_ها باید? {x}? {dur} {v$}", m => m.Holds("v", "تمام", "انجام", "طی", "پایان") && m.Words("x").Count() <= 3 ? $"کل فرایند باید ظرف {m["dur"]} تمام شود" : null),
 
         // «اگر رد شد تمام»
@@ -625,11 +625,11 @@ internal sealed partial class WaysText
         return words.Any(w => w is "روز" or "ساعت" or "هفته" or "ماه") && words.Count <= 12 ? $"{plain}{(m.After("note") ? "،" : "")} {m["note"]}" : null;
     }
 
-    /// <summary>«اگر تا ۳ روز جواب نداد خودکار تأیید شده حساب می‌شود»: a reminder instead, and the person is told.</summary>
+    /// <summary>«اگر تا ۳ روز جواب نداد خودکار تأیید شده حساب می‌شود»: the case goes on without them when the time is over.</summary>
     private static string? Silence(Said m)
     {
-        m.Note($"شرح می‌گوید «{PersianText.Clean(m.Whole)}»؛ سامانه با گذشتن مهلت کسی را خودکار تأییدکننده حساب نمی‌کند. به‌جای آن در پایان مهلت یادآوری گذاشته شد.");
-        return "اگر مهلت گذشت به او یادآوری می‌شود";
+        var time = m.Whole is var said && System.Text.RegularExpressions.Regex.Match(said, @"(?:تا|ظرف|طی|بعد\s+از|پس\s+از)\s+(?:حداکثر\s+)?(?<d>[\p{L}0-9۰-۹]+\s+(?:و\s+[\p{L}0-9۰-۹]+\s+)?(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+(?:کاری|اداری))?)") is { Success: true } t ? t.Groups["d"].Value : null;
+        return time is null ? "اگر مهلت گذشت بدون او به مرحله بعد می‌رود" : $"اگر تا {time} انجام نشد بدون او به مرحله بعد می‌رود";
     }
 
     private static string? Begun(Said m)

@@ -438,6 +438,19 @@ internal sealed partial class CompileRun
             Error("unknown_field", $"{what}: نام اطلاعاتی که سنجیده می‌شود نیامده است.", reference);
             return null;
         }
+        if (FieldNamed(label, out var several) is { } hit) return hit;
+        if (several.Count > 1)
+            Error("unknown_field", $"{what}: چند اطلاعات به «{label}» می‌خورد ({CompileText.Quoted(several.Select(f => f.Label))})؛ نام دقیق یکی را بگویید.", reference);
+        else if (DroppedFrom(label) is { } form)
+            Error("unknown_field", $"{what}: «{label}» در فرم «{form.Title}» نیست (آن را بدون این اطلاعات برگزیدید) و سنجیده نمی‌شود.", reference);
+        else Error("unknown_field", $"{what}: اطلاعاتی به نام «{label}» در فرم‌ها نیست.", reference);
+        return null;
+    }
+
+    /// <summary>The field some words name; null for none, or several that fit (<paramref name="several"/>).</summary>
+    private FieldInfo? FieldNamed(string label, out List<FieldInfo> several)
+    {
+        several = [];
         var all = _forms.SelectMany(f => f.Fields).ToList();
         var n = ComposerText.Norm(label);
         var hit = all.FirstOrDefault(f => f.Aliases.Any(a => ComposerText.Norm(a) == n)) ?? all.FirstOrDefault(f => f.Key == label);
@@ -446,12 +459,7 @@ internal sealed partial class CompileRun
         if (words.Count == 1) return words[0];
         var near = all.Where(f => f.Aliases.Any(a => ComposerText.Similarity(a, label) >= 0.75)).ToList();
         if (words.Count == 0 && near.Count == 1) return near[0];
-        var several = words.Count > 1 ? words : near;
-        if (several.Count > 1)
-            Error("unknown_field", $"{what}: چند اطلاعات به «{label}» می‌خورد ({CompileText.Quoted(several.Select(f => f.Label))})؛ نام دقیق یکی را بگویید.", reference);
-        else if (DroppedFrom(label) is { } form)
-            Error("unknown_field", $"{what}: «{label}» در فرم «{form.Title}» نیست (آن را بدون این اطلاعات برگزیدید) و سنجیده نمی‌شود.", reference);
-        else Error("unknown_field", $"{what}: اطلاعاتی به نام «{label}» در فرم‌ها نیست.", reference);
+        several = words.Count > 1 ? words : near;
         return null;
     }
 

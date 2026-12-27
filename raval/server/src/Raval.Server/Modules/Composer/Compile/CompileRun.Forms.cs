@@ -266,7 +266,7 @@ internal sealed partial class CompileRun
         var n = ComposerText.Norm(label);
         var steps = Pipeline.PlanParser.Flatten(plan.Steps).ToList();
         return Reading.TextEvidence.Compared(steps).Any(f => ComposerText.Norm(f) == n)
-            || steps.SelectMany(x => new[] { x.Actor, x.Notice?.To, x.Escalation?.To }).OfType<PlanActor>().SelectMany(a => (a.Or ?? []).Append(a)).Any(a => a.Of is not null && ComposerText.Norm(a.Of) == n);
+            || steps.SelectMany(x => x.Everybody()).SelectMany(a => (a.Or ?? []).Append(a)).Any(a => a.Of is not null && ComposerText.Norm(a.Of) == n);
     }
 
     /// <summary>The one published form (not a list) the plan's case form looks like: a title that holds the other's words

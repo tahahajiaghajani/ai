@@ -31,6 +31,15 @@ internal static partial class ProcessName
     /// <summary>«مساعده: کارمند مبلغ را …»، «گزارش حادثه در شعبه: هر کس حادثه را دید …»: what stands before the first colon, on the line of what is done.</summary>
     [GeneratedRegex(@"^\s*(?<n>[^\s.،,؛;:()«»][^.،,؛;:()\n«»]{3,59})\s*:\s*\S")] private static partial Regex Before();
 
+    /// <summary>«همکاران می‌توانند درخواست وام بدهند».</summary>
+    [GeneratedRegex(@"^\s*[^.،,؛:()\n]{2,40}?\s(?:می[\s\u200c]?توان(?:د|ند)|می[\s\u200c]?تون(?:ه|ن))\s+(?<n>(?:درخواست|تقاضای?)\s+[^\s.،,؛:()]+(?:\s+[^\s.،,؛:()]+){0,2}?)\s+(?:(?:را|رو)\s+)?(?:بده|ثبت|بکن|کن|ارائه|ارسال|داشته)")] private static partial Regex May();
+    /// <summary>«متقاضی کارت اعتباری نوع کارت را وارد می‌کند»: what is asked for.</summary>
+    [GeneratedRegex(@"^\s*(?:متقاضی|متقاضیان|درخواست[\s\u200c]?کننده)\s+(?<n>(?:وام|تسهیلات|کارت|ضمانت[\s\u200c]?نامه|حساب|مرخصی|انتقال|مساعده|بیمه|اعتبار|مجوز|خسارت|حواله|دسته[\s\u200c]?چک)(?:\s+(?:اعتباری|بانکی|نقدی|هدیه|مسکن|ازدواج|ضروری|خودرو|ارزی|ریالی|جاری|خرد|کلان|استعلاجی|استحقاقی|درمانی|تکمیلی))?)(?![\p{L}\u200c])")] private static partial Regex Applicant();
+    /// <summary>«مأموریت‌ها به دو صورت داخلی و خارجی هستند»: how many kinds, in the first sentence.</summary>
+    [GeneratedRegex(@"^\s*[\p{L}\u200c]+(?:\s+[\p{L}\u200c]+){0,3}?\s+(?:(?:به|در|بر)\s+)?(?:دو|سه|چهار|پنج|شش|چند|[2-6۲-۶])\s+(?:نوع|دسته|گروه|حالت|صورت|شکل|مدل|طبقه|قسم|جور|سطح|رده)(?:ی|ٔ)?(?:[\u200c\s]?(?:ه[\u200c\s]?)?(?:اند|هستند|است))?(?=\s|[:،.]|$)")] private static partial Regex Kinds();
+
+    [GeneratedRegex(@"^\s*درخواست[\u200c\s]?ها(?:ی)?\s+(?<n>[\p{L}\u200c]+(?:\s+[\p{L}\u200c]+)?)\s+به\s+(?:شکل|صورت)\s")] private static partial Regex InForms();
+
     /// <summary>«فرایند خرید این مراحل را دارد»، «برای استخدام این مراحل لازم است»، «مراحل درخواست وام: …».</summary>
     [GeneratedRegex(Greeting + @"(?:(?:" + Flow + @"|روند|برای|جهت)\s+(?<n>" + Few + @")\s+(?:این|دارای|شامل|به\s+(?:این|ترتیب|شرح)|(?:یک|دو|سه|چهار|پنج|شش|چند|[0-9۰-۹]{1,2})[\s\u200c]*(?:تا\s+)?فرم)\s|(?:مراحل|روند|مسیر|گردش[\s\u200c]*کار)\s+(?<n>" + Few + @")\s*:)")] private static partial Regex Staged();
 
@@ -66,7 +75,12 @@ internal static partial class ProcessName
         if (Through().Match(text) is { Success: true } through && Named(through.Groups["n"].Value) is { } what) return PlanParser.Short($"{(through.Groups["v"].Value == "صادر" ? "صدور" : through.Groups["v"].Value)} {what}", 120);
         foreach (var asked in new[] { Asked(), For(), Mechanised(), Whoever(), Upon(), Staged(), Before() })
             if (asked.Match(text) is { Success: true } m && Named(m.Groups["n"].Value) is { } name) return name;
-        return null;
+        if (May().Match(text) is { Success: true } may && Named(may.Groups["n"].Value) is { } asks) return asks;
+        if (Applicant().Match(text) is { Success: true } applies) return "درخواست " + PersianText.Clean(applies.Groups["n"].Value).Trim();
+        // («مأموریت‌ها به دو صورت داخلی و خارجی هستند. …»)
+        if (Kinds().Match(text) is { Success: true } kinds && KindsText.Thing(kinds.Value) is { } thing) return Named(thing);
+        // («درخواست‌های تجهیزات به شکل خرید نو، تعمیر یا جابجایی ثبت می‌شود»)
+        return InForms().Match(text) is { Success: true } forms ? Named("درخواست " + forms.Groups["n"].Value) : null;
     }
 
     /// <summary>These words as a name: a few, no verb, nobody who does something, no heading of a list («مرحله اول»، «کارمند»).</summary>
@@ -74,6 +88,8 @@ internal static partial class ProcessName
     {
         var name = PersianText.Clean(words).Trim();
         name = Lead().Replace(name, "", 1);
+        // («درخواست‌های پشتیبانی دو دسته‌اند: …»)
+        name = KindsText.Thing(name) ?? name;
         if (Clean(name) is not { } bare) return null;
         name = bare;
         var said = ComposerText.Words(name).Select(Lexicon.Read).ToList();
@@ -82,7 +98,7 @@ internal static partial class ProcessName
         if (said[0] is "فرمها" || said is ["فرم", "ها" or "های", ..]) return null;
         // («ثبت درخواست: کارمند»: its first stage)
         if (said is ["ثبت", "درخواست"] or ["ثبت", "اولیه"] or ["درخواست"] or ["شروع", ..]) return null;
-        if (said[0] is "مرحله" or "گام" or "قدم" or "مراحل" or "فیلدها" or "فیلدهای" or "شرح" or "توضیح" or "نام" or "عنوان" or "موضوع" or "هدف" or "من" or "ما" or "این" or "ان" or "کار" or "داشته" || said[^1] is "به" or "از" or "در" or "با" or "و" or "برای" or "تا" or "یا") return null;
+        if (said[0] is "مرحله" or "گام" or "قدم" or "مراحل" or "فیلدها" or "فیلدهای" or "شرح" or "توضیح" or "نام" or "عنوان" or "موضوع" or "هدف" or "من" or "ما" or "این" or "ان" or "کار" or "داشته" or "نوع" or "انواع" or "اولویت" or "اولویتها" or "گزینه" or "گزینهها" or "گزینههای" || said[^1] is "به" or "از" or "در" or "با" or "و" or "برای" or "تا" or "یا") return null;
         // («کارمند: مبلغ را وارد می‌کند»: who does it, no name)
         return Lexicon.Applicants.Concat(Lexicon.Anyone).Any(a => a.Length == said.Count && a.SequenceEqual(said)) || Lexicon.TitleHeads.Contains(said[0]) || said.Count <= 3 && (Lexicon.Jobs.Contains(said[0]) || Lexicon.Calling(said[0]) || Lexicon.Doer(said[0]) || said[0] is "واحد" or "اداره" or "بخش" or "گروه" or "کمیته" or "کمیسیون") ? null : PlanParser.Short(name, 120);
     }
