@@ -778,8 +778,20 @@ CSS variables with the theme's value as fallback (`var(--ant-color-primary, #426
 `process.css` — done, current and failed steps in the success, primary and error colours —, the records page's board,
 calendar and timeline in `views.css`). `app/palette.test.ts` refuses the first look's accents (`#1f4e8c` and its tints)
 and AntD's default blue anywhere in `web/src`, and checks every fallback against the theme. Colours people choose
-(board columns, workflow statuses), the charts' series, the infographics' themes and file-type icons are data, not
-accents.
+(board columns, workflow statuses), the charts' series, the infographics' themes, file-type icons and the kinds of a
+BPMN diagram's elements are data, not accents.
+
+**Diagrams** (`web/src/modules/process/bpmn/`): the BPMN designer and every viewer (a process's versions, the simple
+designer's and the composer's previews, a case's diagram) draw each kind of element in a soft fill and a matching
+stroke — start events green, end events red, other events amber, user, manual and plain tasks indigo, system tasks
+(service, script, business rule, send, receive) violet, call activities and sub-processes slate, gateways orange, data
+and notes neutral —, flows in a calm slate with clear arrowheads, labels in a dark ink in Vazirmatn, a faint band under
+each step and a dotted grid that moves and scales with the diagram. `look.ts` holds the colours, `renderer.ts` (a
+renderer over bpmn-js's) hands them to bpmn-js only where the model has no colours of its own, so colours set in the
+model win and nothing of the look goes into the saved XML; `diagram.css` makes the palette, the context pad and the zoom
+buttons the app's soft cards, their icons in the colours of what they add. A case's diagram is drawn in the quiet tone
+(white steps, slate lines), so that `process.css`'s highlights — done green, current in the primary colour and failed red,
+those two with a halo — are its only colour; on paper the grid, the band and the tools are left out.
 
 **Permissions:** make them findable everywhere.
 

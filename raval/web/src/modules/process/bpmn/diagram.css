@@ -1,0 +1,171 @@
+/* The diagrams' canvas and tools (docs/spec/DEMO.md §5; the figure's own colours are look.ts's, drawn by renderer.ts):
+   a dotted grid that moves and scales with the diagram (bpmn.tsx's followGrid sets its spacing and offset), the palette,
+   the context pad and the zoom buttons as the app's soft cards with their icons in the colours of what they add, the
+   selected and the hovered element outlined in the primary colour, and the app's font in bpmn-js's menus. Accents are
+   AntD's CSS variables with the theme's values as fallbacks; the kinds' colours are --bpmn-* variables set on the frame
+   (look.ts's lookVars). The canvas keeps diagram-js's own left-to-right layout (process.css). */
+
+.bpmn-host .bpmn-canvas {
+  background-color: var(--ant-color-bg-container, #ffffff);
+  background-image: radial-gradient(circle, var(--bpmn-grid) 1.1px, transparent 1.4px);
+  background-size: var(--bpmn-grid-size, 20px) var(--bpmn-grid-size, 20px);
+  background-position: var(--bpmn-grid-x, 0px) var(--bpmn-grid-y, 0px);
+}
+
+/* bpmn-js's accents (selection, bendpoints, resizers, lasso, the dragged element, focus) become the primary colour */
+.bpmn-host .bio-theme-parent {
+  --bio-primary: var(--ant-color-primary, #4263eb);
+  --bio-primary-surface: var(--ant-color-primary-bg, #f0f5ff);
+  --bio-focus: var(--ant-color-primary, #4263eb);
+  --bio-focus-surface: var(--ant-color-primary-bg, #f0f5ff);
+  --bio-canvas-accent: var(--ant-color-primary, #4263eb);
+  --bio-canvas-accent-subtle: var(--ant-color-primary-border, #c2d4ff);
+  --bio-radius-sm: 6px;
+  --bio-radius-md: 8px;
+  --bio-radius-lg: 10px;
+}
+.bpmn-host .djs-parent {
+  --popup-font-family: Vazirmatn, Tahoma, sans-serif;
+  --search-font-family: Vazirmatn, Tahoma, sans-serif;
+  --hover-tooltip-font-family: Vazirmatn, Tahoma, sans-serif;
+}
+
+/* the hovered element shows the outline the selected one has, lighter */
+.bpmn-host .djs-shape.hover:not(.selected) > .djs-outline {
+  visibility: visible;
+  stroke: var(--ant-color-primary-border, #c2d4ff);
+}
+
+/* a step's shade (renderer.ts) is not drawn while the step is dragged or is a drop or connect target; diagram-js's
+   feedback on a shape's first drawing goes to the drawing over the shade */
+.bpmn-host .djs-dragger .raval-shadow,
+.bpmn-host .djs-dragging .raval-shadow,
+.bpmn-host .connect-ok > .djs-visual > .raval-shadow,
+.bpmn-host .connect-not-ok > .djs-visual > .raval-shadow,
+.bpmn-host .drop-not-ok > .djs-visual > .raval-shadow,
+.bpmn-host .new-parent > .djs-visual > .raval-shadow,
+.bpmn-host .attach-ok > .djs-visual > .raval-shadow {
+  display: none;
+}
+.bpmn-host .djs-shape.connect-ok .djs-visual > .raval-shadow + * {
+  fill: var(--shape-connect-allowed-fill-color) !important;
+}
+.bpmn-host .djs-shape.connect-not-ok .djs-visual > .raval-shadow + *,
+.bpmn-host .djs-shape.drop-not-ok .djs-visual > .raval-shadow + * {
+  fill: var(--shape-drop-not-allowed-fill-color) !important;
+}
+.bpmn-host .djs-shape.new-parent .djs-visual > .raval-shadow + * {
+  fill: var(--shape-drop-allowed-fill-color) !important;
+}
+.bpmn-host .djs-element.attach-ok .djs-visual > .raval-shadow + * {
+  stroke-width: 5px !important;
+  stroke: var(--shape-attach-allowed-stroke-color) !important;
+}
+
+/* ---- the palette: a soft card of smaller icons, each in the colour of what it adds */
+.bpmn-host .djs-palette {
+  top: 12px;
+  left: 12px;
+  width: 52px;
+  padding: 5px;
+  background: var(--ant-color-bg-elevated, #ffffff);
+  border: 1px solid var(--ant-color-border-secondary, #f0f0f0);
+  border-radius: 14px;
+  box-shadow: 0 1px 2px var(--ant-color-fill-tertiary, rgba(0,0,0,0.04)), 0 6px 20px var(--ant-color-fill-secondary, rgba(0,0,0,0.06));
+}
+.bpmn-host .djs-palette.two-column.open {
+  width: 92px;
+}
+.bpmn-host .djs-palette .entry,
+.bpmn-host .djs-palette .djs-palette-toggle {
+  width: 38px;
+  height: 38px;
+  margin: 1px;
+  line-height: 38px;
+  font-size: 22px;
+  border-radius: 10px;
+  color: var(--ant-color-text-secondary, rgba(0,0,0,0.65));
+  transition: background-color 0.15s, color 0.15s;
+}
+.bpmn-host .djs-palette .entry:hover,
+.bpmn-host .djs-palette .djs-palette-toggle:hover {
+  background: var(--ant-color-fill-tertiary, rgba(0,0,0,0.04));
+}
+.bpmn-host .djs-palette .separator {
+  margin: 4px 6px;
+  padding: 0;
+  border-bottom: 1px solid var(--ant-color-border-secondary, #f0f0f0);
+}
+.bpmn-host .djs-palette .entry[data-action="create.start-event"] { color: var(--bpmn-start); }
+.bpmn-host .djs-palette .entry[data-action="create.intermediate-event"] { color: var(--bpmn-event); }
+.bpmn-host .djs-palette .entry[data-action="create.end-event"] { color: var(--bpmn-end); }
+.bpmn-host .djs-palette .entry[data-action="create.exclusive-gateway"] { color: var(--bpmn-gateway); }
+.bpmn-host .djs-palette .entry[data-action="create.task"] { color: var(--bpmn-human); }
+.bpmn-host .djs-palette .entry[data-action="create.subprocess-expanded"] { color: var(--bpmn-call); }
+.bpmn-host .djs-palette .entry[data-action="create.data-object"],
+.bpmn-host .djs-palette .entry[data-action="create.data-store"],
+.bpmn-host .djs-palette .entry[data-action="create.participant-expanded"],
+.bpmn-host .djs-palette .entry[data-action="create.group"] { color: var(--bpmn-data); }
+/* the tool in use */
+.bpmn-host .djs-palette .entry.highlighted-entry {
+  background: var(--ant-color-primary-bg, #f0f5ff);
+  color: var(--ant-color-primary, #4263eb) !important;
+}
+
+/* ---- the context pad: the same cards, a little larger than bpmn-js's, three to a row */
+.bpmn-host .djs-context-pad {
+  width: 96px;
+}
+.bpmn-host .djs-context-pad .entry {
+  width: 28px;
+  height: 28px;
+  margin: 0 4px 4px 0;
+  line-height: 28px;
+  font-size: 20px;
+  border-radius: 8px;
+  color: var(--ant-color-text-secondary, rgba(0,0,0,0.65));
+  background-color: var(--ant-color-bg-elevated, #ffffff);
+  box-shadow: 0 0 0 1px var(--ant-color-border-secondary, #f0f0f0), 0 2px 6px var(--ant-color-fill-secondary, rgba(0,0,0,0.06));
+  transition: background-color 0.15s, color 0.15s;
+}
+.bpmn-host .djs-context-pad .entry:hover {
+  background: var(--ant-color-primary-bg, #f0f5ff);
+  color: var(--ant-color-primary, #4263eb);
+}
+.bpmn-host .djs-context-pad .entry[data-action="append.end-event"] { color: var(--bpmn-end); }
+.bpmn-host .djs-context-pad .entry[data-action="append.gateway"] { color: var(--bpmn-gateway); }
+.bpmn-host .djs-context-pad .entry[data-action="append.append-task"] { color: var(--bpmn-human); }
+.bpmn-host .djs-context-pad .entry[data-action="append.intermediate-event"] { color: var(--bpmn-event); }
+.bpmn-host .djs-context-pad .entry[data-action="connect"] { color: var(--bpmn-flow); }
+.bpmn-host .djs-context-pad .entry[data-action="delete"]:hover {
+  background: var(--ant-color-error-bg, #fff2f0);
+  color: var(--ant-color-error, #e03131);
+}
+
+/* ---- the zoom buttons: one card at the canvas's top right */
+.bpmn-host .raval-zoom {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--ant-color-bg-elevated, #ffffff);
+  border: 1px solid var(--ant-color-border-secondary, #f0f0f0);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px var(--ant-color-fill-tertiary, rgba(0,0,0,0.04)), 0 6px 20px var(--ant-color-fill-secondary, rgba(0,0,0,0.06));
+}
+.bpmn-host .raval-zoom .ant-btn {
+  color: var(--ant-color-text-secondary, rgba(0,0,0,0.65));
+}
+
+/* ---- on paper: no grid, shades or tools; the strokes and the ink carry the diagram in black and white too */
+@media print {
+  .bpmn-host .bpmn-canvas { background-image: none; }
+  .bpmn-host .raval-shadow,
+  .bpmn-host .raval-zoom,
+  .bpmn-host .djs-palette,
+  .bpmn-host .djs-context-pad { display: none; }
+}
