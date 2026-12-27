@@ -18,9 +18,9 @@ internal sealed partial class Bands
     /// <summary>How much: an amount with what compares it, or two amounts.</summary>
     private const string Range = @"(?:" + Compares + @"(?:(?>\s+)" + Amount + @"){1,10}|" + Number + @"(?:(?>\s+)" + Amount + @"){0,4}(?>\s+)(?:تا|الی)(?:(?>\s+)" + Amount + @"){1,5})";
     private const string Amount = @"(?:" + Number + @"|هزار|میلیون|میلیارد|تومان|تومن|ریال|یورو|دلار|درصد|دقیقه|روز|هفته|ماه|سال|ساعت|نفر|متر|مترمربع|تن|کیلو|عدد|تا|الی|و)(?![\p{L}\u200c])";
-    private const string Of = @"(?:مبلغ|بودجه|ارزش|قیمت|هزینه|رقم|سقف|اعتبار|مدت|تعداد|متراژ|سابقه)";
+    private const string Based = @"(?:مبلغ|بودجه|ارزش|قیمت|هزینه|رقم|سقف|اعتبار|مدت|تعداد|متراژ|سابقه)";
     /// <summary>What is measured, by the first word of its name.</summary>
-    internal const string Measured = @"(?:مبلغ|مبالغ|بودجه|ارزش|قیمت|بها|بهای|هزینه|رقم|سقف|اعتبار|جمع|مجموع|برآورد|مدت|طول|تعداد|شمار|ظرفیت|متراژ|مساحت|زیربنا|سابقه|میزان|مقدار|وزن|حجم|درصد|امتیاز|نمره)";
+    internal const string Measured = @"(?:مبلغ|مبالغ|بودجه|ارزش|قیمت|بها|بهای|هزینه|رقم|سقف|اعتبار|جمع|مجموع|برآورد|مدت|طول|تعداد|شمار|ظرفیت|متراژ|مساحت|زیربنا|سابقه|میزان|مقدار|وزن|حجم|درصد|امتیاز|نمره|ساعت|ساعات)";
 
     private const string Are = @"(?:است|هست|هستند)(?![\p{L}\u200c])";
     /// <summary>What says that an amount is called so.</summary>
@@ -48,7 +48,7 @@ internal sealed partial class Bands
     /// <summary>«خرید جزئی یعنی تا ۵۰ میلیون تومان و خرید عمده یعنی بالاتر از آن»، «خرید جزئی تا ۵۰ میلیون تومان است و خرید عمده بیشتر از ۵۰ میلیون تومان».</summary>
     [GeneratedRegex(First + ItsAmount + "(?:" + Then + "(?:" + ItsAmount + "|" + ItsName + ")){1,4}" + Last0)] private static partial Regex Means();
     [GeneratedRegex(@"[^.؟!\n؛;]+")] private static partial Regex Sentence();
-    [GeneratedRegex(Begin + @"(?:بر[\s\u200c]?اساس|از(?>\s+)نظر|از(?>\s+)لحاظ|به(?>\s+)لحاظ|بر[\s\u200c]?حسب|با(?>\s+)توجه(?>\s+)به)(?>\s+)(?<y>" + Of + @"(?:(?>\s+)(?!(?:به|دسته|طبقه|تقسیم|سه|دو|چهار|چند|می)" + End + ")" + Word + @")?)")] private static partial Regex By();
+    [GeneratedRegex(Begin + @"(?:بر[\s\u200c]?اساس|از(?>\s+)نظر|از(?>\s+)لحاظ|به(?>\s+)لحاظ|بر[\s\u200c]?حسب|با(?>\s+)توجه(?>\s+)به)(?>\s+)(?<y>" + Based + @"(?:(?>\s+)(?!(?:به|دسته|طبقه|تقسیم|سه|دو|چهار|چند|می)" + End + ")" + Word + @")?)")] private static partial Regex By();
     /// <summary>What somebody enters that has an amount, by its whole name: «تعداد همراهان»، «مدت سفر».</summary>
     [GeneratedRegex(Begin + @"(?<y>" + Measured + @"(?:(?>\s+)(?!(?:و|را|رو|یا|هم|است|باشد|به|با|از|که|زیر|تا|بالای|بیش|بیشتر|بین|کمتر|ثبت|وارد|پر|تکمیل|درخواست(?>\s+)(?:را|می)|اعلام|مشخص|تعیین|انتخاب|می)" + End + ")" + Word + @"){0,3}?)(?=(?>[^\S\n]*)(?:[،,.؛:()\n]|$)|(?>\s+)(?:و|را|رو|هم|ثبت|وارد|پر|تکمیل|درخواست|اعلام|مشخص|تعیین|انتخاب|می)" + End + ")")] private static partial Regex Entered();
     [GeneratedRegex(@"[0-9۰-۹]")] private static partial Regex Digit();
@@ -62,7 +62,8 @@ internal sealed partial class Bands
     public static string Between(string text) => From().Replace(Two().Replace(text, " تا "), "بین ");
 
     private readonly List<(string Kind, string Range)> _of = [];
-    private string _label = "", _by = "مبلغ";
+    private string _label = "", _by = "مبلغ", _told = "";
+    private readonly HashSet<string> _placed = [];
 
     /// <summary>The kinds, as choices of one piece of information that is on no form.</summary>
     public IReadOnlyList<(string Label, string Option)> Kinds => [.. _of.Select(o => (_label, o.Kind))];
@@ -124,7 +125,9 @@ internal sealed partial class Bands
         if (_of.Count < 2) { _of.Clear(); return null; }
         // («تا ۲۰۰ میلیون خرد است …»، «مبلغ تا ۲۰۰ میلیون خرد است …»: of what is told of them later, «خرید خرد را …»)
         var measured = Regex.IsMatch(x, "^" + Measured + End);
-        return !Settle(text, said.Value, x.Length > 0 && !measured ? x : things.Count == 1 ? things[0] : KindsText.Before(rest, kinds) ?? "درخواست", measured ? x : null) ? text
+        // («جلسات تا ۱۰ نفر کوچک … هستند. جلسه کوچک را …»: by the word it is told of with later)
+        string Later(string thing) => kinds.Any(k => Of(thing, k).IsMatch(rest)) ? thing : KindsText.Before(rest, kinds) ?? thing;
+        return !Settle(text, said.Value, x.Length > 0 && !measured ? Later(x) : things.Count == 1 ? Later(things[0]) : KindsText.Before(rest, kinds) ?? "درخواست", measured ? x : null) ? text
             : (text[..said.Index].TrimEnd() + " " + text[(said.Index + said.Length)..].TrimStart('.', '؛', ' ', '\n')).Trim();
     }
 
@@ -153,8 +156,14 @@ internal sealed partial class Bands
     {
         if (_of.Count == 0) return text;
         var one = string.Join("|", _of.Select(o => Regex.Escape(o.Kind)));
-        return Between(Regex.Replace(text, Regex.Escape(_label) + $@"\s+(?<o>(?:{one})(?:\s+یا\s+(?:{one}))*)\s+باشد", m => string.Join(" یا ", Regex.Split(m.Groups["o"].Value, @"\s+یا\s+").Select(o => $"{_by} {_of.First(x => x.Kind == o).Range} باشد"))));
+        return Between(Regex.Replace(text, Regex.Escape(_label) + $@"\s+(?<o>(?:{one})(?:\s+یا\s+(?:{one}))*)\s+باشد", m => string.Join(" یا ", Regex.Split(m.Groups["o"].Value, @"\s+یا\s+").Select(o => { _placed.Add(o); return $"{_by} {_of.First(x => x.Kind == o).Range} باشد"; }))));
     }
+
+    /// <summary>What was said of the kinds and is in no condition of the text: of none of them anything was told as of a case, or one is still spoken of by its name («خرید عمده»); null where all of it is said.</summary>
+    public string? Lost(string text) => _of.Count > 0 && (_placed.Count == 0 || _of.Any(o => !_placed.Contains(o.Kind) && Of(_label[(_label.IndexOf(' ') + 1)..], o.Kind).IsMatch(text))) ? _told : null;
+
+    /// <summary>«خرید عمده»، «خریدهای عمده».</summary>
+    private static Regex Of(string thing, string kind) => new(Begin + Regex.Escape(Bare(thing)) + @"(?:[\s\u200c]?های?)?\s" + Regex.Escape(kind) + End);
 
     [GeneratedRegex(@"[0-9۰-۹](?:(?!\s(?:تا|الی|و)\s)[^،,()])*$")] private static partial Regex Last();
     [GeneratedRegex("تومان|تومن|ریال")] private static partial Regex Currency();
@@ -168,7 +177,8 @@ internal sealed partial class Bands
         if (_of.All(o => ComposerText.Norm(o.Kind) != ComposerText.Norm(kind))) _of.Add((kind, range));
     }
 
-    private static string Bare(string thing) => Regex.Replace(thing.Trim(), @"[\u200c\s]?ها(?:ی)?$", "");
+    /// <summary>«خریدهای»، «جلسات» as one of them.</summary>
+    private static string Bare(string thing) => string.Join(' ', Regex.Replace(thing.Trim(), @"[\u200c\s]?ها(?:ی)?$", "").Split(' ', StringSplitOptions.RemoveEmptyEntries).Select((w, i) => i == 0 ? KindsText.Singular(w) : w));
     /// <summary>The kind is spoken of there.</summary>
     private static bool Used(string rest, string kind) => Regex.IsMatch(rest, Begin + Regex.Escape(kind) + End);
     /// <summary>«جزئیه»: «جزئی», as it is called elsewhere.</summary>
@@ -180,9 +190,10 @@ internal sealed partial class Bands
         // («تا ۲۰۰ میلیون تومان خرد، بین ۲۰۰ تا ۵۰۰ میلیون متوسط»: one currency)
         if (_of.Select(o => Currency().Match(o.Range)).FirstOrDefault(m => m.Success) is { } money) for (var k = 0; k < _of.Count; k++) if (Scaled().IsMatch(_of[k].Range)) _of[k] = (_of[k].Kind, _of[k].Range + " " + money.Value);
         _label = "نوع " + Bare(thing);
+        _told = sentence.Trim();
         if ((by ?? (By().Match(sentence) is { Success: true } told ? told.Groups["y"].Value.Trim() : Compared(text, Bare(thing)))) is { } compared) { _by = compared; return true; }
         Held.AddRange(_of.Select(o => o.Kind));
-        Unsure.Add(sentence.Trim());
+        Unsure.Add(_told);
         _of.Clear();
         return false;
     }
@@ -224,7 +235,8 @@ internal sealed partial class Bands
         {
             // («قیمت واحد»: of one of them, no sum)
             Measure.Money => w.Contains("واحد") || !LabelTypes.Amount(label) && w[0] is not ("رقم" or "بودجه" or "اعتبار" or "ارزش" or "بها" or "بهای") ? 0 : w[0] is "سقف" or "اعتبار" || w.Any(x => x is "پیش" or "پیشپرداخت") ? 1 : 2,
-            Measure.Time => w[0] is "مدت" or "طول" || Counts.Contains(w[0]) && time ? 2 : w[0] is "سابقه" ? 1 : 0,
+            // («ساعت اضافه‌کار»: how many; «ساعت شروع» is none)
+            Measure.Time => w[0] is "مدت" or "طول" || Counts.Contains(w[0]) && time || w[0] is "ساعت" or "ساعات" && LabelTypes.Of(label) == "number" ? 2 : w[0] is "سابقه" ? 1 : 0,
             Measure.People => !Counts.Contains(w[0]) || time ? 0 : people || w.Length == 1 ? 2 : 1,
             Measure.Percent => w.Contains("درصد") ? 2 : 0,
             Measure.Area => w[0] is "متراژ" or "مساحت" or "زیربنا" ? 2 : w[0] is "طول" or "مقدار" or "میزان" ? 1 : 0,

@@ -180,6 +180,7 @@ internal sealed partial class ProcessReading
         said = bands.Restore(ChoiceText.Rewrite(said, known, bands.Kinds) ?? said);
         said = WaysText.Rewrite(said, known, Remarks) ?? said;
         said = bands.Restore(ChoiceText.Rewrite(said, known, bands.Kinds) ?? said);
+        if (bands.Lost(said) is { } lost) Unsure.Add(lost);
         said = LadderText.Rewrite(said, known) ?? said;
         var told = SpokenText.Rewrite(said, known);
         Told = told is not null || plain is { Guessed: true };

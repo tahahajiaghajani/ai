@@ -23,7 +23,7 @@ internal static partial class StartText
     private const string Is = @"(?:(?>\s+)(?:است|هست|می[\s\u200c]?باشد)|[\u200c\s]?ه)";
 
     /// <summary>«درخواست را خود کارمند ثبت می‌کند»، «درخواست را کارمند با مقصد و تاریخ ثبت می‌کند»، «درخواست را کارمند می‌دهد و مبلغ را می‌نویسد».</summary>
-    [GeneratedRegex(Lead + Request + @"(?>\s+)(?:را|رو)(?>\s+)(?:هم(?>\s+))?" + Who + Fields + @"?(?>\s+)(?<v>(?:(?:ثبت|وارد|پر|تکمیل|ارسال|ایجاد|شروع|آغاز)(?>\s+))?" + Does + @")(?<r>(?>\s+)و(?>\s+)[^\s.][^.\n]{2,159})?(?>\s*)$")] private static partial Regex Told();
+    [GeneratedRegex(Lead + Request + @"(?>\s+)(?:را|رو)(?>\s+)(?:(?:هم|اول|ابتدا|نخست)(?>\s+))?" + Who + Fields + @"?(?>\s+)(?<v>(?:(?:ثبت|وارد|پر|تکمیل|ارسال|ایجاد|شروع|آغاز)(?>\s+))?" + Does + @")(?<r>(?>\s+)و(?>\s+)[^\s.][^.\n]{2,159})?(?>\s*)$")] private static partial Regex Told();
     /// <summary>«درخواست توسط کارشناس هر واحد با ذکر مبلغ ثبت می‌شود»، «درخواست با مبلغ و شرح توسط کارمند ثبت می‌شود».</summary>
     [GeneratedRegex(Lead + Request + Fields + @"?(?:(?>\s+)هم)?" + By0 + Who + Fields + @"?(?>\s+)(?:ثبت|وارد|ارسال|ایجاد|تکمیل|پر|داده|شروع|آغاز)(?>\s+)می[\s\u200c]?(?:شود|شه|گردد)(?>\s*)$")] private static partial Regex By();
     /// <summary>«ثبت درخواست با کارشناس هر واحد است».</summary>
@@ -34,6 +34,8 @@ internal static partial class StartText
     [GeneratedRegex(Lead + @"(?:(?:این(?>\s+))?(?:فرایند|فرآیند|کار|روال|روند|پرونده|گردش(?>\s+)کار)(?>\s+))?(?:با|از)(?>\s+)(?:ثبت|ارسال|ارائهٔ?|ارائه\u200cی|تکمیل|پر(?>\s+)کردن|وارد(?>\s+)کردن)(?>\s+)" + Request + Fields + "?" + By0 + Who + Fields + @"?(?>\s+)(?:شروع|آغاز)(?>\s+)می[\s\u200c]?(?:شود|شه|گردد)(?:(?>[\s،,]+)(?:که|و)(?>\s+)(?<x>[^\s.][^.\n]{2,159}))?(?>\s*)$")] private static partial Regex Begins();
     /// <summary>«ثبت درخواست تنخواه توسط کارمند با مبلغ و شرح هزینه است»، «مرحله اول ثبت …»: what is entered then, told without a verb of its own.</summary>
     [GeneratedRegex(@"^(?>\s*)(?<b>(?:(?:مرحله|گام|قدم)(?>[\s\u200c]*)(?:ی[\s\u200c])?(?:[0-9۰-۹]{1,2}|یک|اول|نخست)(?>[\s:،,]+))?)ثبت(?>\s+)(?:اولیه(?>\s+))?(?<o>" + Word + @"(?:(?>\s+)(?!(?:را|رو|توسط|با|از|هم|خود)" + End + ")" + Word + @"){0,3}?)" + Fields + "?" + By0 + Who + Fields + "?" + Is + @"(?>\s*)$")] private static partial Regex Registers();
+    /// <summary>«متصدی درخواست پرداخت را با مبلغ و شماره شبا ثبت می‌کند»: whoever enters what is asked for.</summary>
+    [GeneratedRegex(Lead + Who + @"(?>\s+)" + Request + @"(?>\s+)(?:را|رو)" + Fields + @"(?>\s+)(?:ثبت|وارد|پر|تکمیل|ارسال|ایجاد)(?>\s+)" + Does + @"(?>\s*)$")] private static partial Regex Files();
     [GeneratedRegex(Lead)] private static partial Regex Opening();
     /// <summary>«… ثبت می‌کند | و پس از تأیید، مسئول تدارکات …»: what comes later stays where it is told.</summary>
     [GeneratedRegex(@"(?<=(?:کند|کنند|کنه|کنن|دهد|دهند|نویسد|شود|شه))(?>[\s،,]+)و(?>\s+)(?=(?:سپس|بعد|پس|در(?>\s+)نهایت|در(?>\s+)پایان)" + End + ")")] private static partial Regex AndThen();
@@ -84,6 +86,9 @@ internal static partial class StartText
     /// <summary>Somebody began it before: they ask for it or write something down, and nobody had looked at it by then.</summary>
     private static bool Begun(IReadOnlyList<Match> before, bool called = false)
         => before.Select(x => Judged(x.Value)).FirstOrDefault(j => j.Count > 0) is not [true, ..] && before.Any(x => Began().IsMatch(x.Value) && !After().IsMatch(x.Value) && (!called || Asks(x.Value)));
+
+    /// <summary>The first thing somebody does before is to look at it or approve it: it was asked for by then.</summary>
+    private static bool Looked(IReadOnlyList<Match> before) => before.Any(x => Theirs(x.Value)) && before.Select(x => Judged(x.Value)).FirstOrDefault(j => j.Count > 0) is [true, ..];
 
     /// <summary>What is measured in what is decided before is written down here («اگر مبلغ بیشتر از … باشد … . متصدی مبلغ را ثبت می‌کند»).</summary>
     private static bool Enters(string said, IEnumerable<string> before) => Measured().Matches(said).Select(m => m.Value).ToHashSet() is { Count: > 0 } its && before.Any(x => x.Any(char.IsDigit) && Measured().Matches(x).Any(m => its.Contains(m.Value)));
@@ -146,11 +151,13 @@ internal static partial class StartText
             {
                 // («اگر مبلغ بیشتر از ۱۰ میلیون باشد مدیر مالی تأیید می‌کند وگرنه رئیس شعبه. متصدی مبلغ و شرح را ثبت می‌کند»: it is written down before it is decided)
                 if (decided && Enters(s.Value, before.Select(x => x.Value)) && words.Count > 0 && (Lexicon.TitleHeads.Contains(words[0]) || Lexicon.Jobs.Contains(words[0]) || Lexicon.Doer(words[0]))) return Moved(before, s);
+                // («مدیر مالی پرداخت را تأیید می‌کند و صندوق … . متصدی درخواست پرداخت را با مبلغ و شماره شبا ثبت می‌کند»: by somebody who does nothing else before)
+                if (Looked(before) && Files().Match(Parts(s.Value).Own) is { Success: true } files && Somebody(files.Groups["w"].Value, out _) && !before.Any(x => ComposerText.ContainsWords(x.Value, files.Groups["w"].Value))) return Moved(before, s);
                 continue;
             }
             if (before.FirstOrDefault(Says) is { } looks && n < 4 && Looks().IsMatch(looks.Value) && !After().IsMatch(looks.Value) && !before.Any(x => Began().IsMatch(x.Value))) return Moved(before, s);
             // («مدیر مستقیم درخواست را تأیید می‌کند و کارشناس آن را ثبت می‌کند. کارمند درخواست را با … ثبت می‌کند»: what was approved was asked for before; «… ابتدا کارمند …» says so itself)
-            if (decided || before.Any(x => Theirs(x.Value)) && !Begun(before) && (AtFirst().IsMatch(s.Value) || ComposerText.Words(s.Value).Any(w => w is "درخواست" or "تقاضا") && before.Select(x => Judged(x.Value)).FirstOrDefault(j => j.Count > 0) is [true, ..])) return Moved(before, s);
+            if (decided || AtFirst().IsMatch(s.Value) && before.Any(x => Theirs(x.Value)) && !Begun(before) || ComposerText.Words(s.Value).Any(w => w is "درخواست" or "تقاضا") && Looked(before)) return Moved(before, s);
             break;
         }
         for (var n = 1; n < all.Count; n++)

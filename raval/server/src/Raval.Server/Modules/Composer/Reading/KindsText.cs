@@ -365,7 +365,7 @@ internal static partial class KindsText
     private static string OfPeople(string word) => ComposerText.Norm(word) is "کارکنان" or "پرسنل" or "کارمندان" ? "کارمند" : word.EndsWith("یان", StringComparison.Ordinal) && word.Length > 5 ? Regex.Replace(word, "(?<=[وا])یان$|ان$", "")
         : word.EndsWith("ان", StringComparison.Ordinal) && word.Length > 5 && Lexicon.People(ComposerText.Norm(word[..^2])) ? word[..^2] : word;
 
-    private static string Singular(string word)
+    internal static string Singular(string word)
     {
         var w = Regex.Replace(word, @"(?:\u200c|(?<=\p{L}))ها(?:ی)?$", "");
         return w == word && Lexicon.Singular(ComposerText.Norm(word)) is var known && known != ComposerText.Norm(word) ? known : w;
