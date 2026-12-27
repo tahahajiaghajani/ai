@@ -125,7 +125,7 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         return new ReadPlan
         {
             Quotes = SaidIn.Of(plan, description, instructions, words),
-            Plan = plan, Notes = [.. read.Notes], Unread = unread, Doubts = [.. read.Doubts], StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known, Proposed = [.. standing.Select(f => f.Label)],
+            Plan = plan, Notes = [.. read.Notes.Distinct()], Unread = unread, Doubts = [.. read.Doubts], StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known, Proposed = [.. standing.Select(f => f.Label)],
             UnreadInstructions = [.. reading.Changes.Where(c => c.Kind == SaidChange.Unread).Select(c => c.Said).Distinct()],
             Done = [.. reading.Changes.Select(c => Told(c, read)).OfType<string>().Distinct()],
         };

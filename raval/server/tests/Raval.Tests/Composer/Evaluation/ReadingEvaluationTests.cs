@@ -41,7 +41,7 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [InlineData("fresh", 192, 1, 27)]
     [InlineData("final", 108, 3, 17)]
     [InlineData("last", 100, 0, 21)]
-    [InlineData("next", 107, 0, 23)]
+    [InlineData("next", 108, 0, 23)]
     [InlineData("after", 113, 0, 22)]
     [InlineData("later", 112, 0, 22)]
     [InlineData("newest", 121, 0, 22)]

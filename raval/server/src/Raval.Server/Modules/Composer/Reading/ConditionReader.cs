@@ -199,23 +199,27 @@ internal static partial class ConditionReader
                 to = from + 1;
             }
             // «۵۰ میلیون یا بیشتر»: the number comes first
+            var first = k;
             if (value is null)
             {
                 for (var j = k - 1; j >= Math.Max(0, k - 6); j--)
-                    if (PersianAmount.TryParse(string.Join(' ', c.At.Skip(j).Take(k - j).Select(text.Word)), out _)) value = text.Raw(c.At[j], c.At[k - 1]);
+                    if (PersianAmount.TryParse(string.Join(' ', c.At.Skip(j).Take(k - j).Select(text.Word)), out _)) (value, first) = (text.Raw(c.At[j], c.At[k - 1]), j);
                     else if (value is not null) break;
                 if (value is null) continue;
             }
             // «مبلغ قسط بیش از ۳۰ درصد حقوق»: a share of something else is no number to compare with, but a question
             if ((ComposerText.Words(value).Contains("درصد") || to < c.At.Count && text.Word(c.At[to]) == "درصد") && Math.Max(to, c.At.Skip(from).ToList().FindIndex(i => text.Word(i) == "درصد") + from + 1) is var share && share < c.At.Count && text.Word(c.At[share]) is { Length: > 2 } of0
                 && !Lexicon.Finite.Contains(of0) && !Lexicon.Continuous.Contains(of0) && !text.Tokens[c.At[share]].Comma && of0 is not ("بیشتر" or "کمتر" or "بالاتر" or "افزایش" or "کاهش" or "باشد" or "تخفیف" or "بود" or "رشد" or "را" or "یا")) return [];
-            var before = c.At.Skip(past).Take(Math.Max(0, k - past)).ToList();
+            var before = c.At.Skip(past).Take(Math.Max(0, first - past)).ToList();
             while (past == 0 && before.Count > 0 && text.Starts(before[0], Lexicon.Next) is > 0 and var opens) before.RemoveRange(0, Math.Min(opens, before.Count));
             // («در کلاس مبتدی، بین ۵۰ تا ۸۰ در متوسط و بالای ۸۰ در پیشرفته»: ways of a list, no information they are compared with)
             if (!c.IsCondition && found.Count == 0 && before.Count > 1 && text.Word(before[0]) is "در" or "به" or "با" && (text.Tokens[c.At[k]].Comma || before.Skip(1).Any(i => text.Tokens[i].Comma && !text.Tokens[i].InParens))) return [];
             var after = c.At.Skip(to).Take(3).Concat(c.At.Skip(from).Take(to - from)).ToList();
             var money = c.At.Skip(from).Take(to - from + 1).Any(i => Money.Contains(text.Word(i))) || ComposerText.Words(value).Any(Money.Contains);
-            var field = found.Count > 0 && before.All(i => Noise.Contains(text.Word(i))) ? found[^1].Field : LabelFor(text, before, after, labels, money);
+            var field = found.Count > 0 && before.All(i => Noise.Contains(text.Word(i))) ? found[^1].Field
+                // («قیمت پایه زیر ۱۰۰ میلیون … ۱۰۰ میلیون و بالاتر …»: the same amount, of the same thing)
+                : first < k && before.All(i => Noise.Contains(text.Word(i))) && text.Clauses.Where(x => x.Index < c.Index && x.Index >= c.Index - 8 && x.Part == c.Part).Reverse().SelectMany(x => Comparisons(text, x, labels, said)).FirstOrDefault(x => x.Field is { Length: > 0 } && PersianAmount.TryParse(x.Value, out var its) && PersianAmount.TryParse(value, out var mine) && its.Value == mine.Value) is { } same ? same.Field
+                : LabelFor(text, before, after, labels, money);
             // «مرخصی‌های بیش از یک هفته» where «تعداد روز» was entered: in what it is counted in
             if (field is null && !money) (field, value) = Counted(text, labels, value);
             // «… بیشتر از یک ماه باشد …، اگر بیشتر از ۱۰ روز باشد …»: the length of time just compared, or the only one entered
@@ -333,6 +337,13 @@ internal static partial class ConditionReader
         // («اگر ساعت بیشتر از ۴ بود» is how long, not «ساعت پایان»)
         bool Fits(SaidLabel l) => l.Options.Count == 0 && !l.YesNo && !l.Paper && (LabelTypes.Of(l.Label) != "time" || after.Any(i => text.Raw(i, i).Contains(':'))) && !(LabelTypes.Of(l.Label) is "textarea" or "file" or "files" or "image" && ComposerText.Words(l.Label)[0] is not "مشخصات") && !(many && LabelTypes.Of(l.Label) is null or "text" or "textarea") && !(counts && LabelTypes.Of(l.Label) == "currency") && !(money && ComposerText.Words(l.Label)[0] is "تعداد" or "مدت" or "زمان" or "ساعت" or "طول" or "سابقه" or "سن" or "درصد" or "امتیاز" or "نمره" or "رتبه" or "سطح" or "اولویت" or "ظرفیت")
             && !((money || counts) && (LabelTypes.Of(l.Label) is "textarea" or "date" or "datetime" or "file" or "files" or "nationalCode" or "mobile" or "phone" or "orgUnit" or "email" || ComposerText.Words(l.Label)[0] is "شماره" or "کد" or "شناسه" or "نام" or "عنوان" or "موضوع" or "سریال" or "دلیل" or "علت" or "نوع" or "محل" or "نشانی" or "ادرس" or "وضعیت"));
+        // («بیش از پانصد هزار یورو» beside «مبلغ اعتبار» and «معادل یورویی»: what is said in that money; an amount in rials is not compared with what is in another)
+        if (money)
+        {
+            var coin = after.Select(text.Word).FirstOrDefault(LabelReader.Currencies.Contains);
+            if (coin is not null && labels.Where(l => Fits(l) && LabelTypes.In(l, coin)).ToList() is { Count: > 0 } such) return such.OrderByDescending(l => Score(l, before)).First().Label;
+            if (coin is null && labels.Any(l => Fits(l) && LabelTypes.Amount(l.Label) && !LabelTypes.In(l, null))) labels = [.. labels.Where(l => !LabelTypes.In(l, null))];
+        }
         // («جمع هزینه‌ها» is no «مبلغ هر هزینه»: a total is information of its own)
         if (before.Any(i => text.Word(i) is "جمع" or "مجموع" or "سرجمع") && !labels.Any(l => Fits(l) && ComposerText.Words(l.Label).Any(w => w is "جمع" or "مجموع" or "سرجمع" or "کل"))) return null;
         // («اگر میانگین نمره کمتر از ۳ شد»: none of the marks themselves)

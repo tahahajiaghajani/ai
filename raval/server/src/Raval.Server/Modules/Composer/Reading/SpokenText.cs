@@ -23,6 +23,7 @@ internal static partial class SpokenText
     /// <summary>Places called by a name («کدوم شرکت» → نام شرکت).</summary>
     private static readonly HashSet<string> Called = Lexicon.Set("شرکت رستوران مدرسه فروشگاه هتل موسسه بانک دوره کتاب سازمان مشتری همکار");
 
+    [GeneratedRegex(@"^\s*من\s[^.\n]{2,60}?\sهستم\s*\.")] private static partial Regex IAm();
     [GeneratedRegex(@"(?<!\p{L})(?:مدیرمون|مدیرم|مدیرمان|رئیسم|رییسم|رئیسمون|رییسمون|رئیسمان|سرپرستم|سرپرستمون)(?!\p{L})")] private static partial Regex MyManager();
     [GeneratedRegex(@"(?<!\p{L})(?:به|برای|واسه)\s+(?:خود\s+)?من(?!\p{L})|(?<!\p{L})(?:به|برای|واسه)\s+خودم(?!\p{L})|(?<!\p{L})بهم(?=\s+(?:خبر|پیام|بگن|بگه|اطلاع|زنگ|پیامک|ایمیل))|(?<!\p{L})برام(?!\p{L})")] private static partial Regex ToMe();
     [GeneratedRegex(@"(?<!\p{L})(?:خودم|من)(?!\p{L})")] private static partial Regex Me();
@@ -37,6 +38,8 @@ internal static partial class SpokenText
     /// <param name="names">Names of the directory: where somebody else's part begins.</param>
     public static string? Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names)
     {
+        // («من رئیس حراست هستم. رئیس واحد … بفرستد تا من قبول یا رد کنم؛ …»: whoever writes is somebody of the process, and wishes nothing for themselves)
+        if (IAm().IsMatch(text)) return null;
         var read = new ProcessText(text);
         text = read.Source;
         var at = Wish(read);

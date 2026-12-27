@@ -270,6 +270,7 @@ internal sealed partial class WaysText
     {
         var edits = new List<(int From, int To, string Text)>();
         var began = false;
+        Clause? start = null;
         for (var at = 0; at < Count && _text.PartOf(at) == 0; at = _ends[at])
         {
             var end = _ends[at];
@@ -277,7 +278,8 @@ internal sealed partial class WaysText
             if (_text.Clauses.Any(c => c.Key is not null && c.Sentence == _text.SentenceOf(at) && (c.Stage > 0 || began)) || Held(After(at), end) is not { } held)
             {
                 // («ثبت درخواست تعمیر توسط کارمند.»: begun too, without a verb)
-                began |= _text.Clauses.Any(c => (c.HasVerb || c.At.Any(i => Word(i) == "توسط")) && c.At.Count > 1 && c.At[0] >= at && c.At[^1] < end && Doers(c).Count > 0);
+                start ??= _text.Clauses.FirstOrDefault(c => (c.HasVerb || c.At.Any(i => Word(i) == "توسط")) && c.At.Count > 1 && c.At[0] >= at && c.At[^1] < end && Doers(c).Count > 0);
+                began |= start is not null;
                 continue;
             }
             var to = held.To < Count && _text.Tokens[held.To - 1].InParens && _text.Tokens[held.To - 1].End < _text.Source.Length && _text.Source[_text.Tokens[held.To - 1].End] is ')' or ']' ? _text.Tokens[held.To - 1].End + 1 : _text.Tokens[held.To - 1].End;
@@ -298,6 +300,15 @@ internal sealed partial class WaysText
                 edits.Add((_text.Tokens[at].Start, ends, ""));
                 edits.Add((_text.Tokens[filled.From].Start, _text.Tokens[filled.To].End, list));
                 began = true;
+                continue;
+            }
+            // («… . فرم شروع این فیلدها را داشته باشد: …» at the end of the text: it goes to where the case begins)
+            if (start is { At: [.., var starts] } && _text.SentenceOf(at) - _text.SentenceOf(starts) > 1 && Enumerable.Range(at, Math.Min(6, end - at)).Any(i => Word(i) is "فرم" && Word(i + 1) == "شروع"))
+            {
+                var into = _text.Tokens[starts].End;
+                while (into < _text.Source.Length && _text.Source[into] is ')' or '.') into++;
+                edits.Add((into, into, $". فیلدهای فرم: {list}. "));
+                edits.Add((_text.Tokens[at].Start, ends, ""));
                 continue;
             }
             edits.Add((_text.Tokens[After(at)].Start, ends, began ? $"فیلدهای فرم: {list}" : $"متقاضی {list} را وارد می‌کند"));

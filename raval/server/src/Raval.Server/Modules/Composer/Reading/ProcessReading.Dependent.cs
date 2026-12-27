@@ -70,9 +70,9 @@ internal sealed partial class ProcessReading
         }
         if (only is null || c.Otherwise || Compared(only, all) is not { } of) return false;
         var thing = c.At.Skip(from).Take(to - from).ToList();
-        if (thing.Count is 0 or > 24 || thing.Any(i => Lexicon.Approve.Contains(W(i)) || Lexicon.Review.Contains(W(i)) || Lexicon.Jobs.Contains(W(i)) && W(i) != "کارت")) return false;
+        if (thing.Count is 0 or > 24 || thing.Any(i => Lexicon.Approve.Contains(W(i)) || Lexicon.Review.Contains(W(i)) || Lexicon.Jobs.Contains(W(i)) && W(i) != "کارت" && !(thing.Contains(i - 1) && Lexicon.Paper(W(i - 1), W(i))))) return false;
         var labels = LabelReader.List(Text, thing);
-        if (labels.Count == 0 || !labels.All(l => ComposerText.Words(l.Label) is { Length: > 0 and <= 6 } w && (Lexicon.IsData([.. w.Select(Lexicon.Read)]) || Lexicon.Paper(w[0], w.Length > 1 ? w[1] : "") || LabelTypes.Of(l.Label) is not null))) return false;
+        if (labels.Count == 0 || !labels.All(l => ComposerText.Words(l.Label) is { Length: > 0 and <= 6 } w && (Lexicon.IsData([.. w.Select(Lexicon.Read)]) || Lexicon.Handed(w[0], w.Length > 1 ? w[1] : "") || LabelTypes.Of(l.Label) is not null))) return false;
         var asks = Passages.First(p => p.Labels.Any(l => Pipeline.PlanParser.SameLabel(l.Label, of.Field)));
         foreach (var l in labels)
         {
@@ -84,6 +84,9 @@ internal sealed partial class ProcessReading
         return true;
     }
 
+    /// <summary>«خرید» of «[نوع درخواست] = خرید»; null for another comparison.</summary>
+    private static string? Value((string Field, string When) said) => said.When.StartsWith($"[{said.Field}] = ", StringComparison.Ordinal) && said.When[(said.Field.Length + 5)..] is { Length: > 0 } value && !value.Contains('[') ? value : null;
+
     /// <summary>Those that were said to be asked in one case, once everything they may be compared with is read.</summary>
     private void AskedOnly()
     {
@@ -94,11 +97,31 @@ internal sealed partial class ProcessReading
                 var inside = Enumerable.Range(l.To + 1, Text.Tokens.Count - l.To - 1).TakeWhile((i, k) => Text.Tokens[i].InParens && (k == 0 || !Text.Tokens[i].Opens)).SkipWhile(i => W(i) is "فقط" or "تنها" or "صرفا").ToList();
                 if (inside.Count is >= 2 and <= 12 && Text.Starts(inside[0], OnlyFor) > 0) _only.Add((p, l.Label, new Clause { Index = -1, At = inside }));
             }
+        // (what is said of it more than once: «از دومی شماره صندوق می‌گیریم. سومی باید شماره صندوق بیاورد»)
+        var asked = new Dictionary<(Passage, string), (string Field, List<string> Values)>();
         foreach (var (p, label, only) in _only)
         {
-            if (p.Labels.FindIndex(l => ComposerText.Norm(l.Label) == ComposerText.Norm(label)) is not (>= 0 and var k) || p.Labels[k].When is not null) continue;
+            if (p.Labels.FindIndex(l => ComposerText.Norm(l.Label) == ComposerText.Norm(label)) is not (>= 0 and var k)) continue;
+            var key = (p, ComposerText.Norm(label));
+            if (p.Labels[k].When is not null && !asked.ContainsKey(key)) continue;
             var before = Passages.TakeWhile(x => x != p).Append(p).SelectMany(x => x.Labels).Where(l => l != p.Labels[k]).ToList();
-            if (Compared(only, before) is { } of) p.Labels[k] = p.Labels[k] with { When = of.When, Optional = false };
+            var of = Compared(only, before);
+            // «… = گم کردن کلید یا وارث»: of either
+            if (asked.TryGetValue(key, out var other))
+            {
+                if (of is { } more && more.Field == other.Field && Value(more) is { } value && other.Values.Count > 0)
+                {
+                    if (!other.Values.Contains(value)) other.Values.Add(value);
+                    p.Labels[k] = p.Labels[k] with { When = $"[{other.Field}] = {string.Join(" یا ", other.Values)}" };
+                }
+                else if (of?.When != p.Labels[k].When) Remarks.Add($"شرح «{label}» را در این حالت هم می‌خواهد: «{Text.Raw(only.At)}». شرط نمایش این فیلد را در طراح فرم کامل کنید.");
+                continue;
+            }
+            if (of is { } first)
+            {
+                p.Labels[k] = p.Labels[k] with { When = first.When, Optional = false };
+                asked[key] = (first.Field, Value(first) is { } one ? [one] : []);
+            }
             else
             {
                 p.Labels[k] = p.Labels[k] with { Optional = true };

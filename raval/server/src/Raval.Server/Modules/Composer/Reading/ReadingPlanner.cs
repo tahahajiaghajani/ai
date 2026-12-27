@@ -85,6 +85,10 @@ internal sealed partial class ReadingPlanner
                 // («مبلغ پیشنهادی» of «مبلغ بخشودگی درخواستی» and «مبلغ بخشودگی پیشنهادی»: only one of them has the word)
                 && !ComposerText.Words(f).Any(w => !Lexicon.Filler.Contains(w) && w is not ("مبلغ" or "مبالغ" or "هزینه" or "قیمت") && !amounts.Any(a => !PlanParser.SameLabel(a, f) && ComposerText.Words(a).Any(x => ProcessText.SameWord(x, w))) && ComposerText.Words(c.Text).Any(x => ProcessText.SameWord(x, w)))).DistinctBy(c => c.Text))
                 Notes.Add($"شرح نمی‌گوید «{c.Text}» دربارهٔ کدام مبلغ است؛ «{c.Field}» گرفته شد.");
+        // («اگر مبلغ بیشتر از ۱۰ هزار دلار باشد», where no amount in that money is entered)
+        foreach (var c in TextEvidence.Conditions(PlanParser.Flatten(Plan.Steps)).Where(c => c is { Field: not null, Text: not null, Value: not null, Op: ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte }).DistinctBy(c => c.Text))
+            if (ComposerText.Words(c.Text!).FirstOrDefault(LabelReader.Currencies.Contains) is { } coin && !(_labels.FirstOrDefault(l => PlanParser.SameLabel(l.Label, c.Field!)) is { } held && LabelTypes.In(held, coin)))
+                Notes.Add($"شرح در «{c.Text}» حد را به {coin} می‌گوید، ولی «{c.Field}» به {coin} نیست؛ عدد همان‌طور گذاشته شد. حد را به ریال بنویسید یا مبلغ به {coin} را هم در فرم بخواهید.");
         if (reading.Idle() is { Count: > 0 } idle) Notes.Add($"این جمله‌های شرح در طرح اثری نداشتند: {string.Join("؛ ", idle.Take(3).Select(s => $"«{PlanParser.Short(s, 160)}»"))}. اگر کاری از آن‌ها انتظار دارید، بگویید.");
         // (a length nobody says is the day it was written for)
         reading.Moments.Restore(Plan);
@@ -696,6 +700,10 @@ internal sealed partial class ReadingPlanner
 
     private readonly Dictionary<string, PlanCondition> _facts = new(StringComparer.Ordinal);
 
+    /// <summary>What came of the work before it («اگر رفع نشد»، «اگر موفق بود»، «اگر قطعه پیدا نکرد»), and not how something is.</summary>
+    private bool Outcome(Clause clause) => clause.At.Any(i => _reading.Text.Word(i) is "حل" or "رفع" or "برطرف" or "موفق" or "ناموفق" or "انجام" or "اتمام" or "تمام" or "تکرار" or "دوباره" or "هنوز" or "همچنان" or "ادامه" or "باقی" or "کافی" or "نتوانست" or "نتواند" or "توانست" or "بتواند"
+        or "نشد" or "نشود" or "نکرد" or "نکند" or "نداد" or "ندهد" or "نرسید" or "نیامد" or "برنگشت" or "نپذیرفت" or "نگرفت");
+
     /// <summary>A condition over a fact nobody is said to enter: someone enters it before — the applicant when it is about
     /// them, else whoever did the step before.</summary>
     private PlanCondition Entered(SaidCondition when, PlanStep before)
@@ -724,6 +732,9 @@ internal sealed partial class ReadingPlanner
         // (what is in stock is known to whoever keeps it)
         bool Keeps(ReadStep s) => s.Passage.Who.Any(w => ComposerText.Words(w.Actor.Text).Select(Lexicon.Read).Any(x => Lexicon.Office(x) is { } office && clause.At.Any(i => _reading.Text.Word(i) == office)));
         if (last is { Step.OnlyIf: { Step: null } } && !Reviews(last) && !Sought(last) && !Asks(last) && !Keeps(last) && clause.Sentence != last.Passage.Clauses[^1].Sentence && placed.LastOrDefault(s => s.Step != before && s.Step is { OnlyIf: null, Kind: StepKinds.Task } && Plan.Steps.Contains(s.Step) && Reviews(s)) is { } looked) last = looked;
+        // («اگر سفر خارجی باشد امور بین‌الملل اقدام می‌کند. اگر ویزا لازم باشد حراست …»: no outcome of a step that is only done in another case, so it is asked where everybody comes by, or where the case begins)
+        else if (last is { Step.OnlyIf: { Step: null } } && !Reviews(last) && !Sought(last) && !Asks(last) && !Keeps(last) && !Outcome(clause))
+            last = placed.LastOrDefault(s => s.Step != before && s.Step is { OnlyIf: null, Kind: StepKinds.Task or StepKinds.Approval } && Plan.Steps.Contains(s.Step));
         var about = clause.At.Any(i => _reading.Text.Starts(i, Lexicon.Applicants) > 0) && !(last is not null && (Reviews(last) || Sought(last) || Asks(last)) && (clause.Sentence - last.Passage.Clauses[^1].Sentence is 0 or 1 || Reviews(last) && _reading.Earlier.Contains(clause)
             // («… را بررسی می‌کند. گواهی باید مهر داشته باشد. اگر مشتری قسط معوق داشته باشد …»: only something nobody does between them)
             || clause.Sentence - last.Passage.Clauses[^1].Sentence == 2 && _reading.Text.Clauses.Where(c => c.Sentence == clause.Sentence - 1).All(_reading.SaysNothing)));
@@ -1192,7 +1203,7 @@ internal sealed partial class ReadingPlanner
             while (what.Count > 0 && (text.Starts(what[0], Lexicon.Leads) > 0 || text.Word(what[0]) is "این" or "ان" or "همین" or "باید" or "یک" or "همه" or "همگی" or "مستقیم" or "اخر" or "سر" or "اخرش")) what.RemoveAt(0);
             // («همه در آخر به حسابداری می‌رود که پرداخت کند»: what they do with it)
             while (what.Count > 0 && (text.Word(what[^1]) is "اخر" or "پایان" or "نهایت" or "انتها" or "مستقیم" or "مستقیما" or "هم" || text.Word(what[^1]) == "در")) what.RemoveAt(what.Count - 1);
-            if (what.Count == 0 && p.Clauses.FirstOrDefault(x => x.Index == c.Index + 1 && x.HasVerb && text.Word(x.At[0]) is "که" or "تا") is { } then && _reading.VerbNoun(then) is { } deed0 && Lexicon.Work.Contains(deed0)) return Named(Object(p, then) is { } of0 ? Written(then, deed0) + " " + of0 : Written(then, deed0), by);
+            if (what.Count == 0 && p.Clauses.FirstOrDefault(x => x.Index == c.Index + 1 && x.HasVerb && text.Word(x.At[0]) is "که" or "تا") is { } then && _reading.VerbNoun(then) is { } deed0 && Lexicon.Work.Contains(deed0)) return Named(Nominal.GetValueOrDefault(deed0, Written(then, deed0)).TrimEnd('ٔ') + (Object(p, then) is { } of0 ? " " + of0 : ""), by);
             return Named(what.Count is > 0 and <= 4 && !what.Any(i => text.Word(i) is "درخواست" or "پرونده" or "کار" or "موضوع" or "فرم" or "تقاضا" or "که" or "را" or "بعد" or "پس" || text.Tokens[i].Comma || Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.NounVerbs.Contains(text.Word(i))) ? "دریافت " + text.Raw(what) : "رسیدگی", by);
         }
 
@@ -1555,12 +1566,25 @@ internal sealed partial class ReadingPlanner
             var step = Plan.Steps[i];
             if (_steps.FirstOrDefault(s => s.Step == step)?.Passage is not { Clauses.Count: > 0, When: null, Otherwise: false } said || !_reading.EitherWay(said.Clauses[0])) continue;
             var approvals = Plan.Steps.Take(i).Where(s => s is { Kind: StepKinds.Approval, OnReject: null }).ToList();
+            // («برای وارث اداره حقوقی تأیید کند و بعد …. نتیجه هر چه بود …»: approvals of one way only, with nothing between the ways and this; not «در هر دو صورت حسابداری …», which is of the two ways)
+            if (approvals.Count == 0 && step.Kind == StepKinds.Notify && !said.Clauses[0].At.Take(4).Any(k => _reading.Text.Word(k) is "دو" or "سه" or "چهار" or "هردو") && i == 1 + Plan.Steps.FindIndex(s => s.Branches.Count > 0) && Plan.Steps[i - 1] is { Kind: StepKinds.Decision } ways && ways.Branches.SelectMany(b => PlanParser.Flatten(b.Steps)).All(s => s.Branches.Count == 0))
+            {
+                foreach (var way in ways.Branches) Onward(way.Steps, way.Steps.Count, [.. way.Steps.Where(s => s is { Kind: StepKinds.Approval, OnReject: null })]);
+                continue;
+            }
             if (approvals.Count == 0) continue;
             if (approvals.Any(a => a.OnlyIf is not null) || Plan.Steps.Take(i).Any(s => s.Branches.Count > 0)) { Notes.Add($"شرح می‌گوید «{step.Name}» در هر صورت انجام شود؛ اگر پرونده پیش از آن رد شود، بسته می‌شود و به این مرحله نمی‌رسد."); continue; }
-            for (var k = Plan.Steps.IndexOf(approvals[0]) + 1; k < i; k++)
+            Onward(Plan.Steps, i, approvals);
+        }
+
+        // a refusal goes on, and what is after it is of what was approved
+        static void Onward(List<PlanStep> steps, int until, List<PlanStep> approvals)
+        {
+            if (approvals.Count == 0) return;
+            for (var k = steps.IndexOf(approvals[0]) + 1; k < until; k++)
             {
-                var given = new PlanCondition { Text = "در صورت تأیید", Step = approvals.Last(a => Plan.Steps.IndexOf(a) < k).Id, Outcome = "approve" };
-                Plan.Steps[k].OnlyIf = Plan.Steps[k].OnlyIf is { } has ? new PlanCondition { All = [has, given] } : given;
+                var given = new PlanCondition { Text = "در صورت تأیید", Step = approvals.Last(a => steps.IndexOf(a) < k).Id, Outcome = "approve" };
+                steps[k].OnlyIf = steps[k].OnlyIf is { } has ? new PlanCondition { All = [has, given] } : given;
             }
             foreach (var a in approvals) a.OnReject = "continue";
         }

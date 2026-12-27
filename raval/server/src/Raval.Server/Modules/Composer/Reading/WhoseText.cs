@@ -27,7 +27,7 @@ internal static partial class WhoseText
     [GeneratedRegex(@"(?<=\s)(?<x>(?:همان|همین)\s+(?:موارد|معیار[\s\u200c]?ها|شاخص[\s\u200c]?ها|محور[\s\u200c]?ها|آیتم[\s\u200c]?ها|سؤال(?:ات|[\s\u200c]?ها)|سوال(?:ات|[\s\u200c]?ها)|ملاک[\s\u200c]?ها|عوامل))\s+(?:را|رو)\s+(?=(?:هم\s+|نیز\s+|دوباره\s+)?(?:نمره|امتیاز)\s)")] private static partial Regex SameMarks();
     [GeneratedRegex(@"(?<=\s)(?:همان|همین)\s+(?:امتیاز(?:ات|[\s\u200c]?ها)|نمر(?:ات|ه[\s\u200c]?ها))\s+(?:را|رو)\s+(?:(?:هم|نیز|دوباره|خودش|جداگانه|از\s+نظر\s+خود(?:ش)?)\s+)*(?:وارد|ثبت)\s+(?:می[\s\u200c]?)?(?:کنن?د|بکنن?د|کنه|بکنه)")] private static partial Regex MarksOver();
     [GeneratedRegex(@"(?<![\p{L}\u200c])یکی\s+از\s+(?<s>(?<w>کارشناس|متصدی|بازرس|حسابدار|کارپرداز|تکنسین|ارزیاب|راننده|کتابدار|انباردار)(?:ان|[\u200c]?ها|[\u200c]?یان|گان))\s+(?<x>(?!را\s|رو\s|خود|ما\s|به\s|که\s|از\s|در\s|هم\s|باید|این\s|آن\s|بانک|شعبه|واحد|اداره|بخش)[\p{L}\u200c]{3,})")] private static partial Regex OneOfThem();
-    [GeneratedRegex(@"(?<=^|[.\n؛]\s*)(?<x>[^\s.،,؛:\n][^.،,؛:\n]{1,40}?)\s+(?:اگر|اگه)\s+(?<v>(?:بود|باشد|باشه|داشت|دارد|داره|شد|بشه|بشود|نبود|نداشت|نشد|پیدا\s+شد|پیش\s+آمد|وجود\s+داشت|لازم\s+(?:بود|شد)))\s*[،,]?\s+(?=\p{L})")] private static partial Regex Late();
+    [GeneratedRegex(@"(?<=(?:^|[.\n؛])\s*(?:[0-9۰-۹]{1,2}\s*[-–.)]\s*|[-–•*]\s*)?)(?<x>\p{L}[^.،,؛:\n]{1,40}?)\s+(?:اگر|اگه)\s+(?<v>(?:بود|باشد|باشه|داشت|دارد|داره|شد|بشه|بشود|نبود|نداشت|نشد|پیدا\s+شد|پیش\s+آمد|وجود\s+داشت|لازم\s+(?:بود|شد)))\s*[،,]?\s+(?=\p{L})")] private static partial Regex Late();
     /// <summary>«ثبت درخواست، مسئول: کارمند، فرم: …»، «ثبت درخواست (مسئول: کارمند - فرم: …)».</summary>
     [GeneratedRegex(@"^(?<b>\s*(?:[-–—•▪●*]\s*)?(?:(?:" + StageWord + @"[\s\u200c]*" + Nth + @"|\(?[0-9۰-۹]{1,2})\s*[:：.)\-–]\s*)?)(?<w>[^\s:：()\n،,؛][^:：()\n،,؛]{1,59}?)\s*(?<o>[،,؛(\-–])\s*(?:" + Head + @"|نقش|سمت|assignee|owner)\s*[:：]\s*(?<p>[^\s،,؛:()\-–\n][^،,؛:()\-–\n]{1,59}?)\s*(?:(?<c>\))\s*(?<r>.*)|[،,؛\-–]\s*(?<r>\S(?:.*?\S)?)\s*(?:\)\s*)?)?$", RegexOptions.IgnoreCase)] private static partial Regex Keyed();
     /// <summary>«مرحله «ثبت سفارش»: نقش فروشنده، فرم شامل …»، «مرحله ثبت سفارش: فروشنده».</summary>
@@ -243,7 +243,9 @@ internal static partial class WhoseText
     private static List<string>? Theirs(string said, string text, IReadOnlyList<(string Kind, string Name)> names)
     {
         var parts = Between().Split(said);
-        if (parts.Length < 2 || !said.Contains(" با ", StringComparison.Ordinal) && !said.Contains("عهده", StringComparison.Ordinal) && !said.Contains(" دست ", StringComparison.Ordinal)) return null;
+        // («چاپ کارت کار متصدی باجه است»: one alone; «… با متصدی است» is read as it stands)
+        var one = said.Contains(" کار ", StringComparison.Ordinal) || said.Contains(" وظیفه", StringComparison.Ordinal);
+        if (parts.Length < 2 && !one || !one && !said.Contains(" با ", StringComparison.Ordinal) && !said.Contains("عهده", StringComparison.Ordinal) && !said.Contains(" دست ", StringComparison.Ordinal)) return null;
         var each = new List<(string Who, string Work)>();
         var now = "";
         foreach (var part in parts)
@@ -254,7 +256,7 @@ internal static partial class WhoseText
             each.Add((m.Groups["p"].Value.Trim(), m.Groups["w"].Value.Trim()));
             now = "";
         }
-        if (now.Length > 0 || each.Count < 2) return null;
+        if (now.Length > 0 || each.Count < (one ? 1 : 2)) return null;
         var kinds = Listed().Matches(text).SelectMany(m => Between().Split(m.Groups["l"].Value).SelectMany(x => x.Split(" یا "))).Select(x => x.Trim()).Where(x => x.Length > 1).ToList();
         return each.Any(x => kinds.Any(k => ComposerText.ContainsWords(x.Work, k))) ? null : [.. each.Select(x => StagesText.Told(x.Who, x.Work, ""))];
     }

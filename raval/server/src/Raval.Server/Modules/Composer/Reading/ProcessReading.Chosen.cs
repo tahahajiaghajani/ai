@@ -114,6 +114,8 @@ internal sealed partial class ProcessReading
         // «نوع درخواست فوری»، «رتبه خوب»، «ریسک بالا»، «مشکل نرم‌افزاری»: the information by its name, or by what it is of
         (Passage In, int At, List<string> Values)? Direct(Clause c, List<int> body)
         {
+            // («اگر نوع اعتبار مدت‌دار باشد», whose choices are said: it is no choice of «نوع ارز»)
+            if (Passages.SelectMany(p => p.Labels).Any(l => l.Options.Count > 0 && ComposerText.Words(l.Label).Select(Lexicon.Read).ToArray() is { Length: > 1 } own && own.Length < body.Count && own.Select((w, x) => ProcessText.SameWord(W(body[x]), w)).All(same => same))) return null;
             ((Passage In, int At, List<string> Values) Said, int Length)? best = null;
             foreach (var p in Passages.Where(p => p.Act is Act.Start or Act.Work or Act.Approve or Act.System && p.Clauses.Count > 0 && (p.Clauses[0].Index < c.Index || p.Clauses[0].Part < c.Part)))
                 for (var k = 0; k < p.Labels.Count; k++)

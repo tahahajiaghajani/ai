@@ -28,6 +28,8 @@ internal static partial class KindsText
     [GeneratedRegex(@"^\s*(?:(?:این|همه[\u200cٔ]?ی?|کلا|معمولا|برای|در)\s+)?(?<x>(?!(?:برای|در|به|ما)" + End + ")" + Word + @"(?:\s+(?!(?:به|بر|از)" + End + "|" + Count + End + ")" + Word + @"){0,2}?)\s+(?:(?:بر[\s\u200c]?اساس|از\s+نظر|از\s+لحاظ|به\s+لحاظ|بر[\s\u200c]?حسب|از\s+حیث)\s+(?<y>" + Word + @"(?:\s+" + Word + @")??)\s+)?(?:(?:به|در|بر)\s+)?" + Count + @"\s+(?<k>" + Kind + @")(?:ی|ٔ)?(?:" + Is + @"|\s+" + Done + @")?\s*[:،؛]?\s*(?<l>" + List + @")(?:\s+(?:هستند|هستن|است|باشند|وجود\s+دارند|دارند|" + Done + @"))?\s*$")] private static partial Regex Counted();
     /// <summary>«دو نوع وام داریم: …»، «ما دو جور پروژه داریم، کوچک و بزرگ».</summary>
     [GeneratedRegex(@"^\s*(?:(?:ما|کلا|در\s+بانک|اینجا|(?:در|برای)\s+این\s+(?:فرایند|روال|کار|بخش|بانک))\s+)?" + Count + @"\s+" + Kind + @"\s+(?<x>" + Word + @"(?:\s+" + Word + @")?)\s+(?:داریم|وجود\s+دارد|هست|است)\s*[:،]\s*(?<l>" + List + @")\s*$")] private static partial Regex WeHave();
+    /// <summary>«دستورها از چهار حالت خارج نیست: مسدودی کامل، توقیف مبلغ معین، رفع مسدودی و استعلام گردش حساب».</summary>
+    [GeneratedRegex(@"^\s*(?<x>" + Word + @"(?:\s+(?!از" + End + ")" + Word + @"){0,2}?)\s+از\s+(?:این\s+)?" + Count + @"\s+(?<k>" + Kind + @")(?:ی|ٔ)?\s+(?:خارج|بیرون)\s+(?:نیست|نیستند|نمی[\s\u200c]?شود)\s*[:،]\s*(?<l>" + List + @")\s*$")] private static partial Regex NoOther();
     /// <summary>«درخواست‌های تجهیزات به شکل خرید نو، تعمیر یا جابجایی ثبت می‌شود», told without how many: only where what is told later goes by them.</summary>
     [GeneratedRegex(@"^\s*(?<x>" + Word + @"(?:\s+(?!(?:به|بر|از)" + End + ")" + Word + @"){0,2}?)\s+به\s+(?<k>شکل|صورت|منظور|روش|شیوه)(?:[\u200c\s]?های?)?\s+(?<l>" + List + @")\s+(?:هستند|است|" + Done + @")\s*$")] private static partial Regex InForms();
     /// <summary>«اعتراض می‌تواند مربوط به خودپرداز، پایانه فروش یا اینترنت بانک باشد»، «دلیل انتقال ممکن است درخواست شخصی، نیاز سازمان یا ارتقا باشد».</summary>
@@ -81,13 +83,16 @@ internal static partial class KindsText
     /// <summary>«وام ضروری تا سقف ۵۰ میلیون تومان»: what one of the kinds says more of itself.</summary>
     [GeneratedRegex(@"\s+(?<d>(?:تا\s+سقف|با\s+سقف|تا\s+مبلغ|حداکثر|بالای|زیر|تا)\s+[^،,.؛;\n]{0,60}?(?:تومان|تومن|ریال|روز|ماه|سال|ساعت|هفته|درصد|نفر))(?=\s*(?:[،,.؛;]|و\s|یا\s|$))")] private static partial Regex Detail();
 
+    /// <summary>«توقیف مبلغ معین (که مبلغش هم باید ثبت شود)».</summary>
+    [GeneratedRegex(@"(?<k>(?<=[:،,]\s{0,3}|\sو\s|\sیا\s)\p{L}[^،,:()\n]{1,39}?)\s{0,3}\(\s{0,3}که\s+(?<f>[\p{L}]+?)(?:ش|\s+آن|\s+ان)?\s+(?:هم\s+|نیز\s+)?(?:باید\s+)?(?:ثبت|نوشته|وارد|درج|ذکر|مشخص|قید)\s+(?:شود|بشه|می[\s\u200c]?شود|گردد)\s*\)")] private static partial Regex WithIts();
+
     /// <summary>The text with its kinds beside what they are of; the same text where it tells of none.</summary>
     /// <param name="notes">What a kind said of itself that is in no choice.</param>
     /// <param name="amounts">Kinds that are only amounts (<see cref="Bands"/>): nobody chooses them.</param>
     public static string Rewrite(string text, List<string>? notes = null, IReadOnlyList<(string Label, string Option)>? amounts = null)
     {
         var known = amounts?.Select(a => ComposerText.Norm(a.Option)).ToHashSet(StringComparer.Ordinal) ?? [];
-        text = Whose(text);
+        text = Whose(OneByOne(text));
         if (Any().IsMatch(text)) text = Listed(text, notes);
         for (var pass = 0; pass < 3; pass++)
         {
@@ -96,8 +101,37 @@ internal static partial class KindsText
             text = next;
         }
         text = ByCases(text, known);
+        text = AskedOfSome(Needs(Called(Ordinals(text))));
         return Regex.IsMatch(text, @"\([^()\n]{2,80}،") ? GoesTo().Replace(text, m => ComposerText.Words(m.Groups["w"].Value).Select(Lexicon.Read).Any(w => Verb(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "تا" or "که") ? m.Value : $"به {m.Groups["w"].Value} {m.Groups["v"].Value}") : text;
     }
+
+    /// <summary>A choice of words that are its kinds: «نوع دستور (مسدودی کامل، توقیف مبلغ معین، …)».</summary>
+    [GeneratedRegex(Begin + @"(?:نوع|علت|دلیل|موضوع|وضعیت|دسته|دسته[\s\u200c]?بندی|گروه|طبقه|طبقه[\s\u200c]?بندی|سطح|شدت|اولویت|فوریت|هدف|منظور|روش)(?:\s" + Word + @"){0,3}\s\((?<l>[^()\n]{5,240})\)")] private static partial Regex Choice();
+
+    /// <summary>
+    /// «مسدودی و توقیف را مرکز عملیات اجرا می‌کند»، «استعلام به شعبه می‌رود» of «مسدودی کامل»، «توقیف مبلغ معین»، «استعلام گردش حساب»: kinds called by their first word, where no other begins with it, are told by the
+    /// whole of their names. Only where a case may stand: at the beginning of a sentence, after a comma, «و» or «برای».
+    /// </summary>
+    private static string Called(string text)
+    {
+        foreach (var list in Choice().Matches(text).Select(m => (At: m.Index + m.Length, Kinds: Items(m.Groups["l"].Value))).Where(x => x.Kinds.Count >= 2).ToList())
+        {
+            foreach (var kind in list.Kinds.Where(k => k.Contains(' ')))
+            {
+                var first = kind[..kind.IndexOf(' ')];
+                if (first.Length < 3 || NoWord.Contains(ComposerText.Norm(first)) || ComposerText.Norm(first) is "غیر" or "بدون" or "بیش" or "کمتر" or "نامه" or "درخواست" || list.Kinds.Count(k => k == first || k.StartsWith(first + " ", StringComparison.Ordinal)) > 1) continue;
+                var at = text.IndexOf(kind, StringComparison.Ordinal);
+                if (at < 0) continue;
+                // (a mention with the whole name is left as it is)
+                text = text[..(at + kind.Length)] + Regex.Replace(text[(at + kind.Length)..], @"(?<=(?:^|[.؛\n،,:]\s{0,3}|(?<![\p{L}\u200c])(?:و|ولی|اما|برای|در|اگر)\s))" + Regex.Escape(first) + "(?!" + Regex.Escape(kind[first.Length..]) + End + ")" + @"(?=\s(?:را|رو|هم|نیز|اما|ولی|باید|به|با|باشد|بود|است|و\s" + Word + @"\s(?:را|رو|هم|به|باید)|مستقیم|فقط)" + End + ")", kind);
+            }
+            // «بدرفتاری را می‌دهد به رئیس شعبه که پیگیری کند، اشتباه در تراکنش را به معاون شعبه که سند اصلاحی را صادر کند»: it goes to them, for that
+            foreach (var kind in list.Kinds)
+                text = Regex.Replace(text, @"(?<=(?:^|[.؛\n،,])\s{0,3}(?:و\s+)?)" + Regex.Escape(kind) + @"\s+(?:را|رو)\s+(?:(?:هم|نیز)\s+)?(?:" + Gives + @"\s+(?:به|دست)\s+(?<w>[^.؛\n،,]{3,50}?)|(?:به|دست)\s+(?<w>[^.؛\n،,]{3,50}?)(?:\s+" + Gives + @")?)\s+(?:که|تا)\s+(?=\p{L})", m => $"{kind} به {m.Groups["w"].Value} می‌رود تا ");
+        }
+        return text;
+    }
+    private const string Gives = @"(?:می[\s\u200c]?(?:ده(?:د|ند)?|سپار(?:د|ند|ه)|فرست(?:د|ند|ه))|ارجاع\s+(?:می[\s\u200c]?)?(?:ده(?:د|ند)?|کن(?:د|ه)|شود|شه))";
 
     /// <summary>The kinds a sentence lists.</summary>
     private static string Listed(string text, List<string>? notes)
@@ -162,10 +196,13 @@ internal static partial class KindsText
             if (Bullet().IsMatch(text.AsSpan(line, Math.Min(6, text.Length - line)))) continue;
             // («وام ضروری تا سقف ۵۰ میلیون تومان و وام مسکن»: how much of one is no part of its name)
             var said = KindWord().IsMatch(s.Value) ? Detail().Replace(s.Value, "") : s.Value;
+            // («توقیف مبلغ معین (که مبلغش هم باید ثبت شود)»: information of that kind alone)
+            var alone = new List<string>();
+            if (KindWord().IsMatch(said)) said = WithIts().Replace(said, m => { alone.Add($"{m.Groups["f"].Value} (فقط برای {m.Groups["k"].Value.Trim()})"); return m.Groups["k"].Value; });
             if (said.Contains('(')) continue;
             var before = text[..s.Index];
             var after = text[(s.Index + s.Length)..].TrimStart('.', '؛', ';', ' ');
-            foreach (var way in new[] { WeHave(), SoMany(), Counted(), Titled(), PartsInto(), CanBe(), Either(), IsOne(), InForms(), Several() })
+            foreach (var way in new[] { WeHave(), NoOther(), SoMany(), Counted(), Titled(), PartsInto(), CanBe(), Either(), IsOne(), InForms(), Several() })
             {
                 if (way.Match(said) is not { Success: true } m) continue;
                 var (thing, list) = (m.Groups["x"].Value, Items(m.Groups["l"].Value));
@@ -182,14 +219,18 @@ internal static partial class KindsText
                 {
                     if (list.Any(Somebody) || NoThing(ComposerText.Norm(thing)) && !Regex.IsMatch(thing, "^" + Named) || way == IsOne() && !m.Groups["c"].Success && !m.Groups["l"].Value.Contains(" است", StringComparison.Ordinal) || !list.Any(o => AsCase(after, Bare(o, thing)))) continue;
                 }
-                if (Label(thing, m.Groups["k"].Value, m.Groups["y"].Value) is not { } label) continue;
+                // («متقاضیان دو دسته‌اند: دانشجو و کارمند. اولی باید …»: people too, where what is told later goes by their kinds)
+                if (Label(thing, m.Groups["k"].Value, m.Groups["y"].Value, m.Groups["k"].Success || way == WeHave() || way == SoMany() ? () => Nth().IsMatch(after) || list.Count(o => AsCase(after, Bare(o, thing))) >= 2 : null) is not { } label) continue;
                 var of = Told(list);
                 // («سطح ۱، سطح ۲»: by the word they are counted with)
                 // («قراردادها خرید، خدمات یا اجاره‌اند»: said to be the kinds; after a colon alone they may be information)
                 var listed = way == Titled() || way == Several();
                 if (of.Count < 2 || of.Any(o => (listed ? Information(o) : Written(o)) && !(m.Groups["k"].Success && ComposerText.Words(o)[0] == ComposerText.Norm(m.Groups["k"].Value)))) continue;
-                if (said != s.Value) notes?.Add($"شرح می‌گوید «{s.Value.Trim()}»؛ {string.Join("، ", Detail().Matches(s.Value).Select(d => $"«{d.Groups["d"].Value}»"))} در فرم نیامده است. اگر فرم نباید بیش از آن بپذیرد، حد مجاز را در تنظیمات فیلد بگذارید.");
-                return Beside(before, after, label, thing, of, m.Groups["k"].Value, itself: way == IsOne() || way == CanBe() || way == Either()) ?? text;
+                if (Detail().IsMatch(s.Value) && KindWord().IsMatch(s.Value)) notes?.Add($"شرح می‌گوید «{s.Value.Trim()}»؛ {string.Join("، ", Detail().Matches(s.Value).Select(d => $"«{d.Groups["d"].Value}»"))} در فرم نیامده است. اگر فرم نباید بیش از آن بپذیرد، حد مجاز را در تنظیمات فیلد بگذارید.");
+                if (Beside(before, after, label, thing, of, m.Groups["k"].Value, itself: way == IsOne() || way == CanBe() || way == Either()) is not { } placed) return text;
+                var told = $"{label} ({string.Join("، ", of)})";
+                if (alone.Count > 0 && placed.IndexOf(told, StringComparison.Ordinal) is >= 0 and var stands) placed = placed.Insert(stands + told.Length, "، " + string.Join("، ", alone));
+                return placed;
             }
         }
         return text;
@@ -207,7 +248,9 @@ internal static partial class KindsText
         var told = Sentence().Matches(whole).ToList();
         var cases = told.FindIndex(x => kinds.Any(k => AsCase(x.Value.Trim(), k)));
         if ((told.FirstOrDefault(x => Enters().IsMatch(x.Value)) is { } enters && (cases < 1 || told.IndexOf(enters) < cases) ? enters
-            : cases > 0 ? told.Take(cases).LastOrDefault(x => DoesSomething().IsMatch(x.Value)) : null) is not { } starts) return null;
+            : cases > 0 ? told.Take(cases).LastOrDefault(x => DoesSomething().IsMatch(x.Value)) : null) is not { } starts)
+            // («متقاضیان دو دسته‌اند: دانشجو و کارمند. اولی باید …»: they are who begins, and nothing else is told of it)
+            return before.Trim().Length == 0 && cases <= 0 && OfPeople(Singular(ComposerText.Words(thing)[0])) is var who && Lexicon.Applicants.Any(a => a is [var one] && one == ComposerText.Norm(who)) ? $"{who} {label}{choices} را ثبت می‌کند. {after.TrimStart()}".TrimEnd() : null;
         var end = starts.Index + starts.Length;
         while (end < whole.Length && whole[end] is '.' or '؛' or ';') end++;
         return $"{whole[..(starts.Index + starts.Length)].TrimEnd()}. فرم شروع این فیلد را هم داشته باشد: {label}{choices}. {whole[end..].TrimStart()}".TrimEnd();
@@ -215,7 +258,7 @@ internal static partial class KindsText
 
     /// <summary>Information that has choices by its name and is entered somewhere without them: «نوع وام»، «منظور حواله»، «طبقه‌بندی»، «اندازه پروژه».</summary>
     private const string Typed = @"(?:نوع|دلیل|علت|موضوع|دسته[\s\u200c]?بندی|طبقه[\s\u200c]?بندی|دسته|طبقه|گروه|رده|سطح|درجه|شدت|اولویت|فوریت|اندازه|منظور|هدف|میزان|حالت|شکل|روش|شیوه|نحوه)";
-    [GeneratedRegex(Begin + @"(?<h>" + Typed + @")(?:\s+(?!(?:و|را|رو|هم|نیز|به|در|با|از|که|یا|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین|درخواست\s+(?:می|را))" + End + ")(?<w>" + Word + @")(?:\s+(?!(?:و|را|رو|هم|نیز|به|در|با|از|که|یا|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین)" + End + ")(?<w>" + Word + @"))?)?(?!\s*\()(?=\s*(?:[،,.؛;\n]|$)|\s+(?:و|را|رو|هم|نیز|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین)" + End + ")")] private static partial Regex Fields();
+    [GeneratedRegex(Begin + @"(?<!(?:هر|دو|سه|چهار|پنج|شش|چند|همه|همین|این|آن|ان)\s)(?<h>" + Typed + @")(?:\s+(?!(?:و|را|رو|هم|نیز|به|در|با|از|که|یا|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین|درخواست\s+(?:می|را))" + End + ")(?<w>" + Word + @")(?:\s+(?!(?:و|را|رو|هم|نیز|به|در|با|از|که|یا|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین)" + End + ")(?<w>" + Word + @"))?)?(?!\s*\()(?=\s*(?:[،,.؛;\n]|$)|\s+(?:و|را|رو|هم|نیز|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین)" + End + ")")] private static partial Regex Fields();
 
     /// <summary>Where the name of the information ends that these kinds are of; null when none is entered.</summary>
     private static int? Field(string text, string label, string thing, string kind = "", bool itself = false)
@@ -297,19 +340,24 @@ internal static partial class KindsText
     public static string? Thing(string words) => HowMany().Match(words) is { Success: true } m ? Regex.Replace(Regex.Replace(m.Groups["x"].Value, @"\s+(?:بر[\s\u200c]?اساس|از\s+نظر|از\s+لحاظ|به\s+لحاظ|بر[\s\u200c]?حسب|از\s+حیث)\s.*$", ""), @"^(\p{L}+)[\u200c]?ها(?:ی)?(?=\s|$)", "$1") : null;
 
     /// <summary>What the choice is called: «نوع مرخصی» of «مرخصی سه نوع است»، «اولویت» of «اولویت‌ها».</summary>
-    private static string? Label(string of, string kind = "", string by = "")
+    /// <param name="people">Whether the kinds of people are a choice here.</param>
+    private static string? Label(string of, string kind = "", string by = "", Func<bool>? people = null)
     {
         var words = PersianText.Clean(of).Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => ComposerText.Norm(w) is not ("هم" or "نیز" or "کلا" or "معمولا")).ToList();
         if (words.Count == 0) return null;
         if (words[0] == "انواع") return words.Count > 1 ? "نوع " + string.Join(' ', words.Skip(1).Select((w, i) => i == 0 ? Singular(w) : w)) : null;
         if (Regex.IsMatch(ComposerText.Norm(words[0]), "^" + Named + "(?:\\s?ها)?$")) { words[0] = Singular(words[0]); return string.Join(' ', words); }
         // (somebody is no thing of kinds: «کارکنان دو گروه‌اند»)
-        var one = Singular(words[0]);
-        if (Lexicon.People(ComposerText.Norm(one)) || Lexicon.Finite.Contains(ComposerText.Norm(one)) || ComposerText.Norm(one) is "ما" or "من" or "این" or "ان" or "فرم" or "فرایند" or "مرحله" or "مراحل" or "کار" or "وقت") return null;
+        var one = OfPeople(Singular(words[0]));
+        if (Lexicon.People(ComposerText.Norm(one)) && people?.Invoke() != true || Lexicon.Finite.Contains(ComposerText.Norm(one)) || ComposerText.Norm(one) is "ما" or "من" or "این" or "ان" or "فرم" or "فرایند" or "مرحله" or "مراحل" or "کار" or "وقت") return null;
         // («خرابی‌ها بر اساس شدت به سه سطح …»، «حواله به سه منظور …»)
         if (by.Trim() is { Length: > 1 } what) return $"{what} {one}";
         return (ComposerText.Norm(kind) is "منظور" or "هدف" or "روش" or "شیوه" or "سطح" or "رده" ? ComposerText.Norm(kind) : "نوع") + " " + one;
     }
+
+    /// <summary>«متقاضیان»، «کارکنان» as one of them.</summary>
+    private static string OfPeople(string word) => ComposerText.Norm(word) is "کارکنان" or "پرسنل" or "کارمندان" ? "کارمند" : word.EndsWith("یان", StringComparison.Ordinal) && word.Length > 5 ? Regex.Replace(word, "(?<=[وا])یان$|ان$", "")
+        : word.EndsWith("ان", StringComparison.Ordinal) && word.Length > 5 && Lexicon.People(ComposerText.Norm(word[..^2])) ? word[..^2] : word;
 
     private static string Singular(string word)
     {

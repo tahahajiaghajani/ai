@@ -1032,6 +1032,9 @@ internal sealed partial class WaysText : IWayWords
         // «هر کی خواست از خونه کار کنه، تاریخ شروع و … رو بنویسه»
         On("هر_کی/هرکی/هر_کس/هرکس/هر_کسی/هرکسی که? خواست/بخواد/بخواهد/می_خواهد/میخواد/می_خواد {x} ، {rest$}", m => m.Words("rest").Any(w => Lexicon.Enter.Contains(w) || w is "بنویسه" or "بنویسد" or "مینویسه" or "نویسد" or "بنویسند" or "بفرستد" or "بفرسته") && !m.Words("x").Any(w => w is "را" or "باید") ? $"متقاضی {m["rest"]}" : null),
         On("^ {app}? {who}? {obj}? {w} و {who2} {rest$}", Shared),
+        // «کارشناس اصالت نامه را کنترل و شعبه نگهدارنده را مشخص می‌کند»: the unit is what is chosen; the first work gets its verb
+        .. from unit in new[] { "شعبه", "واحد", "اداره", "بخش" }
+           select On("{w} و " + unit + " {x} را/رو {rest$}", m => m.Before is "را" or "رو" && m.Words("x").ToList() is [var which] && Lexicon.WhichUnit.Contains(which) && m.Word("rest") is "انتخاب" or "مشخص" or "تعیین" or "معین" or "معلوم" or "وارد" or "ثبت" or "معرفی" && m.Words("rest").Count() <= 4 && Light(m["rest"]) is { } verb ? $"{m["w"]} {verb} و {unit} {m["x"]} را {m["rest"]}" : null),
         // «درخواست را ابتدا صندوق رفاه بررسی می‌کند»
         On("^ {obj} را/رو ابتدا/اول/نخست ،? {rest$}", m => m.Words("obj").Count() <= 6 && !m.Holds("obj", "که", "اگر", "تا", "ابتدا", "اول") && !m.Holds("rest", "را", "رو", "بعد", "سپس") && !m.Words("obj").Any(w => Lexicon.Finite.Contains(w)) && m.Word("rest") is not ("وقت" or "صبح" or "ماه" or "هفته" or "سال" or "به" or "از") ? $"ابتدا {m["obj"]} را {m["rest"]}" : null),
         // «درخواست را اداره اعتبارات بررسی و معاون اعتباری تأیید می‌کند»: what it is done to said first

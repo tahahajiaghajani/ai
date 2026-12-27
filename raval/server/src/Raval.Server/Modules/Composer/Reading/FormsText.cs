@@ -467,6 +467,8 @@ internal static partial class FormsText
                     && doing.Where(d => new ProcessText(pieces[d.At].Said) is var there && telling.All(w => there.Tokens.Any(t => ProcessText.SameWord(t.Word, w)))).Select(d => d.At).FirstOrDefault(-1) is >= 0 and var named) (target, called) = (named, proper);
             }
             if (target < 0 || pieces[target].Name is not null) continue;
+            // («درخواست را متصدی باجه ثبت می‌کند و رئیس شعبه …»: what the first form holds is not of the last who is told of there; WaysText puts it where the case begins)
+            if (name is "شروع" or "آغاز" or "ابتدا" or "درخواست‌کننده" or "متقاضی" && new ProcessText(pieces[target].Said) is var sentence0 && sentence0.Clauses.Count(c => c is { HasVerb: true, IsCondition: false }) > 1) continue;
             var mark0 = Numbered().Match(pieces[target].Said) is { Success: true } m ? m.Length : 0;
             // («۲- بررسی کارشناس اعتبارات»: as a sentence)
             var does = pieces[target].Said[mark0..].TrimEnd();
