@@ -13,7 +13,7 @@ public readonly partial record struct IsoDuration(int Years, int Months, int Wee
     /// <summary>Calendar approximation (months = 30 days) for comparisons and percentages.</summary>
     public TimeSpan Approximate => TimeSpan.FromDays(Years * 365 + Months * 30 + Weeks * 7 + Days) + TimeSpan.FromHours(Hours) + TimeSpan.FromMinutes(Minutes) + TimeSpan.FromSeconds(Seconds);
 
-    /// <summary>The longest, in days: of more than two thousand years no date can be made, and the number is a slip.</summary>
+    /// <summary>The longest, in days: more than two thousand years is a slip of the finger, and not much further no date is left to count to.</summary>
     public const int MaxDays = 1_000_000;
 
     public static bool TryParse(string? text, out IsoDuration d)

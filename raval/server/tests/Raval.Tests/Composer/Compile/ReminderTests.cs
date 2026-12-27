@@ -35,7 +35,7 @@ public class ReminderTests
         Assert.Equal(["۱ روز کاری پیش از پایان مهلت به انجام‌دهنده یادآوری می‌شود"], late);
     }
 
-    /// <summary>A length of time no calendar holds (a model's plan, a slip of the finger) is told as what is no length of time, wherever it stands; so is a reminder of more than ten years.</summary>
+    /// <summary>A length of time past the last date there is (a model's plan, a slip of the finger) is told as what is no length of time, wherever it stands, and throws nowhere.</summary>
     [Theory]
     [InlineData("P99999999999D")]
     [InlineData("P20000000D")]

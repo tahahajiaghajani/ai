@@ -87,7 +87,7 @@ public class CalendarTests
         Assert.False(IsoDuration.TryParse("P", out _));
         Assert.False(IsoDuration.TryParse("1D", out _));
         Assert.False(IsoDuration.TryParse("PT", out _));
-        // a length no date can be made of is none, whatever its unit: the longest that is one can be compared
+        // more than a million days is no length of time but a slip, whatever its unit; the longest that is one can be compared
         foreach (var beyond in new[] { "P99999999999D", "P20000000D", "P3000000Y", "P2147483647M", "PT99999999999999999999H", "PT" + new string('9', 400) + "S" }) Assert.False(IsoDuration.TryParse(beyond, out _), beyond);
         Assert.True(IsoDuration.TryParse("P1000000D", out var longest));
         Assert.Equal(1_000_000, longest.Approximate.TotalDays);

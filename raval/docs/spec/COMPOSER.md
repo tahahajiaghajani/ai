@@ -500,8 +500,8 @@ of unit, is the head of the nearest unit of that kind only where everybody works
 head of that kind among the options, and says who is left out. Without the directory it is always asked.
 
 The head of the requester's own unit may be nobody: the units with people in them that have no head (or none of that kind at or above them) are named in one warning (`no_head`), a few by name
-and the rest by their number, at the first step that is theirs — their people's requests stop there. The units are gone through once for a composition, and only for whoever may browse the
-directory.
+and the rest by their number, at the first step that is theirs — their people's requests stop there. The units are gone through once for each such head of a compile (its own unit's, or a kind's), however many steps name it, and only for whoever may
+browse the directory.
 
 A task (not an approval, which the four-eyes rule already gives to somebody else) of the head of the requester's own unit gets `skipSubject: true`: when whoever asks is that head, it is the
 head's above them. The engine then takes the step to be about whoever asks and tells them nothing of its being late, so where the text says they are told, it is left out.
@@ -545,7 +545,7 @@ Deadlines, reminders and escalation:
   is over at once); a field that is no date, or that nobody enters before the step, gives none, and a warning says so (`CompileRun.Moments`);
 - escalation → the engine's escalations (see `sla.tsx` and the SLA job): `notify` and `reassign` with whom (nobody named: the manager of whoever is late). `end` and `continue` are the diagram's: a
   boundary timer «پایان مهلت» on the step, to an end «مهلت گذشت» or on past the step;
-- a length of time no date can be made of (`IsoDuration.MaxDays`) is no duration (`bad_duration`), and so is a reminder's of more than ten years;
+- a length of time of more than a million days (`IsoDuration.MaxDays`) is no duration but a slip (`bad_duration`), and so is a reminder's of more than ten years;
 - `Reminders` → what the engine has for each (`CompileRun.Reminders`): so long before the deadline to whoever has the step is its own warning (`warnBefore`); anything else to them, once or again and
   again until it is done (a hundred times at most), is `reminders`; to somebody else, an escalation level that only tells (where it names nobody, the manager of whoever has the step: a level without `to` and
   with `queueManager`, so that of a step nobody has taken yet it is the manager its people share, not the requester's). One that would come before the step is given comes as it is given, with a
