@@ -77,6 +77,26 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         Assert.Contains((await d.Client.Read(id)).Notes(), n => n.Contains("آبروی همکار", StringComparison.Ordinal));
     }
 
+    /// <summary>A reading that runs out of time before it gives a plan — past its limit outside any of its steps, as the words of the text
+    /// are made whole («HR») or the plan is made — gives none, and the draft made instead says that a part of the text was not read:
+    /// the sentences' without a model, the model's (held to a reading out of time too) with one.</summary>
+    [DbTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reading_out_of_time_before_its_plan_is_told_on_the_draft_made_instead(bool model)
+    {
+        Start();
+        app.Ai.Available = model;
+        app.ReadingLimit = TimeSpan.FromMilliseconds(-10);
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, "کارمند درخواست مرخصی را با تاریخ شروع ثبت می‌کند. کارشناس HR درخواست را بررسی می‌کند. رئیس شعبه تأیید می‌کند.");
+        await app.Drive(id);
+        var notes = (await d.Client.Read(id)).Notes();
+        Assert.Contains(ReadingTime.Note, notes);
+        if (model) Assert.NotEmpty(app.Ai.Calls);
+        else Assert.Contains(HeuristicPlanner.Note, notes);
+    }
+
     // ------------------------------------------------------------------------------------------ later instructions
 
     /// <summary>«رئیس شعبه کارشناس را تعیین می‌کند»: the field picks a person, and the step after it is theirs by the field's own name; a limit in brackets is the

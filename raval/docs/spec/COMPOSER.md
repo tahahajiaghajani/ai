@@ -393,11 +393,17 @@ exception is logged, never the text.
 folded (`PlainText.Fold`: three or more blanks, half-spaces or invisible marks in a row are one, more than two line breaks are two) — in
 the reading's copy only: the person's own words beside each step are taken from the text as they wrote it. Later instructions are bounded
 the same way, by their length: in a clause of one, a run of more than three words that only join («و»، «یا»، «که»، «هم»، «سپس»، «نیز»،
-«اول») or of one word again and again is read as its first three (`ProcessReading.Fold`; the clause is still quoted whole), and their
-reading looks at the reading's limit before each instruction, sentence and clause (`WaysText.Later`, `Instruct`, `Edit`). Every pattern has a limit of
-time per match (`ReadingTime.PatternMs`) and a reading one of its own (`ReadingTime.Whole`); a step past either is not taken, the reading
-goes on without it, and the person is told that a part of the text was not read and how to write it (`ReadingTime.Note`; the reading is
-then not `Sure`, so a model reads it too where there is one). The steps left are logged, never the text; nothing is thrown at the person.
+«اول») or of one, two or three words again and again («و تا و تا …») is read as its first three (`ProcessReading.Fold`; the clause is
+still quoted whole), and their reading looks at the reading's limit before each instruction, sentence and clause (`WaysText.Later`,
+`Instruct`, `Edit`). Every pattern has a limit of time per match (`ReadingTime.PatternMs`) and a reading one of its own
+(`ReadingTime.Whole`); a step past either is not taken, the reading goes on without it, and the person is told that a part of the text was
+not read and how to write it (`ReadingTime.Note`; the reading is then not `Sure`, so a model reads it too where there is one). The steps
+left are logged, never the text; nothing is thrown at the person. The limit holds for everything a reading is used for: gathering who the
+text names (`TextEvidence`, once a reading) stops at the clause it is at, and holding a model's plan to the text (`ComposerReader.Hold`)
+is a reading of its own limit — one cut short takes nothing out of the plan, and the person is told. Later instructions a reading cut
+short did not come to are named as not followed (`SaidChange.Unread`): the person is told and a model is asked for them. A reading past
+its limit before it gives a plan comes back as one of nothing (`ReadPlan.OutOfTime`), and the draft made instead — the model's or the
+sentences' — carries `ReadingTime.Note`.
 
 Where nothing is read for the start, its form asks for «شرح درخواست» and a note says why. That the text does not say what is entered is said only where it does not: what whoever starts enters
 at a later step of theirs is named with that step, and so is a start that names something («… با …») no field was read from.

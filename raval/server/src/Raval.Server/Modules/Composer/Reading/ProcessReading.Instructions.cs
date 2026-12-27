@@ -65,7 +65,7 @@ internal sealed partial class ProcessReading
         for (var i = 0; i < parts.Count; i++)
         {
             // «دستور قبلی را لغو کن»: as if it had not been said
-            if (i + 1 < parts.Count && TakesBack(parts[i + 1])) { Changes.Add(new SaidChange(parts[i][0].Part, Said(parts[i]), SaidChange.Nothing)); Changes.Add(new SaidChange(parts[i + 1][0].Part, Said(parts[i + 1]), SaidChange.Nothing)); i++; continue; }
+            if (i + 1 < parts.Count && TakesBack(parts[i + 1])) { Changes.Add(new SaidChange(parts[i][0].Part, Said(parts[i]), SaidChange.Nothing)); Changes.Add(new SaidChange(parts[i + 1][0].Part, Said(parts[i + 1]), SaidChange.Nothing)); Reached(parts[i]); Reached(parts[i + 1]); i++; continue; }
             _spoken = null;
             _gone = null;
             _taken = null;
@@ -77,19 +77,38 @@ internal sealed partial class ProcessReading
             var from = Changes.Count;
             foreach (var sentence in parts[i].GroupBy(c => c.Sentence).Select(g => g.ToList()))
             {
-                // (a reading past its limit leaves the rest: ReadingTime)
-                ReadingTime.Check();
+                // (a reading past its limit leaves the rest, which is named as not followed: ReadingTime; each sentence is entered as a step is)
+                ReadingTime.Entering(nameof(Instruct));
                 var n = Changes.Count;
                 var before = Passages.Count;
-                if (Moved(sentence) || Meaning(sentence, i > 0 ? parts[i - 1] : []) || Reorder(sentence)) continue;
+                if (Moved(sentence) || Meaning(sentence, i > 0 ? parts[i - 1] : []) || Reorder(sentence)) { Reached(sentence); continue; }
                 foreach (var c in sentence.Where(c => !c.IsCondition && !c.IsTime)) Edit(c, sentence);
                 // (words that went to a passage already there were heard too)
                 if (Changes.Count == n && Passages.Count == before) Changes.Add(new SaidChange(sentence[0].Part, Said(sentence), Passages.Any(p => p.Clauses.Any(x => sentence.Any(c => c.Index == x.Index))) ? SaidChange.Nothing : SaidChange.Unread));
+                Reached(sentence);
             }
             // «مصاحبه‌ها دردسر حقوقی دارند. بین ویرایش و انتشار، …»: why, before what is wanted
             for (var x = from; x < Changes.Count; x++)
                 if (Changes[x].Kind == SaidChange.Unread && Explains(parts[i], Changes[x].Said) && Changes.Skip(from).Any(y => y.Kind is not (SaidChange.Unread or SaidChange.Nothing))) Changes[x] = Changes[x] with { Kind = SaidChange.Nothing };
         }
+    }
+
+    /// <summary>The sentences of the later instructions <see cref="Instruct"/> has read, by part and sentence: past the reading's limit the
+    /// others are named as not followed (<see cref="Unreached"/>).</summary>
+    private readonly HashSet<(int Part, int Sentence)> _instructed = [];
+
+    private void Reached(List<Clause> clauses)
+    {
+        foreach (var c in clauses) _instructed.Add((c.Part, c.Sentence));
+    }
+
+    /// <summary>The sentences of the later instructions a reading past its limit did not come to (<see cref="ReadingTime"/>), the one it
+    /// stopped in too: each is named as not followed (<see cref="SaidChange.Unread"/>), as one the rules could not read — the person is told,
+    /// and a model reads them where there is one.</summary>
+    private void Unreached()
+    {
+        foreach (var sentence in Text.Clauses.Where(c => c.Part > 0).GroupBy(c => (c.Part, c.Sentence)).OrderBy(g => g.Key.Part).Select(g => g.ToList()))
+            if (!_instructed.Contains((sentence[0].Part, sentence[0].Sentence)) && Said(sentence) is { Length: > 0 } said) Changes.Add(new SaidChange(sentence[0].Part, said, SaidChange.Unread));
     }
 
     /// <summary>A sentence that only says how things are («مصاحبه‌ها دردسر حقوقی دارند»، «یک چیز یادم رفت»): it asks for nothing.</summary>
@@ -111,19 +130,27 @@ internal sealed partial class ProcessReading
     private static readonly HashSet<string> Joining = Lexicon.Set("و یا که هم سپس نیز اول");
 
     /// <summary>«و و و … مدیر تأیید کند»: in a clause of a later instruction, a run of more than three words that only join («و»، «یا»، «که»،
-    /// «هم»…), or of one word again and again, is read as its first three — no sentence says more with the rest, and what reading an
-    /// instruction costs is then what its words say (docs/spec/COMPOSER.md §2.1). The first and the last word of the clause stay, so what
-    /// the person said is quoted as they wrote it.</summary>
+    /// «هم»…), of one word again and again, or of two or three words again and again in turn («و تا و تا …»، «و ضمنا و ضمنا …»), is read
+    /// as its first three — no sentence says more with the rest, and what reading an instruction costs is then what its words say
+    /// (docs/spec/COMPOSER.md §2.1). The first and the last word of the clause stay, so what the person said is quoted as they wrote it.</summary>
     private void Fold(Clause c)
     {
         var kept = new List<int>(c.At.Count);
         var (joined, again) = (0, 0);
+        // (turns[p]: the words in a row each the same as the one p words before it)
+        var turns = new int[4];
         for (var j = 0; j < c.At.Count; j++)
         {
             var w = W(c.At[j]);
             joined = Joining.Contains(w) ? joined + 1 : 0;
             again = j > 0 && w == W(c.At[j - 1]) ? again + 1 : 1;
-            if (joined <= 3 && again <= 3 || j == c.At.Count - 1) kept.Add(c.At[j]);
+            var turned = false;
+            for (var p = 2; p < turns.Length; p++)
+            {
+                turns[p] = j >= p && w == W(c.At[j - p]) ? turns[p] + 1 : 0;
+                turned |= turns[p] > 2 * p;
+            }
+            if (joined <= 3 && again <= 3 && !turned || j == c.At.Count - 1) kept.Add(c.At[j]);
         }
         if (kept.Count == c.At.Count) return;
         c.At.Clear();
