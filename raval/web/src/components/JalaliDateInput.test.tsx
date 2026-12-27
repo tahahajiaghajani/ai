@@ -534,11 +534,13 @@ const press = async (el: Element, key: string, init: KeyboardEventInit = {}) => 
   await act(async () => { el.dispatchEvent(e); });
   return e.defaultPrevented;
 };
-/** Sets a field's text as one keystroke leaves it (the caret after it). */
-const edit = (el: HTMLInputElement, text: string) => act(async () => {
+/** A keystroke that leaves a field's text so (the caret after it), as the browser sends it; within the caller's act. */
+const keystroke = (el: HTMLInputElement, text: string) => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, text);
   el.dispatchEvent(new Event("input", { bubbles: true }));
-});
+};
+/** Sets a field's text as one keystroke leaves it (the caret after it). */
+const edit = (el: HTMLInputElement, text: string) => act(async () => { keystroke(el, text); });
 const field = (name: "hour" | "minute") => calendar()!.querySelector<HTMLInputElement>(`.rmdp-time-picker input[name=${name}]`)!;
 /** A day of the month the calendar shows. */
 const dayOf = (n: number) =>
@@ -589,8 +591,12 @@ describe("JalaliDateInput while the person types", () => {
     const div = await render(<Host />);
     const input = () => div.querySelector("input")!;
     await act(async () => { input().focus(); });
-    await type(input(), "1405/09/1");
-    await act(async () => { set("2027-01-01"); });                 // within the typing's pause: the text stays as typed
+    await type(input(), "1405/09/");
+    // the page sets a date while the person types: within the pause the picker gives the keystroke, however slow the
+    // machine — set with the keystroke, the page renders it before any timer can end that pause
+    await act(async () => { keystroke(input(), "1405/09/1"); set("2027-01-01"); });
+    expect(input().value).toBe(faDigits("1405/09/1"));            // the text stays as typed
+    await pause(900);                                               // and once the pause is over, until the calendar closes
     expect(input().value).toBe(faDigits("1405/09/1"));
     await escape(input());
     expect(input().value).toBe(faDigits("1405/10/11"));            // the value, not what was typed before it
@@ -1478,8 +1484,10 @@ describe("JalaliDateInput, a commit refused while the person is still in the fie
     await type(input(), "1405/10/20");
     await press(input(), "Enter");
     expect(commits).toEqual(["2027-01-10"]);
-    await edit(input(), faDigits("1405/10/2"));                    // typing again
-    await act(async () => { set("2027-03-01"); });                 // the page sets a date meanwhile
+    // typing again, and the page sets a date meanwhile: set with the keystroke, within its pause however slow the machine
+    await act(async () => { keystroke(input(), faDigits("1405/10/2")); set("2027-03-01"); });
+    expect(input().value).toBe(faDigits("1405/10/2"));
+    await pause(900);
     expect(input().value).toBe(faDigits("1405/10/2"));
     await escape(input());
     expect(input().value).toBe(faDigits("1405/12/10"));
@@ -1695,3 +1703,111 @@ describe("JalaliDateInput, a date the page refuses, round 6", () => {
   });
 });
 
+// ---- round 7: a refusal answered late, once the person has chosen another date (the next one typed while the save of
+// the one before was on its way): that date stays theirs — not written over by the page's date, and sent once they are
+// done with it; the date refused, chosen again, is sent again; text the field refuses gives back the page's date, not
+// the date refused. It was written over, and the next Enter sent nothing: the second date was lost.
+describe("JalaliDateInput with onCommit alone, a refusal answered late", () => {
+  const saved = "2026-12-03";                                        // ۱۴۰۵/۰۹/۱۲
+  const A = "2026-12-11";                                            // ۱۴۰۵/۰۹/۲۰, a day picked with the keyboard
+  const B = "2027-01-15";                                            // ۱۴۰۵/۱۰/۲۵, typed while A's save is on its way
+  /** A page that saves each date chosen, the answer held until the test gives it: kept (true) or refused (false). */
+  async function open() {
+    const commits: Array<string | null> = [];
+    const answers: Array<(ok: boolean) => void> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>(saved);
+      return (
+        <>
+          <JalaliDateInput value={v} onCommit={(x) => {
+            commits.push(x);
+            return new Promise<boolean>((done) => answers.push((ok) => { if (ok) setV(x); done(ok); }));
+          }} />
+          <span id="page">{v}</span>
+          <Input id="next" />
+        </>
+      );
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    const page = () => div.querySelector("#page")!.textContent;
+    const answer = async (i: number, ok: boolean) => { await act(async () => { answers[i](ok); }); await settle(); };
+    const tab = async () => { await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); }); await settle(); };
+    // A: half a date, then a day picked with the keyboard — committed, its save on its way; focus back in the input
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/1");
+    await press(input(), "ArrowDown");
+    await act(async () => { dayOf(20).focus(); });
+    await press(dayOf(20), "Enter");
+    await settle();
+    expect(commits).toEqual([A]);
+    expect(document.activeElement).toBe(input());
+    return { input, page, commits, answers, answer, tab };
+  }
+  /** B typed over A (all of it selected) while A's save is on its way, then A refused: once they stopped typing, or in a keystroke. */
+  async function typeBThenRefuseA(f: Awaited<ReturnType<typeof open>>, when: "after a pause" | "in a keystroke") {
+    if (when === "after a pause") {
+      await type(f.input(), "1405/10/25");
+      await pause(800);                                              // the picker's pause over: it shows a date it is given
+      await f.answer(0, false);
+    } else {
+      await type(f.input(), "1405/10/2");
+      await act(async () => { keystroke(f.input(), "1405/10/25"); f.answers[0](false); });
+      await settle();
+    }
+    expect(f.input().value, "the date typed, not the page's written over it").toBe(faDigits("1405/10/25"));
+    expect(document.activeElement).toBe(f.input());
+    await pause(900);
+    expect(f.input().value).toBe(faDigits("1405/10/25"));
+    expect(f.page()).toBe(saved);
+  }
+
+  for (const when of ["after a pause", "in a keystroke"] as const)
+    for (const done of ["Enter", "Tab"] as const)
+      it(`keeps the date typed while the save before was on its way, refused ${when}; ${done} sends it`, async () => {
+        const f = await open();
+        await typeBThenRefuseA(f, when);
+        if (done === "Enter") await press(f.input(), "Enter");
+        else await f.tab();
+        await settle();
+        expect(f.commits).toEqual([A, B]);
+        await f.answer(1, true);
+        expect(f.page()).toBe(B);
+        expect(f.input().value).toBe(faDigits("1405/10/25"));
+        if (done === "Enter") await f.tab();                          // leaving sends nothing more
+        expect(f.commits).toEqual([A, B]);
+      });
+
+  it("sends the date refused again when it is chosen again after the refusal", async () => {
+    const f = await open();
+    await typeBThenRefuseA(f, "after a pause");
+    await type(f.input(), "1405/09/20");                              // A again
+    await press(f.input(), "Enter");
+    await settle();
+    expect(f.commits).toEqual([A, A]);
+    await f.answer(1, true);
+    expect(f.page()).toBe(A);
+    expect(f.input().value).toBe(faDigits("1405/09/20"));
+  });
+
+  it("gives back the page's date, not the date refused, for text the field refuses typed after the refusal", async () => {
+    const f = await open();
+    await typeBThenRefuseA(f, "after a pause");
+    await type(f.input(), "1405/12/30");                              // Esfand 1405 has 29 days
+    await f.tab();
+    expect(f.commits).toEqual([A]);                                   // nothing sent
+    expect(f.input().value).toBe(faDigits("1405/09/12"));             // the page's date, not ۱۴۰۵/۰۹/۲۰
+    expect(f.page()).toBe(saved);
+  });
+
+  it("still shows the page's date at once when the date refused is the one in the field, and sends the next", async () => {
+    const f = await open();
+    await f.answer(0, false);                                         // nothing typed since: the page's date at once
+    expect(f.input().value).toBe(faDigits("1405/09/12"));
+    expect(document.activeElement).toBe(f.input());
+    await type(f.input(), "1405/10/25");
+    await press(f.input(), "Enter");
+    await settle();
+    expect(f.commits).toEqual([A, B]);
+  });
+});

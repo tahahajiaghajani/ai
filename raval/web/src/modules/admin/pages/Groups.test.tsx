@@ -3,9 +3,11 @@
 // still being typed); a save the server refuses leaves the saved date in the field, and text the field refuses (a day
 // its month lacks) saves nothing — not the whole date typed on the way to it. A day picked in the calendar after such
 // text, or after half a date, is saved, once. A save refused right after typing (a day picked with the keyboard, Enter)
-// shows the saved date at once, to someone still in the field.
+// shows the saved date at once, to someone still in the field. A save refused late, once the person has typed the next
+// date, leaves that date in the field, and Enter or Tab saves it (it was written over, and nothing more was saved).
 // Run: npx vitest run src/modules/admin/pages/Groups.test.tsx
 import { act } from "react";
+import { message } from "antd";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { faDigits } from "@/lib/persian";
 import { fakeApi, problem, renderRoutes, waitFor } from "@/modules/process/testing";
@@ -21,8 +23,34 @@ async function type(input: HTMLInputElement, text: string) {
 }
 const pause = (ms: number) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
 
+const realSetTimeout = globalThis.setTimeout;                      // the timers' own, whatever spies on them later
+let endPause = () => {};
+/**
+ * Holds the date picker's pause after each keystroke — while it lasts the picker shows no date it is given — until the
+ * test ends it: what must happen within the pause is seen within it however slow the machine, not raced against 700 ms.
+ * Only the picker's own timer is held (700 ms, the one that ends its typing); every other runs. Returns the end of it.
+ */
+function holdTypingPause() {
+  const held: Array<() => void> = [];
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: any, ms?: number, ...args: any[]) => {
+    if (ms === 700 && typeof fn === "function" && String(fn).includes("isTyping")) {
+      held.push(() => fn(...args));
+      return 0;
+    }
+    return realSetTimeout(fn, ms, ...args);
+  }) as any);
+  endPause = () => {
+    spy.mockRestore();
+    held.splice(0).forEach((end) => end());
+    endPause = () => {};
+  };
+  return () => endPause();
+}
+
 describe("a group's members", () => {
   afterEach(() => {
+    endPause();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.body.innerHTML = "";
   });
@@ -185,6 +213,7 @@ describe("a group's members", () => {
     ];
     for (const [text, how, chosen] of ways) {
       const before = saves.length;
+      const resume = holdTypingPause();
       await act(async () => { expiry().focus(); });
       await type(expiry(), text);
       if (how === "Enter on the text") await key(expiry(), "Enter");
@@ -195,9 +224,11 @@ describe("a group's members", () => {
       }
       await waitFor(() => saves.length > before, "the save");
       expect(saves.slice(before)).toEqual([chosen]);
-      // the saved date, well within the picker's pause, and the person still in the field
-      await waitFor(() => expiry().value === faDigits("1405/09/12"), `the saved date back after ${how}`, 500);
+      // the saved date within the picker's pause (held until now: at once, not once the pause is over), and the person
+      // still in the field
+      await waitFor(() => expiry().value === faDigits("1405/09/12"), `the saved date back after ${how}, the picker's pause not over`);
       expect(document.activeElement).toBe(expiry());
+      resume();
       await pause(800);
       expect(expiry().value).toBe(faDigits("1405/09/12"));
       await act(async () => { search().focus(); });                // leaving saves nothing more
@@ -227,5 +258,89 @@ describe("a group's members", () => {
       expect(saves.slice(before)).toEqual([chosen]);
     }
     await page.unmount();
+  });
+
+  // A save refused late: the person picked a date, and typed the next while its save was on its way. The refusal wrote
+  // the saved date over the one typed (once the picker's pause was over), and Enter or Tab then saved nothing.
+  describe("a save refused once the next date is typed", () => {
+    async function open() {
+      let expiresAt: string | null = "2026-12-03T00:00:00Z";
+      const saves: Array<string | null> = [];
+      const answers: Array<(ok: boolean) => void> = [];
+      fakeApi({
+        "GET /admin/groups/g1/members": () => ({
+          items: [{ userId: "u2", displayName: "سارا احمدی", username: "s.ahmadi", orgUnitName: "حسابداری", direct: true, source: "local", expiresAt, expired: false }],
+          total: 1,
+        }),
+        "PUT /admin/groups/g1/members/u2": async (body) => {
+          saves.push(body.expiresAt);
+          if (!(await new Promise<boolean>((r) => answers.push(r)))) return problem(409, "conflict", "عضویت در این فاصله تغییر کرده است.");
+          expiresAt = body.expiresAt ? `${body.expiresAt}T00:00:00Z` : null;
+          return {};
+        },
+      });
+      const page = await renderRoutes([{ path: "/", element: <GroupMembers group={group} /> }], "/");
+      const expiry = () => page.div.querySelector<HTMLInputElement>("input[placeholder='تغییر انقضا']")!;
+      const search = () => page.div.querySelector<HTMLInputElement>(".ant-input-search input")!;
+      const key = async (el: Element, k: string) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); });
+      const day = (n: number) => [...document.querySelectorAll<HTMLElement>(".rmdp-wrapper [data-active='true'] .rmdp-day:not(.rmdp-day-hidden)")]
+        .find((d) => d.textContent === faDigits(n))!;
+      // the page's message of a refusal (its static message renders once a file, into the first test's page)
+      const refusals = vi.spyOn(message, "error");
+      const answer = async (i: number, ok: boolean) => {
+        await waitFor(() => answers.length > i, `save ${i + 1} on its way`);
+        const before = refusals.mock.calls.length;
+        await act(async () => { answers[i](ok); });
+        if (!ok) await waitFor(() => refusals.mock.calls.length > before, "the refusal shown");
+        await pause(50);
+      };
+      await waitFor(() => !!expiry(), "the member's row");
+      // ۱۴۰۵/۰۹/۲۰, a day picked with the keyboard after half a date: its save on its way, the person still in the field
+      await act(async () => { expiry().focus(); });
+      await type(expiry(), "1405/1");
+      await key(expiry(), "ArrowDown");
+      await act(async () => { day(20).focus(); });
+      await key(day(20), "Enter");
+      await waitFor(() => saves.length > 0, "the save");
+      expect(saves).toEqual(["2026-12-11"]);
+      expect(document.activeElement).toBe(expiry());
+      // the next date typed over it, the picker's pause over, then the first save refused
+      await type(expiry(), "1405/10/25");
+      await pause(800);
+      await answer(0, false);
+      expect(expiry().value, "the date typed, not the saved one written over it").toBe(faDigits("1405/10/25"));
+      expect(document.activeElement).toBe(expiry());
+      await pause(900);
+      expect(expiry().value).toBe(faDigits("1405/10/25"));
+      return { page, expiry, search, key, saves, answer };
+    }
+
+    for (const done of ["Enter", "Tab"] as const)
+      it(`keeps the date typed in the field, and ${done} saves it`, async () => {
+        const f = await open();
+        if (done === "Enter") await f.key(f.expiry(), "Enter");
+        else await act(async () => { f.search().focus(); });
+        await waitFor(() => f.saves.length > 1, "the second save");
+        expect(f.saves).toEqual(["2026-12-11", "2027-01-15"]);
+        await f.answer(1, true);
+        await waitFor(() => !!f.page.div.textContent?.includes(faDigits("1405/10/25")), "the list read back");
+        expect(f.expiry().value).toBe(faDigits("1405/10/25"));
+        await act(async () => { f.search().focus(); });                // leaving saves nothing more
+        await pause(200);
+        expect(f.saves).toEqual(["2026-12-11", "2027-01-15"]);
+        await f.page.unmount();
+      });
+
+    it("saves the date refused again when it is typed again", async () => {
+      const f = await open();
+      await type(f.expiry(), "1405/09/20");
+      await f.key(f.expiry(), "Enter");
+      await waitFor(() => f.saves.length > 1, "the second save");
+      expect(f.saves).toEqual(["2026-12-11", "2026-12-11"]);
+      await f.answer(1, true);
+      await waitFor(() => !!f.page.div.textContent?.includes(faDigits("1405/09/20")), "the list read back");
+      expect(f.expiry().value).toBe(faDigits("1405/09/20"));
+      await f.page.unmount();
+    });
   });
 });

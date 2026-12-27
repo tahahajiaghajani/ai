@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
-import { Alert, Button, Checkbox, Divider, Drawer, Empty, Input, InputNumber, Radio, Select, Space, Table, Tabs, Typography } from "antd";
+import { useEffect, useRef, useState } from "react";
+import { Alert, Button, Checkbox, Divider, Drawer, Empty, Input, InputNumber, Radio, Select, Space, Table, Tabs, Typography, type InputRef } from "antd";
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, EditOutlined, PlusOutlined } from "@ant-design/icons";
+import { SETTLE_EVENT } from "@/app/shortcuts";
 import { FieldInput } from "@/components/forms/FormRenderer";
 import {
   CHOICE_TYPES, COMPUTED_TYPES, CONTAINER_LABELS, FIELD_TYPE_LABELS, FILE_TYPES, filledBy, flattenFields, isContainer, isListField, KEY_PATTERN,
@@ -76,6 +77,11 @@ function UniqueExtras({ schema, f, set }: { schema: FormSchema; f: FieldComponen
   );
 }
 
+/**
+ * A key, renamed once the person leaves the field (or presses Enter): a key it refuses (not a key's form, reserved, taken)
+ * gives back the key it had. Ctrl+S (app/shortcuts) leaves the field to save what it holds — but a key it refuses would
+ * be thrown away unseen, so the field stays as it is: the text, its error and the focus kept, the save without it.
+ */
 function KeyInput({ value, keys, onCommit, label = "کلید (لاتین)" }: { value: string; keys: Set<string>; onCommit: (k: string) => void; label?: string }) {
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
@@ -83,10 +89,18 @@ function KeyInput({ value, keys, onCommit, label = "کلید (لاتین)" }: { 
     : !KEY_PATTERN.test(draft) ? "با حرف کوچک لاتین شروع شود؛ فقط حرف و عدد لاتین"
     : RESERVED_KEYS.has(draft) ? "این نام رزرو شده است"
     : keys.has(draft) ? "این کلید تکراری است" : null;
+  const input = useRef<InputRef>(null);
+  const refused = useRef(false);
+  refused.current = !!error;
+  useEffect(() => {
+    const keep = (e: Event) => { if (refused.current && e.target === input.current?.input) e.preventDefault(); };
+    document.addEventListener(SETTLE_EVENT, keep);
+    return () => document.removeEventListener(SETTLE_EVENT, keep);
+  }, []);
   return (
     <>
       <Label>{label}</Label>
-      <Input className="ltr" size="small" value={draft} status={error ? "error" : undefined} onChange={(e) => setDraft(e.target.value.trim())}
+      <Input ref={input} className="ltr" size="small" value={draft} status={error ? "error" : undefined} onChange={(e) => setDraft(e.target.value.trim())}
         onBlur={() => { if (!error && draft !== value) onCommit(draft); else setDraft(value); }} onPressEnter={(e) => (e.target as HTMLInputElement).blur()} />
       {error && <Typography.Text type="danger" style={{ fontSize: 12 }}>{error}</Typography.Text>}
     </>
