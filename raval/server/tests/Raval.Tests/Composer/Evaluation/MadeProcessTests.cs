@@ -20,7 +20,7 @@ namespace Raval.Tests.Composer.Evaluation;
 
 /// <summary>What a composed process does when a case of it is really run (<see cref="MadeProcess"/>): each step reaches whoever the description says, and a case
 /// comes to its end, approved and refused.</summary>
-public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClassFixture<BankTestApp>
+public partial class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClassFixture<BankTestApp>
 {
     private static readonly SemaphoreSlim Once = new(1);
     private static readonly HashSet<string> Staffed = [];

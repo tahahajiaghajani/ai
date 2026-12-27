@@ -92,7 +92,7 @@ internal sealed partial class ReadingPlanner
         if (reading.Idle() is { Count: > 0 } idle) Notes.Add($"این جمله‌های شرح در طرح اثری نداشتند: {string.Join("؛ ", idle.Take(3).Select(s => $"«{PlanParser.Short(s, 160)}»"))}. اگر کاری از آن‌ها انتظار دارید، بگویید.");
         // (a length nobody says is the day it was written for)
         reading.Moments.Restore(Plan);
-        foreach (var said in new[] { Notes, Doubts }) for (var i = 0; i < said.Count; i++) said[i] = reading.Moments.Words(said[i]);
+        foreach (var said in new[] { Notes, Doubts }) for (var i = 0; i < said.Count; i++) said[i] = reading.AsWritten(said[i]);
     }
 
     /// <summary>«می‌بیند کتاب موجود است یا نه و امانت را تأیید می‌کند»: the approval says it; a question of its own only where the text goes on about
@@ -945,8 +945,8 @@ internal sealed partial class ReadingPlanner
         var made = new List<PlanStep>();
         if (p.Who.Count == 0)
         {
-            // nobody is named: the same as the one before nobody was named for either, else to be asked
-            var unknown = _steps.LastOrDefault(s => s.Step.Kind is StepKinds.Task or StepKinds.Approval) is { Passage.Who.Count: 0 } before && (before.Step.Kind == StepKinds.Approval) == (p.Act == Act.Approve) && (before.Passage.When == p.When && before.Passage.Otherwise == p.Otherwise || before.Passage is { When: null, Otherwise: false }) ? before.Step : null;
+            // nobody is named: the same as the one before nobody was named for either, else to be asked — so is each stage of a list
+            var unknown = p.Clauses.Any(c => _reading.AsWritten(c) is not null) ? null : _steps.LastOrDefault(s => s.Step.Kind is StepKinds.Task or StepKinds.Approval) is { Passage.Who.Count: 0 } before && (before.Step.Kind == StepKinds.Approval) == (p.Act == Act.Approve) && (before.Passage.When == p.When && before.Passage.Otherwise == p.Otherwise || before.Passage is { When: null, Otherwise: false }) ? before.Step : null;
             while (unknown is { Actor.Step: { } of } && _steps.FirstOrDefault(s => s.Step.Id == of)?.Step is { } first) unknown = first;
             var step = new PlanStep
             {
@@ -956,7 +956,7 @@ internal sealed partial class ReadingPlanner
             step.Name = StepName(p, step.Actor, false);
             made.Add(step);
             Track(step, p, null);
-            if (p.Labels.Count == 0) Doubt(p.Clauses.Count > 0 ? _reading.Text.Raw(p.Clauses[0].At) : step.Name);
+            if (p.Labels.Count == 0) Doubt(p.Clauses.Count > 0 ? _reading.AsWritten(p.Clauses[0]) ?? _reading.Text.Raw(p.Clauses[0].At) : step.Name);
             return made;
         }
         foreach (var who in p.Who)
@@ -1092,6 +1092,8 @@ internal sealed partial class ReadingPlanner
         }
         var text = _reading.Text;
         var by = Called(who) is { Length: > 0 } called ? " " + called : "";
+        // («اخذ ۲۰ درصد پیش‌پرداخت»، «پاسخ به مشتری» of a list: called so, not by the sentence it was written out in)
+        if (!several && p.Clauses.Select(_reading.AsWritten).FirstOrDefault(x => x is not null) is { } listed) return Named(listed, by);
         // «تطبیق امضای نامه با کارشناس حقوقی است»: the work is what is with them
         // (but «وام با امور مالی تسویه می‌شود» has a work of its own)
         if (!several && p.Who is [{ Part: SaidActor.With } with] && p.Clauses.FirstOrDefault(c => c.At.Contains(with.From)) is { } theirs && (!theirs.HasVerb || text.Word(theirs.At[^1]) is not ("شود" or "میشود" or "شوند" or "گردد" or "بشود" or "میشه" or "بشه")))
@@ -1170,6 +1172,7 @@ internal sealed partial class ReadingPlanner
         // («درصد و مدت کسر را ثبت می‌کند»: one word alone tells little)
         if (p.Labels is [{ } one0, { } two0] && ComposerText.Words(one0.Label).Length == 1 && one0.Label.Length + two0.Label.Length <= 40) return PlanParser.Short($"ثبت {one0.Label} و {two0.Label}", 80)!;
         if (p.Labels is [{ YesNo: true } mark]) return PlanParser.Short(ComposerText.Norm(mark.Label) == "کار انجام شد" ? "انجام کار" + (by.Length > 0 ? " توسط" + by : "") : "بررسی: " + mark.Label, 80)!;
+        if (Marks(p.Labels) is { } marks) return PlanParser.Short("ثبت " + marks, 80)!;
         if (p.Labels.Count > 0) return PlanParser.Short("ثبت " + p.Labels[0].Label, 80)!;
         // («آن را به مشتری تحویل دهد و امضای مشتری را بگیرد»: the first of them)
         if (p.Clauses.FirstOrDefault(c => c.HasVerb && _reading.VerbNoun(c) == "تحویل") is { } hands) return Named("تحویل" + (Object(p, hands) is { } o1 ? " " + o1 : ""), by);
@@ -1214,6 +1217,16 @@ internal sealed partial class ReadingPlanner
         }
 
         static string Named(string name, string by) => PlanParser.Short(name.Trim().Split(' ').Length != 1 || by.Length == 0 ? name : Theirs.Contains(ComposerText.Norm(name).Replace(" ", "", StringComparison.Ordinal)) ? (name.EndsWith("ضا", StringComparison.Ordinal) ? name + "ی" : name) + by : name + " توسط" + by, 80)!;
+    }
+
+    /// <summary>«امتیاز نظم، امتیاز کیفیت کار و امتیاز همکاری»: all of them («امتیازها»), and whose they are where each says so («از نظر مدیر منابع انسانی»: «امتیازهای مدیر منابع انسانی»); null for other information.</summary>
+    private static string? Marks(IReadOnlyList<SaidLabel> labels)
+    {
+        var marks = labels.Where(l => l.Formula is null).Select(l => l.Label).ToList();
+        if (marks.Count < 2 || (marks.All(l => l.StartsWith("امتیاز ", StringComparison.Ordinal)) ? "امتیاز" : marks.All(l => l.StartsWith("نمره ", StringComparison.Ordinal)) ? "نمره\u200c" : null) is not { } mark) return null;
+        const string view = " از نظر ";
+        var whose = marks.Select(l => l.IndexOf(view, StringComparison.Ordinal) is > 0 and var at ? l[(at + view.Length)..] : "").Distinct().ToList();
+        return whose is [{ Length: > 0 } one] ? $"{mark}های {one}" : mark + "ها";
     }
 
     /// <summary>Present stems and their infinitives («گذار» → گذاشتن), spoken ones too.</summary>
@@ -1883,7 +1896,7 @@ internal sealed partial class ReadingPlanner
         // («هزینه‌هایش»: whose they are is no name)
         name = Regex.Replace(name, @"(?<=\p{L}[\u200c]?ها)(?:ی?(?:ش|شان|شون))$", "");
         var said = ComposerText.Words(name).Select(Lexicon.Read).ToList();
-        if (said.Count(w => w is not ("ها" or "های" or "هایی" or "ی")) is < 2 or > 10) return null;
+        if (said.Count(w => w is not ("ها" or "های" or "هایی" or "ی")) is < 2 or > 10 || ProcessName.Notice(said) || ProcessName.Somebody(said[0])) return null;
         // («تأیید پوستر تبلیغاتی شعبه‌ها», but not «تأیید مدیر مالی»)
         if (said is ["تایید" or "بررسی", var of, _, ..] && !Lexicon.Jobs.Contains(of) && !Lexicon.Work.Contains(of) && of is not ("ان" or "این" or "درخواست" or "پرونده" or "نهایی" or "اولیه" or "مدارک") && !said.Any(w => Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "را" or "که" or "به" or "از" or "توسط")) return PlanParser.Short(name, 120);
         if (said[0] is "هر" or "شامل" or "دارای" or "همه" or "این" or "ان" or "من" or "ما" or "خود" or "کسی" or "بقیه" or "سایر" or "مرحله" or "تایید" or "بررسی" or "اطلاع" or "تک" or "وقتی" or "اگر" or "کار" or "کارها" or "چی" or "چه" or "چیست" or "همین" or "همان" or "مثال" or "اینکه" or "انکه" or "کارهای" or "از" or "به" or "در" or "با" or "تا" or "یک" or "برای" or "بین" or "نفر" or "زیر" or "ذیل" or "ان‌ها") return null;
@@ -1950,7 +1963,8 @@ internal sealed partial class ReadingPlanner
         // «کارمند قرارداد را ثبت می‌کند»، «کارمند کالا را سفارش می‌دهد»: what is done with it
         foreach (var c in start.Clauses.Where(c => c.HasVerb && start.Who is [_]))
             if (_reading.VerbNoun(c) is "ثبت" or "اعلام" or "گزارش" or "سفارش" or "معرفی" or "رزرو" or "ارسال" && _reading.VerbNoun(c) is { } does && c.At.FindIndex(i => text.Word(i) == "را") is > 0 and var past1
-                && c.At.Take(past1).Where(i => start.Who.All(w => i < w.From || i > w.To)).SkipWhile(i => text.Starts(i, Lexicon.Leads) > 0).ToList() is { Count: 1 or 2 } thing1 && text.Word(thing1[0]) is not ("درخواست" or "فرم" or "تقاضا" or "اطلاعات" or "پرونده" or "کار" or "موضوع" or "ان" or "این") && !thing1.Any(i => text.Tokens[i].Owned || text.Tokens[i].Comma))
+                // («۱۴۰۵/۰۲/۰۱: …»: when it was written)
+                && c.At.Take(past1).Where(i => start.Who.All(w => i < w.From || i > w.To)).SkipWhile(i => text.Starts(i, Lexicon.Leads) > 0 || text.Tokens[i].Number).ToList() is { Count: 1 or 2 } thing1 && text.Word(thing1[0]) is not ("درخواست" or "فرم" or "تقاضا" or "اطلاعات" or "پرونده" or "کار" or "موضوع" or "ان" or "این") && !thing1.Any(i => text.Tokens[i].Owned || text.Tokens[i].Comma))
                 return PlanParser.Short($"{does} {text.Raw(thing1)}", 120);
         return null;
     }

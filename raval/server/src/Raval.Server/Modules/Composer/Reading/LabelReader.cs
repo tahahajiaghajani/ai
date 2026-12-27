@@ -1109,7 +1109,9 @@ internal static class LabelReader
             var optional = clean.Any(x => Optional.Contains(text.Tokens[x].Word)) || i.Any(x => Optional.Contains(text.Tokens[x].Word));
             clean.RemoveAll(x => Optional.Contains(text.Tokens[x].Word) || Required.Contains(text.Tokens[x].Word));
             var question = clean.Count > 3 && text.Tokens[clean[^1]].Word is "نه" or "خیر" && text.Tokens[clean[^2]].Word == "یا";
-            if (clean.Count == 0 || clean.Count > (question ? 14 : MaxWords)) return;
+            // («امتیاز کیفیت کار از نظر مدیر منابع انسانی»: whose view it is comes on top of what it is called)
+            var view = clean.FindLastIndex(x => text.Tokens[x].Word == "از" && text.Word(x + 1) == "نظر");
+            if (clean.Count == 0 || clean.Count > (question ? 14 : view is > 0 and <= MaxWords ? view + 2 + MaxWords : MaxWords)) return;
             // «این که خبر جنبهٔ حقوقی دارد یا نه»: a yes/no
             if (question)
             {

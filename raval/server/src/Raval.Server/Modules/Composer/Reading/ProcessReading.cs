@@ -135,6 +135,23 @@ internal sealed partial class ProcessReading
     public bool Told { get; }
     /// <summary>The description was a list of works without verbs (<see cref="StagesText"/>): every line of it is a stage, whoever does it.</summary>
     public bool Stages { get; }
+    /// <summary>What such a list calls a stage nobody is named for, by the sentence it was written out in («کارت صادر می‌شود»: «صدور کارت»), and both as they are quoted.</summary>
+    private readonly Dictionary<string, string> _listed = new(StringComparer.Ordinal);
+    private readonly List<(string Said, string Own)> _quoted = [];
+
+    /// <summary>What the person's list calls what a clause says; null for a clause that was not written out of one.</summary>
+    public string? AsWritten(Clause c) => _listed.Count == 0 || c.At.Count == 0 ? null : _listed.GetValueOrDefault(ComposerText.Norm(Text.Raw([.. c.At.Where(i => !Text.Tokens[i].InParens)])));
+
+    /// <summary>What the person wrote, in words made of the text that was read: its times (<see cref="Moments"/>) and the stages of its list.</summary>
+    public string AsWritten(string text)
+    {
+        text = Moments.Words(text);
+        if (_listed.Count == 0) return text;
+        if (_listed.TryGetValue(ComposerText.Norm(text), out var own)) return own;
+        foreach (var (said, whole) in _quoted) text = text.Replace(said, whole, StringComparison.Ordinal);
+        return text;
+    }
+
     /// <summary>What the plain ways (<see cref="WaysText"/>) could not hold, for the person.</summary>
     public List<string> Remarks { get; } = [];
     /// <summary>A deadline said for every step.</summary>
@@ -153,7 +170,8 @@ internal sealed partial class ProcessReading
     /// <param name="proposed">What was proposed for the start of a description that says nothing of it: later instructions speak of it too.</param>
     public ProcessReading(string description, IReadOnlyList<string>? instructions, IEnumerable<(string Kind, string Name)> names, IReadOnlyList<SaidLabel>? proposed = null)
     {
-        var known = names.ToList();
+        // (made ready once: every pass and every item of a list looks its words up in it)
+        var known = new DirectoryNames(names);
         var bands = new Bands();
         (description, var worked) = WorkedOut.Take(KindsText.Rewrite(bands.Take(StartText.Rewrite(TimeText.Rewrite(Bands.Between(CasesText.Rewrite(IfText.Rewrite(AskedText.Rewrite(TodayText.Rewrite(TalkText.Rewrite(MemoText.Rewrite(PlainText.Letters(description)), Remarks), known, Remarks), description, Remarks), known, Remarks), known)), Remarks))), Remarks, bands.Kinds));
         instructions = instructions?.Select(x => { var (rest, more) = WorkedOut.Take(TimeText.Rewrite(Bands.Between(IfText.Rewrite(PlainText.Letters(x), known, Remarks)), Remarks)); worked.AddRange(more); return rest; }).ToList();
@@ -164,7 +182,9 @@ internal sealed partial class ProcessReading
         description = WhoseText.Rewrite(description, known) ?? description;
         description = WhoseText.Marks(FormsText.Rewrite(description, known, Remarks, out var each) ?? description);
         EachForm = each;
-        if (StagesText.Rewrite(description, known, Remarks) is { } stages) (description, Stages) = (stages, true);
+        var listed = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (StagesText.Rewrite(description, known, Remarks, listed) is { } stages) (description, Stages) = (stages, true);
+        foreach (var (written, own) in listed) if (_listed.TryAdd(ComposerText.Norm(written), own)) _quoted.Add(($"«{Raval.Core.Persian.PersianText.Clean(written)}»", $"«{own}»"));
         description = PlainText.Titled(description, known) ?? description;
         description = PlainText.OneUnit(PlainText.YesNo(description));
         var plain = PlainText.Rewrite(description);
@@ -1126,6 +1146,8 @@ internal sealed partial class ProcessReading
             if (approvals.Count == 0) continue;
             var near = Passages.Take(first).LastOrDefault(p => p.Act is not (Act.Reject or Act.Escalate or Act.Exempt));
             var named = Named(no);
+            // («کارشناس سوابق را بررسی می‌کند» beside approvals is work of its own and refuses nothing, unless this is said right after it or names whoever does it)
+            if (approvals.Any(p => p.Act == Act.Approve)) approvals.RemoveAll(p => p.Act != Act.Approve && p != near && !p.Who.Any(x => named.Any(n => SameWho(n, x.Actor))));
             var ways = Ways(approvals);
             if (ways.LastOrDefault(w => w.Any(p => p.Who.Any(x => named.Any(n => SameWho(n, x.Actor))))) is { } theirs) ways = [theirs];
             else if (ways.Count > 1)

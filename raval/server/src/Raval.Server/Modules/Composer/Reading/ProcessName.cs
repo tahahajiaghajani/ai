@@ -50,11 +50,24 @@ internal static partial class ProcessName
     /// <summary>A name without the words for a list of stages («مراحل درخواست وام» → «درخواست وام»); null where nothing else is left («گردش کار»، «مراحل فرایند»).</summary>
     public static string? Clean(string? name)
     {
+        // («درخواست خرید: ۱. ثبت درخواست …»: what follows is its list)
+        if (name is not null && ItsList().Match(name) is { Success: true, Index: > 2 } list0) name = name[..list0.Index].Trim();
+        if (name is not null && Notice(ComposerText.Words(name).Select(Lexicon.Read).ToList())) return null;
         if (name is not null && Staged2().Match(name) is { Success: true } how) name = name[how.Length..].Trim() is { Length: >= 3 } called ? called : null;
         if (string.IsNullOrWhiteSpace(name) || Lists().Match(name) is not { Success: true } list) return name;
         var rest = name[list.Length..].Trim();
         return rest.Length >= 3 && ComposerText.Words(rest).Length > 0 ? rest : null;
     }
+
+    [GeneratedRegex(@"[:：]\s{0,5}\(?[0-9۰-۹]{1,2}(?:\s{0,3}[.)\-–]|$)")] private static partial Regex ItsList();
+
+    private static readonly HashSet<string> Notices = Lexicon.Set("توجه نکته مهم فوری یادداشت تذکر هشدار پیوست ضمیمه توضیح توضیحات ملاحظات محرمانه سلام خلاصه تاریخ مورخ");
+
+    /// <summary>A person's name begins so («خانم رضایی»).</summary>
+    internal static bool Somebody(string word) => word is "اقای" or "اقا" or "خانم" or "خانوم" or "جناب" or "سرکار";
+
+    /// <summary>«توجه: …»، «نکته مهم: …»، «۱۴۰۵/۰۲/۰۱: …»: what a remark is headed by, or a day; no process is called so.</summary>
+    internal static bool Notice(IReadOnlyList<string> words) => words.Count > 0 && (words.Count <= 3 && words.All(w => Notices.Contains(w) || w is "و" or "قابل" or "مهمه" || w.All(char.IsDigit)) || words.All(w => !w.Any(char.IsLetter)));
 
     /// <summary>The name given, else the one the reading found, else how the person asks for it («یه فرم ضمانت‌نامه می‌خوام با گردش کارش»), else the form that is filled in first.</summary>
     public static string Settle(string? read, string? given, string description, ProcessReading reading)
@@ -94,6 +107,8 @@ internal static partial class ProcessName
         name = bare;
         var said = ComposerText.Words(name).Select(Lexicon.Read).ToList();
         if (said.Count is 0 or > 9 || said.Count == 1 && said[0].Length < 4) return null;
+        // («یک فرایند برای خانم رضایی می‌خواهم»: for whom)
+        if (Somebody(said[0])) return null;
         if (said.Any(w => Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "را" or "رو" or "که" or "باید" or "اگر" or "وقتی")) return null;
         if (said[0] is "فرمها" || said is ["فرم", "ها" or "های", ..]) return null;
         // («ثبت درخواست: کارمند»: its first stage)
