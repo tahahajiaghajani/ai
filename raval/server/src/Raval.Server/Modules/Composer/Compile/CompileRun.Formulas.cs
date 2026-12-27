@@ -123,7 +123,7 @@ internal sealed partial class CompileRun
         return sum;
     }
 
-    [GeneratedRegex(@"^\s*(?<o>[<>]=?)\s*\[(?<l>[^\[\]]{1,200})\]\s*$")] private static partial Regex CheckParts();
+    [GeneratedRegex(@"^\s*(?<o>[<>]=?)\s*\[(?<l>[^\[\]]{1,200})\]\s*(?:(?<s>[+\-−–])\s*(?<d>[Pp][0-9A-Za-z۰-۹]{1,20})\s*)?$")] private static partial Regex CheckParts();
 
     /// <summary>
     /// What a value is held to of the other information of its form (<see cref="PlanField.Check"/>): «تعداد تحویل‌شده» no more than «تعداد درخواستی». And of two
@@ -139,8 +139,8 @@ internal sealed partial class CompileRun
                 var n = ComposerText.Norm(PersianText.Clean(m.Groups["l"].Value));
                 var other = m.Success ? form.Fields.FirstOrDefault(x => x != f && x.Aliases.Any(a => ComposerText.Norm(a) == n)) : null;
                 // («از امروز به بعد»: the day it is entered)
-                if (other is null && n == ComposerText.Norm(Reading.FieldRule.Today) && f.Type is "date" or "datetime") { HoldToday(f, m.Groups["o"].Value); continue; }
-                if (other is null || !Hold(f, m.Groups["o"].Value, other)) Warning($"«{f.Label}» با «{PersianText.Clean(m.Success ? m.Groups["l"].Value : f.Plan.Check)}» سنجیده نمی‌شود: {(other is null ? $"چنین اطلاعاتی در فرم «{form.Title}» نیست" : "از یک جنس نیستند")}.", form.Ref);
+                if (other is null && n == ComposerText.Norm(Reading.FieldRule.Today) && f.Type is "date" or "datetime" && (!m.Groups["d"].Success || Days(m) is not null)) { HoldToday(f, m.Groups["o"].Value, Days(m) ?? 0); continue; }
+                if (other is null || m.Groups["d"].Success || !Hold(f, m.Groups["o"].Value, other)) Warning($"«{f.Label}» با «{PersianText.Clean(m.Success ? m.Groups["l"].Value : f.Plan.Check)}» سنجیده نمی‌شود: {(other is null ? $"چنین اطلاعاتی در فرم «{form.Title}» نیست" : "از یک جنس نیستند")}.", form.Ref);
             }
             foreach (var f in form.Fields.Where(f => !f.Worked && f.Type is "date" or "datetime" && (f.Definition?["validation"] as JsonObject)?["expr"] is null && f.Definition is not null))
                 if (Reading.WorkedOut.Begins(f.Label) is { } name && form.Fields.Where(x => x != f && x.Type == f.Type && name(x.Label)).ToList() is [var start] && Hold(f, ">=", start))
@@ -166,17 +166,23 @@ internal sealed partial class CompileRun
     }
 
     /// <summary>A date held to the day it is entered. (Whoever enters it is asked: a later step shows it read-only, and what is read-only is not checked again.)</summary>
-    private static void HoldToday(FieldInfo f, string op)
+    /// <param name="days">So many after it (less than none: before it): «حداقل سه روز قبل از تاریخ شروع درخواست شود».</param>
+    private static void HoldToday(FieldInfo f, string op, int days = 0)
     {
         var validation = f.Definition!["validation"] as JsonObject ?? new JsonObject();
-        validation["expr"] = $"diffDays(value, today()) {op} 0";
-        validation["exprMessage"] = op switch
+        validation["expr"] = $"diffDays(value, today()) {op} {days.ToString(CultureInfo.InvariantCulture)}";
+        var so = $"{CompileText.Digits(Math.Abs(days))} روز {(days < 0 ? "پیش" : "پس")} از امروز";
+        validation["exprMessage"] = days != 0 ? $"«{f.Label}» باید {(op[0] == '>' == days > 0 ? "دست‌کم" : "حداکثر")} {so} باشد." : op switch
         {
             ">=" => $"«{f.Label}» نباید پیش از امروز باشد.", "<=" => $"«{f.Label}» نباید پس از امروز باشد.",
             ">" => $"«{f.Label}» باید پس از امروز باشد.", _ => $"«{f.Label}» باید پیش از امروز باشد.",
         };
         f.Definition["validation"] = validation;
     }
+
+    /// <summary>How many days a check is after the day it is entered; null where that is no number of days.</summary>
+    private static int? Days(Match m) => m.Groups["d"].Success && Bpm.Calendar.IsoDuration.TryParse(PersianText.ToLatinDigits(m.Groups["d"].Value).ToUpperInvariant(), out var by) && by is { Hours: 0, Minutes: 0, Seconds: 0 } && !by.IsZero
+        ? (int)by.Approximate.TotalDays * (m.Groups["s"].Value == "+" ? 1 : -1) : null;
 
     /// <summary>One comparison of what a field is asked under («[نوع مرخصی] = استعلاجی یا زایمان»).</summary>
     [GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>\[[^\[\]]{1,200}\]|[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)")] private static partial Regex WhenPart();

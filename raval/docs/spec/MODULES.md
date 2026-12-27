@@ -484,7 +484,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   still read): {label, on goal | deadline | pastDeadline (`after` past the deadline, then every `repeat`, `times`
   in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
   deadline), action notify | reassign, to = an assignment rule (empty = the holder's manager, honouring their
-  delegation)}; a role, group or unit target notifies every holder and reassign hands the task to that queue
+  delegation; of a task still in its queue the initiator's, or with `queueManager: true` the manager more than half
+  of its people share)}; a role, group or unit target notifies every holder and reassign hands the task to that queue
   (only the first round reassigns). Whom a level only notifies becomes a participant of the case (role `escalation`),
   so the notice's link opens the task (read-only) and its case. Passing the goal and the deadline is recorded once each as task action
   `sla_goal`/`sla_deadline` (task id null for the case's own) with audits `process.task_goal_passed`,

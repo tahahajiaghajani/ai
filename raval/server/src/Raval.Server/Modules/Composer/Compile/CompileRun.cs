@@ -60,6 +60,8 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
         await ResolveActors();
         Deadlines();
         await ResolveEscalations();
+        Timeouts();
+        await Reminders();
         CompileConditions();
         ComputeStates();
         var model = BuildModel(name);
@@ -232,10 +234,18 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
     // ------------------------------------------------------------------------------------------ durations
     /// <summary>An ISO 8601 duration of the plan, Persian digits allowed; an error with the repairable code when it is
     /// not one (or is zero).</summary>
-    private IsoDuration? Duration(string? text, string what, string? reference)
+    /// <param name="working">It is counted in working time: a whole day of the clock («ظرف ۴۸ ساعت») is a working day, not three of eight hours each.</param>
+    private IsoDuration? Duration(string? text, string what, string? reference, bool working = true)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
-        if (IsoDuration.TryParse(text, out var d) && !d.IsZero) return d;
+        if (IsoDuration.TryParse(text, out var d) && !d.IsZero)
+        {
+            if (!working || d.Hours < 24) return d;
+            // (part of a day more is as much of a working day of eight hours)
+            var days = d with { Days = d.Days + d.Hours / 24, Hours = (d.Hours % 24 + 2) / 3 };
+            Info($"{what} {CompileText.Duration(d, false)} گفته شده؛ {CompileText.Duration(days, true)} حساب شد، چون شب و روز تعطیل در مهلت شمرده نمی‌شود.", reference);
+            return days;
+        }
         Error("bad_duration", $"{what} «{text}» مدت درستی نیست؛ مدت به قالب ISO 8601 نوشته می‌شود (مثل P2D برای دو روز یا PT4H برای چهار ساعت).", reference);
         return null;
     }
@@ -249,6 +259,13 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
         foreach (var s in _all)
         {
             if (string.IsNullOrWhiteSpace(s.Plan.Due)) continue;
+            // «تا تاریخ بازگشت»: a day the case knows
+            if (PlanMoment.Of(s.Plan.Due) is { } moment)
+            {
+                if (!s.Person) Info($"مهلت «{s.Name}» نادیده گرفته شد: مهلت برای مرحله‌ای است که کسی انجام می‌دهد.", s.Id);
+                else if (Moment(moment, s, $"مهلت «{s.Name}»", wait: false) is { } day) (s.DueBy, s.DueText) = (day.Expr, day.Text);
+                continue;
+            }
             var due = Duration(s.Plan.Due, $"مهلت «{s.Name}»", s.Id);
             if (s.Person) s.Due = due;
             else if (due is not null) Info($"مهلت «{s.Name}» نادیده گرفته شد: مهلت برای مرحله‌ای است که کسی انجام می‌دهد.", s.Id);

@@ -61,9 +61,11 @@ public sealed class PlanStep
     public List<string> Fills { get; set; } = [];
     /// <summary>Labels of information hidden from this step's performer (otherwise information entered earlier is read-only).</summary>
     public List<string> Hides { get; set; } = [];
-    /// <summary>ISO 8601 duration in working time.</summary>
+    /// <summary>ISO 8601 duration in working time, or a day the case knows («[تاریخ بازگشت]»، «[تاریخ سفر] - P3D»: <see cref="PlanMoment"/>).</summary>
     public string? Due { get; set; }
     public PlanEscalation? Escalation { get; set; }
+    /// <summary>Messages while the step waits to be done («یک روز قبل از پایان مهلت»، «هر روز»), to whoever has it or to somebody else.</summary>
+    public List<PlanReminder> Reminders { get; set; } = [];
     /// <summary>approval: what a rejection does — end (default) | initiator (back to the initiator to correct, then this
     /// step again) | previous (back to the step before) | continue (on to the next step).</summary>
     public string? OnReject { get; set; }
@@ -76,7 +78,7 @@ public sealed class PlanStep
     public List<string> Outcomes { get; set; } = [];
     /// <summary>notify: whom and what.</summary>
     public PlanNotice? Notice { get; set; }
-    /// <summary>wait: ISO 8601 duration.</summary>
+    /// <summary>wait: ISO 8601 duration, or the day it waits for (<see cref="PlanMoment"/>).</summary>
     public string? Wait { get; set; }
     /// <summary>operation: what to do.</summary>
     public PlanOperation? Operation { get; set; }
@@ -84,6 +86,33 @@ public sealed class PlanStep
     public List<PlanBranch> Branches { get; set; } = [];
     /// <summary>The <see cref="PlanForm.Ref"/> of a step form this step fills instead of the case form.</summary>
     public string? Form { get; set; }
+
+    /// <summary>Everybody it names: who does it, whom it tells, who hears of it when it is late.</summary>
+    public IEnumerable<PlanActor> Everybody() => new[] { Actor, Notice?.To, Escalation?.To }.Concat(Reminders.Select(r => r.To)).OfType<PlanActor>();
+}
+
+/// <summary>
+/// A day the case knows, as a plan writes it where a length of time could stand: information that is entered («[تاریخ بازگشت]»), or so long before or after it («[تاریخ سفر] - P3D»،
+/// «[تاریخ تحویل] + P5D»); «[امروز]» is the day the step begins.
+/// </summary>
+/// <param name="Label">The information, as the plan calls it.</param>
+/// <param name="Shift">ISO 8601 duration of calendar time; null: the day itself.</param>
+/// <param name="Before">The shift is before that day.</param>
+public sealed partial record PlanMoment(string Label, string? Shift = null, bool Before = false)
+{
+    public const string Today = "امروز";
+    /// <summary>In a <see cref="PlanReminder"/>: the deadline of its step.</summary>
+    public const string Deadline = "مهلت";
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\s*\[\s*(?<l>[^\[\]]{1,200}?)\s*\]\s*(?:(?<s>[+\-−–])\s*(?<d>[Pp][0-9A-Za-z۰-۹.]{1,30})\s*)?$")]
+    private static partial System.Text.RegularExpressions.Regex Written();
+
+    /// <summary>The moment a deadline or a wait says; null for a length of time (or anything else).</summary>
+    public static PlanMoment? Of(string? text) =>
+        text is not null && text.Contains('[') && Written().Match(text) is { Success: true } m
+            ? m.Groups["d"].Success ? new PlanMoment(m.Groups["l"].Value, m.Groups["d"].Value.ToUpperInvariant(), m.Groups["s"].Value != "+") : new PlanMoment(m.Groups["l"].Value) : null;
+
+    public override string ToString() => Shift is null ? $"[{Label}]" : $"[{Label}] {(Before ? '-' : '+')} {Shift}";
 }
 
 public sealed class PlanBranch
@@ -156,9 +185,23 @@ public sealed class PlanEscalation
 {
     /// <summary>ISO 8601 duration after the step's deadline.</summary>
     public string After { get; set; } = "";
-    /// <summary>remind | reassign | notify.</summary>
+    /// <summary>remind | reassign | notify | end (the case ends without them: «خودکار رد شود») | continue (it goes on without them: «تأیید شده تلقی می‌شود»).</summary>
     public string Action { get; set; } = "remind";
     public PlanActor? To { get; set; }
+}
+
+/// <summary>A message while a step waits to be done; what becomes of the step once it is late is <see cref="PlanEscalation"/>.</summary>
+public sealed class PlanReminder
+{
+    /// <summary>When: so long after the step began (ISO 8601, working time), or by its deadline as a <see cref="PlanMoment"/> («[مهلت] - P1D»: a day before it, «[مهلت]»: as it passes,
+    /// «[مهلت] + P2D»). Empty where <see cref="Every"/> says it all.</summary>
+    public string At { get; set; } = "";
+    /// <summary>ISO 8601 duration: again each time so long has passed, until the step is done; null: once.</summary>
+    public string? Every { get; set; }
+    /// <summary>Who is told; null: whoever has the step.</summary>
+    public PlanActor? To { get; set; }
+    /// <summary>The manager of whoever has the step is told.</summary>
+    public bool Manager { get; set; }
 }
 
 public sealed class PlanNotice
@@ -274,7 +317,8 @@ public sealed class PlanField
     /// <summary>A number nobody enters: how it is worked out from other information of the form, their labels in brackets («[تعداد] * [قیمت واحد]»,
     /// «([امتیاز فنی] + [امتیاز مالی]) / 2», the days from one date to another «[تاریخ پایان] - [تاریخ شروع] + 1»).</summary>
     public string? Formula { get; set; }
-    /// <summary>How it must stand to another of the form: «&gt;= [تاریخ شروع]»، «&lt;= [تعداد درخواستی]»; a date also to the day it is entered: «&gt;= [امروز]».</summary>
+    /// <summary>How it must stand to another of the form: «&gt;= [تاریخ شروع]»، «&lt;= [تعداد درخواستی]»; a date also to the day it is entered: «&gt;= [امروز]»، and so long
+    /// after or before it: «&gt;= [امروز] + P3D» («حداقل سه روز قبل از تاریخ شروع درخواست شود»).</summary>
     public string? Check { get; set; }
     /// <summary>Asked only when this holds of others of its form: «[نوع مرخصی] = استعلاجی», «[مبلغ] &gt; ۵۰ میلیون تومان», several values with «یا», several of them with
     /// «و»: shown then, and required then if it is; null: always.</summary>

@@ -1,7 +1,11 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Forms.Services;
 using Raval.Tests.Composer.Knowledge;
@@ -162,6 +166,113 @@ public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClas
         Assert.Contains(kept, x => x.Value is JsonValue v && v.TryGetValue<double>(out var all) && all == 50_000_000);
         Assert.Equal([20_000_000d, 30_000_000d], kept.Select(x => x.Value).OfType<JsonArray>().Single().Select(r => r!.AsObject().Select(c => c.Value).OfType<JsonValue>().Select(v => v.TryGetValue<double>(out var n) ? n : 0).Max()));
         Assert.Equal([finance], (await Run((2, 10_000_000), (3, 10_000_001))).By);
+    }
+
+    // ================================================================== time
+
+    private Task<int> Engine(Func<ProcessEngine, Task> work) => app.WithScope(async sp => { await work(sp.GetRequiredService<ProcessEngine>()); return 0; });
+
+    /// <summary>The timers a case waits for, with when they come.</summary>
+    private async Task<List<(Guid Id, string Node, DateTime At)>> Timers(Guid instance) =>
+        [.. await app.Db.Query<(Guid, string, DateTime)>("select id, node_id, due_at from bpm.timers where instance_id = @instance and status = 'waiting' order by due_at, id", new { instance })];
+
+    /// <summary>What of its deadline is still to come of a task: «warn», «due», «remind0», «esc0» …, with when.</summary>
+    private async Task<Dictionary<string, DateTime>> Ahead(Guid task) =>
+        (await app.Db.Query<(string Key, DateTime At)>("select dedupe_key, run_at from core.jobs where kind = 'bpm.sla' and status = 'queued' and dedupe_key like @p", new { p = $"bpm:sla:{task}:%" }))
+            .ToDictionary(x => x.Key.Split(':')[3], x => x.At);
+
+    /// <summary>«تا سه روز قبل از تاریخ سفر تأیید می‌کند»، «در تاریخ سفر …»: the deadline and the wait are the day that was entered, not a length of time.</summary>
+    [DbFact]
+    public async Task A_deadline_and_a_wait_are_the_day_that_was_entered()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند عنوان سفر و تاریخ سفر را ثبت می‌کند. مدیر مستقیم او تا سه روز قبل از تاریخ سفر تأیید می‌کند. در تاریخ سفر کارشناس منابع انسانی حکم را چاپ می‌کند.");
+        var travel = Jalali.ToTehran(DateTime.UtcNow).Date.AddDays(20);
+        var id = await p.Start(starter, MadeProcess.Labels(("تاریخ سفر", travel.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))));
+        var approval = Assert.Single(await p.Open(id));
+        Assert.Equal(Jalali.FromTehran(travel.AddDays(-3).AddHours(23).AddMinutes(59)), approval.DueAt);
+        await p.Do(approval);
+        Assert.Empty(await p.Open(id));
+        var wait = Assert.Single(await Timers(id));
+        Assert.Equal(Jalali.FromTehran(travel), wait.At);
+        await Engine(e => e.FireTimer(wait.Id, default));
+        await p.Do(Assert.Single(await p.Open(id)));
+        Assert.Equal("completed", await p.Status(id));
+    }
+
+    /// <summary>«اگر تا ۵ روز تأیید نکرد درخواست خودکار رد شود»: with nobody answering, the task is taken back and the case is over; one who answers in time stops the clock.</summary>
+    [DbFact]
+    public async Task A_case_nobody_answers_ends_by_itself()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند موضوع خرید و مبلغ را ثبت می‌کند. مدیر مالی ظرف ۵ روز تأیید می‌کند. اگر تا ۵ روز تأیید نکرد درخواست خودکار رد شود. کارپرداز خرید می‌کند.");
+        var late = await p.Start(starter);
+        var waiting = Assert.Single(await p.Open(late));
+        var timer = Assert.Single(await Timers(late));
+        // (the timer comes as the deadline does)
+        Assert.Equal(waiting.DueAt!.Value, timer.At, TimeSpan.FromSeconds(1));
+        await Engine(e => e.FireTimer(timer.Id, default));
+        Assert.Empty(await p.Open(late));
+        Assert.Equal("completed", await p.Status(late));
+        Assert.Equal("cancelled", await app.Db.Scalar<string>("select status from bpm.tasks where id = @id", new { id = waiting.Id }));
+
+        var answered = await p.Start(starter);
+        Assert.Equal(2, (await p.Play(answered)).Count);
+        Assert.Empty(await Timers(answered));
+        Assert.Equal("completed", await p.Status(answered));
+    }
+
+    /// <summary>«اگر تا ۲ روز نظر نداد بدون نظر او ادامه پیدا کند»: the case goes on to who comes next, and what was not entered is missed by nobody.</summary>
+    [DbFact]
+    public async Task A_case_goes_on_without_whoever_did_not_answer()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند موضوع خرید را ثبت می‌کند. کارشناس حقوقی ظرف ۲ روز نظر حقوقی را ثبت می‌کند. اگر تا ۲ روز نظر نداد، بدون نظر او به مرحله بعد برود. مدیر مالی تأیید می‌کند.");
+        var id = await p.Start(starter);
+        var opinion = Assert.Single(await p.Open(id));
+        await Engine(async e => await e.FireTimer(Assert.Single(await Timers(id)).Id, default));
+        var next = Assert.Single(await p.Open(id));
+        Assert.True(next.Approval && next.NodeId != opinion.NodeId);
+        Assert.Single(await p.Play(id));
+        Assert.Equal("completed", await p.Status(id));
+    }
+
+    /// <summary>«یک روز قبل از پایان مهلت به او یادآوری شود، اگر دیر شد به مدیرش خبر داده شود و بعد از ۲ روز دیگر به معاون سپرده شود»: each in its time, to whom the text means — the
+    /// manager of whoever is late, not of whoever asked.</summary>
+    [DbFact]
+    public async Task Whoever_is_late_is_reminded_their_own_manager_told_and_the_work_handed_over_in_turn()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند موضوع خرید را ثبت می‌کند. مدیر مالی ظرف ۵ روز تأیید می‌کند. یک روز قبل از پایان مهلت به او یادآوری شود. اگر دیر شد به مدیرش خبر داده شود و بعد از ۲ روز دیگر به مدیر منابع انسانی ارجاع شود.");
+        var id = await p.Start(starter);
+        var task = Assert.Single(await p.Open(id));
+        var cal = await app.WithScope(sp => sp.GetRequiredService<BusinessCalendar>().Snapshot());
+        var ahead = await Ahead(task.Id);
+        // (a day before the deadline; the manager as it passes; the work two working days later)
+        Assert.Equal(TimeSpan.FromHours(8), cal.Between(ahead["warn"], ahead["due"]));
+        var levels = ahead.Where(x => x.Key.StartsWith("esc", StringComparison.Ordinal)).OrderBy(x => x.Value).ToList();
+        Assert.Equal([TimeSpan.Zero, TimeSpan.FromHours(16)], levels.Select(l => cal.Between(ahead["due"], l.Value)));
+
+        var holder = task.AssigneeId ?? (await p.Takers(task)).Single();
+        // (their manager is set for this case only: nobody else's test finds them with another)
+        var (was, boss) = (await app.Db.Scalar<Guid?>("select manager_id from iam.users where id = @id", new { id = holder }), app.Bank.People["علی محمدی"]);
+        await app.Db.Exec("update iam.users set manager_id = @boss where id = @id", new { id = holder, boss });
+        async Task<List<(Guid User, string Title)>> Fired(string kind, int index = 0)
+        {
+            var since = await app.Db.Scalar<DateTime>("select clock_timestamp()");
+            await Engine(e => e.SlaJob(new JsonObject { ["taskId"] = task.Id.ToString(), ["kind"] = kind, ["index"] = index, ["round"] = 1 }, default));
+            return [.. await app.Db.Query<(Guid, string)>("select user_id, title from core.notifications where created_at >= @since and title like '%' || @name || '%' order by created_at, id", new { since, name = task.Name })];
+        }
+        Assert.Contains(await Fired("warn"), n => n.User == holder && n.Title.Contains("رو به پایان"));
+        await Fired("due");
+        try { Assert.Equal([boss], (await Fired("escalate", int.Parse(levels[0].Key[3..], CultureInfo.InvariantCulture))).Select(n => n.User)); }
+        finally { await app.Db.Exec("update iam.users set manager_id = @was where id = @id", new { id = holder, was }); }
+        await Fired("escalate", int.Parse(levels[1].Key[3..], CultureInfo.InvariantCulture));
+        // the work is now whoever's it was handed to, and they end the case
+        var over = Assert.Single(await p.Open(id));
+        Assert.DoesNotContain(holder, await p.Takers(over));
+        Assert.Single(await p.Play(id));
+        Assert.Equal("completed", await p.Status(id));
     }
 
     public static IEnumerable<object[]> Names() => Scenario.All().Select(s => new object[] { s.Name });

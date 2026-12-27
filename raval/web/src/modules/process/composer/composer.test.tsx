@@ -38,6 +38,7 @@ const preview = (extra: Partial<Composition> = {}): Composition => ({
     {
       id: "s1", nodeId: "Activity_s1", name: "تأیید رئیس شعبه", kind: "approval", kindLabel: "تأیید", actor: "سمت رئیس شعبه (نزدیک‌ترین واحد بالای آغازکننده)",
       actorResolved: true, formRef: "case", formMode: "case", editable: [], required: [], readOnly: ["کد ملی", "مبلغ وام"], hidden: [], due: "۲ روز کاری",
+      late: ["۱ روز کاری پیش از پایان مهلت به انجام‌دهنده یادآوری می‌شود", "اگر در مهلت انجام نشد، به «معاون شعبه» سپرده می‌شود"],
       condition: "مبلغ وام بیش از ۵۰۰ میلیون ریال",
       said: "برای مبالغ بالا رئیس شعبه هم تأیید کند",
     },
@@ -159,6 +160,9 @@ describe("a composition", () => {
     // steps: who, its form and its fields' states, deadline, condition; an unresolved actor is tagged
     expect(page.div.textContent).toContain("سمت رئیس شعبه (نزدیک‌ترین واحد بالای آغازکننده)");
     expect(page.div.textContent).toContain("۲ روز کاری");
+    // what happens while it waits and when it is late, beside its deadline
+    expect(page.div.textContent).toContain("۱ روز کاری پیش از پایان مهلت به انجام‌دهنده یادآوری می‌شود");
+    expect(page.div.textContent).toContain("اگر در مهلت انجام نشد، به «معاون شعبه» سپرده می‌شود");
     expect(page.div.textContent).toContain("مبلغ وام بیش از ۵۰۰ میلیون ریال");
     expect(page.div.textContent).toContain("نامشخص");
     // the person's own words beside the step they became, and nothing where there are none

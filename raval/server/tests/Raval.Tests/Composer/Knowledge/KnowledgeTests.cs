@@ -417,7 +417,31 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Contains(role.Issues, i => i.Severity == ComposerIssue.Info && i.Message.Contains("سمت"));
     }
 
+    /// <summary>«معاون شعب» looks after all the branches: a letter away from «معاون شعبه», and somebody else, so it is asked and never taken for it.</summary>
+    [Fact]
+    public async Task Whoever_looks_after_the_branches_is_not_taken_for_whoever_looks_after_one()
+    {
+        var (_, who) = await app.BankDesigner();
+        var all = await Resolve(who, new PlanActor { Text = "معاون شعب", Kind = ActorKinds.Role, Name = "معاون شعب" });
+        Assert.False(all.Resolved);
+        Assert.Contains(all.Question!.Options, o => o.Label == "معاون شعبه");
+        // a spelling of the one is still the one
+        Assert.True((await Resolve(who, new PlanActor { Text = "معاون شعبهٔ", Kind = ActorKinds.Role, Name = "معاون شعبهٔ" })).Resolved);
+    }
+
     // ================================================================== groups, units, managers, skills
+
+    /// <summary>«کارپرداز خرید می‌کند» where nobody's job is called so and a group is «کارپردازان»: one of them, and it is said.</summary>
+    [Fact]
+    public async Task Somebody_called_by_a_job_is_one_of_the_group_of_them()
+    {
+        var (_, who) = await app.BankDesigner();
+        var one = await Resolve(who, new PlanActor { Text = "کارپرداز", Kind = ActorKinds.Role, Name = "کارپرداز" });
+        Assert.Equal(B.Groups["کارپردازان"].ToString(), S(one.Rule!["principals"]![0] as JsonObject, "id"));
+        Assert.Contains(one.Issues, i => i.Severity == ComposerIssue.Info && i.Message.Contains("گروه کارپردازان"));
+        // another job is asked about
+        Assert.NotNull((await Resolve(who, new PlanActor { Text = "کارگزار", Kind = ActorKinds.Role, Name = "کارگزار" })).Question);
+    }
 
     [Fact]
     public async Task Groups_with_and_without_their_leading_word_and_picked_by_turns()

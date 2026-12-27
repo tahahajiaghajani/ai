@@ -120,7 +120,8 @@ internal sealed partial class CompileRun
                 step.Assignment = s.Assignment?.DeepClone() as JsonObject;
                 step.FormRef = (s.StepForm ?? _case).Ref;
                 step.FormMode = s.StepForm is null ? "case" : "task";
-                if (s.Due is { } due) step.Due = CompileText.Duration(due, true);
+                step.Due = s.DueText ?? (s.Due is { } due ? CompileText.Duration(due, true) : null);
+                step.Late = [.. s.Late];
                 Fill(step, s.States);
             }
             else if (s.Kind == StepKinds.Notify)
@@ -131,7 +132,7 @@ internal sealed partial class CompileRun
             else
             {
                 step.ActorResolved = true;
-                if (s.Kind == StepKinds.Wait && IsoDurationOf(s.Plan.Wait) is { } wait) step.Due = CompileText.Duration(wait, false);
+                if (s.Kind == StepKinds.Wait) step.Due = s.DueText ?? (IsoDurationOf(s.Plan.Wait) is { } wait ? CompileText.Duration(wait, false) : null);
                 if (s.Kind == StepKinds.Operation && s.OperationTitle is { } title) step.Actor = $"سامانه («{title}»)";
             }
             list.Add(step);

@@ -579,15 +579,17 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     }
 
     /// <summary>The words for whom a question asks about: «actor:s3» a step's performer (or whom it tells), «actor:s3.escalation»
-    /// whom a late step is told to; null for other questions.</summary>
+    /// whom a late step is told to, «actor:s3.reminder1» whom its first reminder; null for other questions.</summary>
     public static string? Asked(string questionId, IReadOnlyDictionary<string, PlanStep> steps)
     {
         if (!questionId.StartsWith("actor:", StringComparison.Ordinal)) return null;
         var id = questionId["actor:".Length..];
-        const string escalation = ".escalation";
-        var late = id.EndsWith(escalation, StringComparison.Ordinal);
-        if (!steps.TryGetValue(late ? id[..^escalation.Length] : id, out var step)) return null;
-        return PlanParser.Said(late ? step.Escalation?.To : step.Kind == StepKinds.Notify ? step.Notice?.To : step.Actor) ?? "";
+        var (step, of) = id.IndexOf('.') is > 0 and var dot ? (id[..dot], id[(dot + 1)..]) : (id, "");
+        if (!steps.TryGetValue(step, out var s)) return null;
+        var who = of == "escalation" ? s.Escalation?.To
+            : of.StartsWith("reminder", StringComparison.Ordinal) && int.TryParse(of["reminder".Length..], out var n) ? s.Reminders.ElementAtOrDefault(n - 1)?.To
+            : s.Kind == StepKinds.Notify ? s.Notice?.To : s.Actor;
+        return PlanParser.Said(who) ?? "";
     }
 
     /// <summary>

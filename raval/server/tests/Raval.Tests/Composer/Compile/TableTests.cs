@@ -148,9 +148,16 @@ public class TableTests
     [InlineData("<=", 0, true)]
     [InlineData("<=", 1, false)]
     [InlineData("<", -1, true)]
-    public async Task A_date_is_held_to_the_day_it_is_entered(string op, int days, bool holds)
+    // «حداقل سه روز قبل از تاریخ شروع درخواست شود»، «حداکثر ۵ روز بعد از پایان سفر»: so long after it, or before
+    [InlineData(">=", 3, true, "+ P3D")]
+    [InlineData(">=", 2, false, "+ P3D")]
+    [InlineData("<=", 7, true, "+ P1W")]
+    [InlineData("<=", 8, false, "+ P1W")]
+    [InlineData(">=", -5, true, "- P5D")]
+    [InlineData(">=", -6, false, "- P5D")]
+    public async Task A_date_is_held_to_the_day_it_is_entered(string op, int days, bool holds, string shift = "")
     {
-        var c = await Compile(Plan("خرید", [Task("a", "خرید", Person("احمدی"))], new PlanField { Label = "تاریخ نیاز", Type = "date", Required = true, Step = "start", Check = $"{op} [امروز]" }));
+        var c = await Compile(Plan("خرید", [Task("a", "خرید", Person("احمدی"))], new PlanField { Label = "تاریخ نیاز", Type = "date", Required = true, Step = "start", Check = $"{op} [امروز] {shift}".Trim() }));
         Clean(c);
         var key = FieldOf(c, "تاریخ نیاز").Key;
         var schema = ParsedSchema.Parse(c.Forms.Single(f => f.Role == FormRoles.Case).Schema!);

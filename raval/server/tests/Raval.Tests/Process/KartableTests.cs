@@ -573,6 +573,37 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AnEscalationThatNamesNobodyReachesTheManagerOfTheQueueATaskWaitsIn()
+    {
+        // nobody has taken the task from the group's queue: with «queueManager», «the holder's manager» is the manager its people share, not the
+        // manager of whoever started the case, who has nothing to do with their being late; people of different managers have no one manager, and
+        // the initiator's hears, as for a level without it
+        var (theirs, starters) = (await app.CreateUser(Uniq("qm_boss")), await app.CreateUser(Uniq("qm_iboss")));
+        async Task<Guid> Under(Guid manager) => await app.CreateUser(Uniq("qm_u"), managerId: manager);
+        var init = await Under(starters);
+        var one = await app.CreateGroup(Uniq("qm_g"), await Under(theirs), await Under(theirs), await Under(starters));
+        var mixed = await app.CreateGroup(Uniq("qm_m"), await Under(theirs), await Under(starters), await Under(await app.CreateUser(Uniq("qm_other"))));
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            async Task<List<Guid>> Reached(Guid group, bool queueManager = true)
+            {
+                var p = await app.Deploy(B.Doc($$"""
+                    {{B.Start()}}{{B.User("s1", new { assignment = B.ToGroup(group), due = new { duration = "PT2H", businessTime = false }, escalations = new[] { new { on = "deadline", action = "notify", queueManager } } })}}
+                    {{B.End()}}{{B.Flows("start", "s1", "end")}}
+                    """));
+                var t = await app.OneTask((await app.Start(p, init)).InstanceId);
+                await app.RunJobs(TimeSpan.FromHours(3));
+                return [.. await app.Database.Db.Query<Guid>("select user_id from core.notifications where kind = 'task.escalated' and link = @l", new { l = $"/tasks/{t.Id}" })];
+            }
+            Assert.Equal([theirs], await Reached(one));
+            Assert.Equal([starters], await Reached(mixed));
+            Assert.Equal([starters], await Reached(one, queueManager: false));
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
     public async Task AnEscalationToARoleReachesEveryHolderAndHandsTheTaskToTheirQueue()
     {
         // two people hold «رئیس شعبه» in the branch: an escalation to the role is for both of them, not for nobody

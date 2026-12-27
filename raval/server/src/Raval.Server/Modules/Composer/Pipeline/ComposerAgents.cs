@@ -75,7 +75,8 @@ public sealed class ComposerAgents(IAiGateway ai)
         - onlyIf شرط مرحله‌ای است که فقط گاهی انجام می‌شود: field برچسب فارسی، op یکی از gt، gte، lt، lte، eq، neq، in، empty، notEmpty، isTrue، isFalse، contains، و value همان‌طور که در شرح آمده؛ برای نتیجهٔ یک تأیید step و outcome (approve یا reject).
         - onReject برای approval: end پایان، initiator بازگشت به متقاضی برای اصلاح، previous مرحلهٔ قبل، continue ادامه.
         - decision و parallel شاخه دارند (branches با name، when، otherwise و steps)؛ شاخه درون شاخه نگذار.
-        - مهلت‌ها (due، caseDue، wait) به ISO 8601: P2D دو روز، PT4H چهار ساعت.
+        - مهلت‌ها (due، caseDue، wait) به ISO 8601: P2D دو روز، PT4H چهار ساعت؛ یا روزی که در فرم وارد شده، با برچسبش: «[تاریخ تحویل]»، سه روز پیش از آن «[تاریخ تحویل] - P3D».
+        - escalation برای وقتی است که کار در مهلتش انجام نشود: after چقدر پس از مهلت (خالی: همان پایان مهلت)؛ action یکی از remind یادآوری، notify خبر به to، reassign سپردن به to، end پایان پرونده، continue ادامه بدون او.
         """;
 
     public static readonly string FormsPrompt = $"""
@@ -225,6 +226,7 @@ public sealed class ComposerAgents(IAiGateway ai)
             var enters = s.Required.Concat(s.Editable).Distinct().ToList();
             if (enters.Count > 0) parts.Add("وارد می‌کند: " + string.Join("، ", enters));
             if (!string.IsNullOrWhiteSpace(s.Due)) parts.Add("مهلت: " + s.Due);
+            parts.AddRange(s.Late);
             if (!string.IsNullOrWhiteSpace(s.Condition)) parts.Add("فقط اگر: " + s.Condition);
             sb.Append(s.ParentId is null ? "- " : "  - ");
             if (s.ParentId is not null && !string.IsNullOrWhiteSpace(s.Branch)) sb.Append('[').Append(s.Branch).Append("] ");

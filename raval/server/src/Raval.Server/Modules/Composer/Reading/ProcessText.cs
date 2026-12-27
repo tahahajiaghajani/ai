@@ -241,7 +241,8 @@ internal sealed class ProcessText
     public int Starts(int at, string[][] phrases, int end = int.MaxValue)
     {
         foreach (var p in phrases)
-            if (Is(at, p, end)) return p.Length;
+            // («بعد هم‌زمان …»: «بعد»، and at the same time)
+            if (Is(at, p, end) && !(p.Length > 1 && p[^1] == "هم" && at + p.Length < Tokens.Count && Tokens[at + p.Length].Word == "زمان")) return p.Length;
         return 0;
     }
 
@@ -1057,8 +1058,10 @@ internal sealed class ProcessText
 
     /// <summary>«فیلم فقط ۷ روز در دسترس است»، «مجوز یک ماه اعتبار دارد»: how long a thing lasts, not how long somebody has.</summary>
     private bool Lasts(int from, int to) =>
-        Enumerable.Range(to + 1, 4).Any(i => i < Tokens.Count && _sentence[i] == _sentence[to] && Word(i) is "دسترس" or "اعتبار" or "معتبر" or "نگهداری" or "نگه" or "ضمانت" or "گارانتی" && !Enumerable.Range(to + 1, i - to).Any(j => Tokens[j].Comma))
-        && !Enumerable.Range(Math.Max(0, from - 6), Math.Min(6, from)).Any(i => _sentence[i] == _sentence[from] && Word(i) is "مهلت" or "فرصت" or "وقت" or "ظرف" or "طی" or "تا");
+        Enumerable.Range(to + 1, 4).Any(i => i < Tokens.Count && _sentence[i] == _sentence[to] && (Word(i) is "دسترس" or "اعتبار" or "معتبر" or "نگهداری" or "نگه" or "ضمانت" or "گارانتی" || Word(i) == "قابل" && Word(i + 1) is "مشاهده" or "استفاده" or "دسترسی" or "دسترس" or "رویت") && !Enumerable.Range(to + 1, i - to).Any(j => Tokens[j].Comma))
+        && !Enumerable.Range(Math.Max(0, from - 6), Math.Min(6, from)).Any(i => _sentence[i] == _sentence[from] && (Word(i) is "مهلت" or "فرصت" or "وقت" or "ظرف" or "طی"
+            // («سابقه تا دو سال قابل مشاهده باشد»: as long as that)
+            || Word(i) == "تا" && !Enumerable.Range(to + 1, 4).Any(j => j < Tokens.Count && _sentence[j] == _sentence[to] && Word(j) is "نگه" or "نگهداری" or "قابل" or "معتبر")));
 
     /// <summary>«نوع دورکاری (نصف روز، یک روز، یک هفته)»: one of several lengths of time in brackets is a choice, no deadline.</summary>
     private bool Among(int i)

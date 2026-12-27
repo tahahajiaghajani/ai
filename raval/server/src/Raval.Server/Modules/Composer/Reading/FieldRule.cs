@@ -28,6 +28,8 @@ internal sealed partial record FieldRule
     /// <summary>How it must stand to other information, and the words that name that («نباید از تعداد درخواستی بیشتر باشد»: at most as much); no words: to
     /// the day it is entered («از امروز به بعد»: <see cref="Day"/>).</summary>
     public (string Op, IReadOnlyList<int> Than)? Against { get; init; }
+    /// <summary>To that day, so much after or before it («حداقل ۳ روز بعد از امروز»: «+ P3D»).</summary>
+    public string? Shift { get; init; }
 
     /// <summary>What a check names the day something is entered by («&gt;= [امروز]»).</summary>
     public const string Today = "امروز";
@@ -73,9 +75,11 @@ internal sealed partial record FieldRule
         var spans = pieces.Where(p => Piece(text, p) is { } r && (r.Min ?? r.Max) is not null).ToList();
         var bands = spans.Count > 1 && (spans.Skip(1).Aggregate(Piece(text, spans[0]), (all, p) => all?.And(Piece(text, p)!)) is not { } joined || joined.Min >= joined.Max)
             || spans.Count > 0 && pieces.Any(p => p.Any(i => text.Tokens[i].Number) && Piece(text, p) is null);
+        // («نوع وام (ضروری، ازدواج، مسکن)»: one of the kinds, not that it must be filled in)
+        var kinds = pieces.Any(p => p.Count == 1 && LabelReader.Ordinary.Contains(text.Word(p[0])));
         foreach (var piece in pieces)
         {
-            if (bands && spans.Contains(piece)) rest.AddRange(piece);
+            if (bands && spans.Contains(piece) || kinds && piece.Count == 1 && text.Word(piece[0]) == "ضروری") rest.AddRange(piece);
             else if (Piece(text, piece) is { } one && rule.And(one) is { } both) { rule = both; known++; }
             // («عدد و اجباری»)
             else if (piece.FindIndex(1, i => text.Word(i) == "و") is > 0 and var and && and + 1 < piece.Count && Piece(text, piece[..and]) is { } left && Piece(text, piece[(and + 1)..]) is { } right && rule.And(left)?.And(right) is { } all) { rule = all; known++; }
@@ -155,6 +159,7 @@ internal sealed partial record FieldRule
             return LabelReader.Limits(text, at.SkipLast(1).ToList()) is { } length && (length.Max ?? 1) is >= 1 and <= 4000 && (length.Min ?? 1) is >= 0 and <= 4000 ? new() { Least = (int?)length.Min, Most = (int?)length.Max } : null;
         }
         if (Day(w) is { } day) return new() { Against = (day, []) };
+        if (FromToday(w) is { } so) return so;
         if (LabelReader.Limits(text, at) is { } limits)
             // («بیشتر از صفر»: one at least)
             return new() { Min = limits.Min == 0 && w[0] is "بیشتر" or "بیش" or "بزرگتر" or "بزرگ" or "بالاتر" or "بالای" ? 1 : limits.Min, Max = limits.Max, Unit = LabelReader.Measures.Contains(w[^1]) && !(w[^1] is "عدد") ? w[^1] : null };
@@ -184,6 +189,19 @@ internal sealed partial record FieldRule
         };
     }
 
+    /// <summary>«حداقل ۳ روز بعد از امروز»، «حداکثر یک ماه بعد از تاریخ درخواست»، «نباید زودتر از ۳ روز بعد از امروز باشد»: how long after or before the day it is entered; null for anything else.</summary>
+    private static FieldRule? FromToday(IReadOnlyList<string> said)
+    {
+        if (Span().Match(string.Join(' ', said.Where(x => !Is.Contains(x) && x is not ("حتما" or "فقط")))) is not { Success: true } m) return null;
+        if (PlanParser.Duration(m.Groups["n"].Value + " " + m.Groups["u"].Value) is not { } length || !Bpm.Calendar.IsoDuration.TryParse(length, out var by) || by.IsZero) return null;
+        var (least, after) = (m.Groups["q"].Value is "حداقل" or "دستکم" or "لااقل" or "نباید کمتر از" or "نباید زودتر از", m.Groups["s"].Value is "بعد" or "پس" or "دیرتر");
+        // (a week before it at least is no later than that)
+        return new() { Against = (least == after ? ">=" : "<=", []), Shift = $"{(after ? '+' : '-')} {length}" };
+    }
+
+    [GeneratedRegex(@"^(?:باید )?(?<q>حداقل|دستکم|لااقل|حداکثر|حداکثر تا|تا|نباید کمتر از|نباید زودتر از|نباید بیشتر از|نباید دیرتر از) (?<n>\S+(?: و \S+)?) (?<u>روز|هفته|ماه)(?: کاری)? (?<s>بعد|پس|دیرتر|قبل|پیش|زودتر) از (?:تاریخ |روز |زمان )?(?:امروز|درخواست|ثبت|ثبت درخواست)$")]
+    private static partial Regex Span();
+
     /// <summary>Both; null when they say two different things of one.</summary>
     private FieldRule? And(FieldRule o)
     {
@@ -192,7 +210,7 @@ internal sealed partial record FieldRule
             || Min is not null && o.Min is not null || Max is not null && o.Max is not null || Least is not null && o.Least is not null || Most is not null && o.Most is not null) return null;
         return this with
         {
-            Kind = o.Kind ?? Kind, Must = o.Must ?? Must, Min = o.Min ?? Min, Max = o.Max ?? Max, Least = o.Least ?? Least, Most = o.Most ?? Most, Unit = o.Unit ?? Unit, Given = o.Given ?? Given, List = o.List ?? List, Against = o.Against ?? Against,
+            Kind = o.Kind ?? Kind, Must = o.Must ?? Must, Min = o.Min ?? Min, Max = o.Max ?? Max, Least = o.Least ?? Least, Most = o.Most ?? Most, Unit = o.Unit ?? Unit, Given = o.Given ?? Given, List = o.List ?? List, Against = o.Against ?? Against, Shift = o.Shift ?? Shift,
             Options = o.Options.Count > 0 ? o.Options : Options,
         };
     }
@@ -201,7 +219,7 @@ internal sealed partial record FieldRule
     public SaidLabel On(SaidLabel l) => l with
     {
         Optional = Must is { } must ? !must : l.Optional, Must = Must ?? l.Must, Kind = Kind ?? (Options.Count > 0 && l.Kind is not null && !Chooses(l.Kind) ? null : l.Kind), Min = Min ?? l.Min, Max = Max ?? l.Max, Least = Least ?? l.Least, Most = Most ?? l.Most,
-        Unit = Unit ?? l.Unit, Given = Given ?? l.Given, List = List ?? l.List, Check = Against is { Than.Count: 0 } day ? $"{day.Op} [{Today}]" : l.Check, Options = Options.Count > 0 ? Options : l.Options, YesNo = Kind is "checkbox" or "switch" || Kind is null && Options.Count == 0 && l.YesNo,
+        Unit = Unit ?? l.Unit, Given = Given ?? l.Given, List = List ?? l.List, Check = Against is { Than.Count: 0 } day ? $"{day.Op} [{Today}]{(Shift is null ? "" : " " + Shift)}" : l.Check, Options = Options.Count > 0 ? Options : l.Options, YesNo = Kind is "checkbox" or "switch" || Kind is null && Options.Count == 0 && l.YesNo,
     };
 
     // ================================================================== after the name
@@ -383,6 +401,7 @@ internal sealed partial record FieldRule
         string W(int k) => k >= 0 && k < at.Count ? text.Word(at[k]) : "";
         if (Held(text, at, known) is { } held) return held;
         if (Day([.. at.Select(text.Word)]) is { } day) return new() { Against = (day, []) };
+        if (FromToday([.. at.Select(text.Word)]) is { } so) return so;
         var not = W(0) is "نباید" or "نمیتواند" or "نمیشود" or "نمیتونه" ? 1 : W(0) == "نمی" && W(1) is "تواند" or "توانند" or "شود" or "تونه" ? 2 : 0;
         if (not == 0) return at.Count == 0 ? null : Of(text, W(0) == "باید" ? [at[0], .. Turned(at[1..])] : at);
         var rest = Turned(at[not..]);

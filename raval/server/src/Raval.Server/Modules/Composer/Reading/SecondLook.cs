@@ -1,3 +1,4 @@
+using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
@@ -75,7 +76,7 @@ internal static class SecondLook
                 // (an amount of money, or a number something is compared with; a count of days is a deadline)
                 if (text.Tokens[i].InParens && Limited(said.Value)) { k = Math.Max(k, said.To); continue; }
                 if (!said.Money && compared < 0 || text.Tokens[i].Quoted || text.Tokens[i].InParens && !said.Money || Durations(c.At[from])) { k = Math.Max(k, said.To); continue; }
-                if (!Used(said.Value)) { yield return Said(c); break; }
+                if (!Used(said.Value) && !reading.Remarks.Any(r => ComposerText.ContainsWords(r, text.Raw([.. c.At.Skip(1)])))) { yield return Said(c); break; }
                 k = Math.Max(k, said.To);
             }
         // («مبلغ (حداکثر ۵۰۰ میلیون ریال)»: a limit of the field)
@@ -96,6 +97,44 @@ internal static class SecondLook
             return best is { } b ? (b.Value, Enumerable.Range(from, Math.Min(c.At.Count, to + 2) - from).Any(j => Money.Contains(text.Word(c.At[j]))), to) : null;
         }
 
+        // ------------------------------------------------------------- lengths of time
+        // «… فوری را ظرف ۲ ساعت و موارد عادی را ظرف ۲ روز رفع کند»: one that is nowhere in the plan, and of which nothing is told
+        // (what is said later of deadlines changes what the description says of them)
+        if (!text.Clauses.Any(c => c.Part > 0 && c.At.Any(i => text.Word(i) is "مهلت" or "زمان" or "وقت" or "فرصت" or "معطل" || Durations(i))))
+        {
+            var times = steps.SelectMany(Times).Append(read.Plan.CaseDue).Where(t => !string.IsNullOrEmpty(t)).ToList();
+            foreach (var d in text.Durations)
+                if (clauses.FirstOrDefault(c => c.At.Contains(d.From)) is { } c && !reading.Changed(c) && !Counted(d)) yield return Said(c);
+            bool Counted(SaidDuration d)
+            {
+                if (times.Any(t => ProcessText.SameTime(t, d.Iso)) || Day(d.Iso) is { } day && times.Any(t => Day(t) is { } its && PlanParser.SameLabel(its.Label, day.Label) && its.Shift == day.Shift)) return true;
+                // («ارزیابی شش‌ماهه»، «یک روز تعطیل»: what something is called)
+                if (d.Kind == SaidDuration.Value && (text.Word(d.To) is "روزه" or "ماهه" or "ساله" or "ساعته" or "هفتهای" || text.Word(d.To + 1) == "تعطیل")) return true;
+                // («اگر مدت تأخیر بیشتر از ۱۰ روز بود»: compared; «مدت (۳ ماه، ۶ ماه)»: chosen from; «حداکثر ۳۰ روز»: how much may be entered)
+                var said = ComposerText.Norm(text.Raw(d.From, d.To));
+                var number = Enumerable.Range(d.From, d.To - d.From + 1).Select(i => PersianAmount.TryParse(text.Word(i), out var n) ? n.Value : (decimal?)null).FirstOrDefault(n => n is not null);
+                return conditions.Any(x => x.Value is { } v && (ComposerText.ContainsWords(v, said) || ComposerText.ContainsWords(said, v) || PersianAmount.TryParse(v, out var its) && (its.Value == number || ComposerText.Words(v) is [_, "روز"] && ProcessText.SameTime($"P{its.Value:0}D", d.Iso))))
+                    || reading.Passages.SelectMany(p => p.Labels).Any(l => l.From <= d.To && l.To >= d.From || number is { } n && (l.Min == n || l.Max == n) || l.Options.Prepend(l.Label).Any(o => ComposerText.ContainsWords(o, said)))
+                    || read.Notes.Concat(reading.Remarks).Concat(reading.Idle()).Any(n => ComposerText.ContainsWords(n, said));
+            }
+        }
+        PlanMoment? Day(string? time) => PlanMoment.Of(time) ?? PlanMoment.Of(reading.Moments.Of(time));
+        // every time a step holds, and those the text says from its beginning («یادآوری بعد از ۲ روز و اگر تا ۴ روز …»)
+        IEnumerable<string?> Times(PlanStep s)
+        {
+            foreach (var t in new[] { s.Due, s.Wait, s.Escalation?.After, Both(s.Due, s.Escalation?.After) }) yield return t;
+            foreach (var r in s.Reminders)
+            {
+                yield return r.At;
+                yield return r.Every;
+                if (PlanMoment.Of(r.At) is not { Label: PlanMoment.Deadline } of) continue;
+                yield return of.Shift;
+                yield return Both(s.Due, of.Shift);
+                if (Day(s.Due) is { } due) yield return new PlanMoment(due.Label, of.Shift, of.Before).ToString();
+            }
+        }
+        static string? Both(string? one, string? other) => IsoDuration.TryParse(one, out var x) && IsoDuration.TryParse(other, out var y) && !x.IsZero && !y.IsZero ? $"PT{Math.Round((x.Approximate + y.Approximate).TotalHours)}H" : null;
+
         // ------------------------------------------------------------- words that change how the work goes
         foreach (var c in clauses)
         {
@@ -104,7 +143,8 @@ internal static class SecondLook
             // «… البته وقتی کارپردازان کالا را تحویل دادند»: somebody who is in no step
             if (c is { IsTime: true, IsCondition: false } && reading.Who(c).Where(w => w.Actor.Kind is not (ActorKinds.Initiator or ActorKinds.SameAs or ActorKinds.System)).ToList() is { Count: > 0 } named && !named.Any(w => read.Steps.Any(s => s.Step.Actor is { } a && ReadingPlanner.Alike(a, w.Actor) || s.Step.Notice?.To is { } t && ReadingPlanner.Alike(t, w.Actor)))) { yield return Said(c); continue; }
             // «… و بقیه را معاون شعبه»: another way of a decision
-            if (!c.IsCondition && !c.Otherwise && c.At.Count > 2 && c.At.FindIndex(i => text.Word(i) is "بقیه" or "مابقی" or "سایرین") is >= 0 and <= 2 and var rest && text.Word(c.At[Math.Min(rest + 1, c.At.Count - 1)]) is "را" or "هم" or "با" && !steps.Any(s => s.OnlyIf is not null || s.Branches.Count > 0)) { yield return Said(c); continue; }
+            if (!c.IsCondition && !c.Otherwise && c.At.Count > 2 && c.At.FindIndex(i => text.Word(i) is "بقیه" or "مابقی" or "سایرین") is >= 0 and <= 2 and var rest && text.Word(c.At[Math.Min(rest + 1, c.At.Count - 1)]) is "را" or "هم" or "با"
+                && (!steps.Any(s => s.OnlyIf is not null || s.Branches.Count > 0) || reading.Passages.Any(p => p is { When: null, Otherwise: false, Inline: false } && p.Clauses.Any(x => x.Index == c.Index)))) { yield return Said(c); continue; }
             // «هم‌زمان …»
             // (messages go out at once anyway)
             if (c.At.Any(i => text.Starts(i, Lexicon.Together) > 0 && text.Word(i) is not "با") && !c.At.Any(i => Lexicon.Inform.Contains(text.Word(i))) && steps.All(s => s.Kind != StepKinds.Parallel)) { yield return Said(c); continue; }
@@ -114,17 +154,21 @@ internal static class SecondLook
             if (c.At.FindIndex(i => text.Starts(i, Needless) > 0) is >= 0 and var need && (c.At.Skip(need).Any(i => Lexicon.Negative.Contains(text.Word(i))) || text.Word(c.At[need]) is "معاف" or "بدون" or "مستثنی" or "مستثنا")
                 && !steps.Any(s => s.OnlyIf is not null || s.Branches.Count > 0)) { yield return Said(c); continue; }
             // «اگر رد شد …»: something becomes of it
-            if (c.IsCondition && reading.SaidNo(c) && !reading.Outsider(c) && !(steps.Any(s => s.Escalation is not null) && text.Clauses.Any(x => x.IsCondition && x.Sentence == c.Sentence && reading.Late(x))) && !steps.Any(s => s.OnReject is not null) && !conditions.Any(x => x.Outcome is not null || x.Text == Said(c))) yield return Said(c);
+            if (c.IsCondition && reading.SaidNo(c) && !reading.Outsider(c) && !reading.Passages.Any(p => p.Act == Act.Escalate && p.When == c) && !(steps.Any(s => s.Escalation is not null) && text.Clauses.Any(x => x.IsCondition && x.Sentence == c.Sentence && reading.Late(x))) && !steps.Any(s => s.OnReject is not null) && !conditions.Any(x => x.Outcome is not null || x.Text == Said(c))) yield return Said(c);
         }
         // «… درخواست رد و دلیلش پیامک می‌شود»: it is refused there, and nothing of the plan ends or goes back
-        if (!steps.Any(s => s.Kind == StepKinds.End || s.OnReject is not null) && !conditions.Any(x => x.Outcome is not null)
+        if (!steps.Any(s => s.Kind == StepKinds.End || s.OnReject is not null || s.Escalation is { Action: "end" }) && !conditions.Any(x => x.Outcome is not null)
             && clauses.FirstOrDefault(c => !c.IsCondition && !reading.Changed(c) && c.At.Any(i => text.Word(i) is "رد" or "مردود" or "مختومه" or "منتفی") && !c.At.Any(i => Lexicon.Approve.Contains(text.Word(i))) && text.Word(c.At[^1]) is "شود" or "میشود" or "گردد" or "میگردد" or "بشود" or "میشه" or "بشه" or "شد" or "است") is { } refused) yield return Said(refused);
         foreach (var words in reading.Unplaced) yield return words;
         // «رئیس شعبه تأیید می‌کند، بیشتر از ۵ روز | مدیر منابع انسانی»: somebody of the organisation who does something and is in no step
-        List<PlanActor> people = [.. steps.SelectMany(s => new[] { s.Actor, s.Notice?.To, s.Escalation?.To }).OfType<PlanActor>().Concat(reading.Passages.Where(p => p.Act == Act.Start).SelectMany(p => p.Who).Select(w => w.Actor)).SelectMany(a => (a.Or ?? []).Prepend(a))];
+        List<PlanActor> people = [.. steps.SelectMany(s => s.Everybody()).Concat(reading.Passages.Where(p => p.Act == Act.Start).SelectMany(p => p.Who).Select(w => w.Actor)).SelectMany(a => (a.Or ?? []).Prepend(a))];
         bool Somewhere(PlanActor a) => people.Any(p => ReadingPlanner.Alike(p, a) || (ComposerText.Words(p.Name ?? p.Text), ComposerText.Words(a.Name ?? a.Text)) is var (x, y) && (x.All(y.Contains) || y.All(x.Contains)));
         foreach (var c in clauses.Where(c => c is { IsCondition: false, IsTime: false } && (c.HasVerb || c.Inline) && !reading.Changed(c)))
             if (reading.Everyone(c).Any(a => !a.Guess && a.Actor.Kind is ActorKinds.Role or ActorKinds.Unit or ActorKinds.Group or ActorKinds.Person && (a.Part is SaidActor.Subject or SaidActor.By || a.Part == SaidActor.Of && c is { Inline: true, HasVerb: false } && a.To >= c.At[^1] - 1) && !Somewhere(a.Actor))) yield return Said(c);
+
+        // «چاپ کارت با متصدی است و تعمیر دستگاه | با مسئول شبکه»: whose it is, without its verb
+        foreach (var c in clauses.Where(c => c is { IsCondition: false, IsTime: false, HasVerb: false, Inline: false, At.Count: > 2 } && !reading.Changed(c) && !text.Tokens[c.At[^1]].InParens))
+            if (reading.WhoseWork(c) is { Actor.Kind: ActorKinds.Role or ActorKinds.Unit or ActorKinds.Group or ActorKinds.Person } a && !Somewhere(a.Actor)) yield return Said(c);
 
         // ------------------------------------------------------------- information
         // «کارمند درخواست را با … ثبت می‌کند»: with what
@@ -150,7 +194,8 @@ internal static class SecondLook
         {
             var ra2 = c.At.FindLastIndex(i => text.Word(i) == "را" && !text.Tokens[i].InParens);
             // («پیش‌نویس قرارداد را با موضوع، متن و … وارد می‌کند»: what it is entered with says it)
-            if (ra2 <= 0 || c.At.Skip(ra2 + 1).Take(3).Any(i => text.Word(i) == "با")) continue;
+            // («فاکتور را ثبت می‌کند: شماره، مبلغ»: what the list after it says of it)
+            if (ra2 <= 0 || c.At.Skip(ra2 + 1).Take(3).Any(i => text.Word(i) == "با") || c.At.Skip(ra2 + 1).Any(i => text.Tokens[i].Colon) && reading.Passages.SelectMany(p => p.Labels).Any(l => l.From > c.At[ra2] && c.At.Contains(l.From))) continue;
             var said = reading.Who(c).Where(w => c.At.Contains(w.To) && c.At.IndexOf(w.To) < ra2).Select(w => c.At.IndexOf(w.To) + 1).DefaultIfEmpty(0).Max();
             while (said < ra2 && text.Starts(c.At[said], Lexicon.Leads) is > 0 and var opens) said += opens;
             // («سند را بررسی و | نظرش را ثبت می‌کند»)

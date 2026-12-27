@@ -135,7 +135,7 @@ internal sealed partial class CompileRun
             case StepKinds.Wait:
             {
                 var timer = AddNode(s.NodeId, "timer", s.Name, null, s);
-                timer.Value = WaitDuration(s);
+                timer.Value = WaitFor(s);
                 Enter(s, timer.Id, incoming, entered);
                 return [new Exit(timer.Id)];
             }
@@ -158,7 +158,9 @@ internal sealed partial class CompileRun
             {
                 var task = AddNode(s.NodeId, "userTask", TaskName(s), TaskConfig(s), s);
                 Enter(s, task.Id, incoming, entered);
-                return s.Kind == StepKinds.Approval ? Approval(s, task.Id, inParallel) : [new Exit(task.Id)];
+                var exits = s.Kind == StepKinds.Approval ? Approval(s, task.Id, inParallel) : [new Exit(task.Id)];
+                Timer(s, task.Id, exits, inParallel);
+                return exits;
             }
         }
     }
@@ -170,7 +172,7 @@ internal sealed partial class CompileRun
             Error("bad_duration", $"برای «{s.Name}» گفته نشده چه مدت منتظر می‌ماند.", s.Id);
             return "P1D";
         }
-        return Duration(s.Plan.Wait, $"زمان انتظار «{s.Name}»", s.Id)?.ToString() ?? "P1D";
+        return Duration(s.Plan.Wait, $"زمان انتظار «{s.Name}»", s.Id, working: false)?.ToString() ?? "P1D";
     }
 
     /// <summary>The form a node shows and what may be entered in it there. Of a form that is only described
@@ -193,7 +195,9 @@ internal sealed partial class CompileRun
         var own = s.Kind == StepKinds.Approval && Rule(s.Assignment) == "initiator";
         if (s.Kind == StepKinds.Approval && !own) c["approval"] = true;
         Shows(c, s.StepForm ?? _case, s.States);
-        if (s.Due is { } due) c["due"] = new JsonObject { ["duration"] = due.ToString(), ["businessTime"] = true };
+        if (s.DueBy is { } by) c["due"] = new JsonObject { ["expression"] = by, ["businessTime"] = true };
+        else if (s.Due is { } due) c["due"] = new JsonObject { ["duration"] = due.ToString(), ["businessTime"] = true };
+        if (s.WarnBefore is { } near && c["due"] is JsonObject limit) limit["warnBefore"] = near.ToString();
         if ((s.Outcomes ?? (own ? EngineDefaults(true) : null)) is { } outcomes) c["outcomes"] = outcomes.DeepClone();
         if (s.Reminders is { } reminders) c["reminders"] = reminders.DeepClone();
         if (s.Escalations is { } escalations) c["escalations"] = escalations.DeepClone();

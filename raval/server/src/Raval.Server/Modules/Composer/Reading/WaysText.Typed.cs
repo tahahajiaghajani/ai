@@ -181,8 +181,9 @@ internal sealed partial class WaysText
     };
 
     /// <summary>What somebody finds a thing to be («کامل»، «بدون ایراد»), nothing that is compared.</summary>
-    // («موافق بود»: whoever approves, not what is looked at)
-    private static bool Judged(Said m, string name) => m.Words(name).Count() is >= 1 and <= 6 && !m.Compares(name) && m.Named(name) is null && !m.Words(name).All(w => w is "موافق" or "راضی");
+    // («موافق بود»: whoever approves, not what is looked at; «یک روز به پایان مهلت مانده بود»: when, not how it was found)
+    private static bool Judged(Said m, string name) => m.Words(name).Count() is >= 1 and <= 6 && !m.Compares(name) && m.Named(name) is null && !m.Words(name).All(w => w is "موافق" or "راضی")
+        && !m.Words(name).Any(w => Lexicon.Units.Contains(w) || w is "مهلت" or "موعد" or "سررسید" or "فرصت" or "وقت");
 
     private const string Within = "ظرف/طی/در/تا/حداکثر/حداکثر_ظرف/حداکثر_تا/ظرف_مدت/در_مدت/باید_ظرف/باید_تا/باید_حداکثر/نهایتا_تا/نهایتا";
     private static readonly string[] Chiefs = ["مدیر", "رییس", "معاون", "مدیران", "کارشناس", "واحد", "شعبه", "بخش", "مرحله", "درخواست", "فرم"];

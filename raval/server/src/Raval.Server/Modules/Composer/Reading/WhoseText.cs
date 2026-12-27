@@ -234,12 +234,39 @@ internal static partial class WhoseText
         return made == text ? null : made;
     }
 
+    /// <summary>A sentence in which works are given to people one after another.</summary>
+    [GeneratedRegex(@"(?<=^|[.\n؛]\s{0,3})(?=[^\s.؛:\n()])(?<x>[^.؛:\n()]{12,300}?)(?=(?<e>)\s*(?:[.؛\n]|$))")] private static partial Regex Several();
+    [GeneratedRegex(@"^(?<w>[^\s].{2,60}?)\s+(?:هم\s+)?(?:با|بر\s+عهده(?:ٔ|ی|\u200cی)?|به\s+عهده(?:ٔ|ی|\u200cی)?|دست|کار|وظیفه(?:ٔ|ی|\u200cی)?)\s+(?:خود\s+)?(?<p>.{2,60}?)(?:\s+" + Is + @"|\u200cه)?$")] private static partial Regex TheirPart();
+    [GeneratedRegex(@"\((?<l>[^()\n]{2,300})\)")] private static partial Regex Listed();
+
+    /// <summary>Each with what is theirs, as sentences; null where not all of the sentence is that, or where the works are of the kinds of something («صدور کارت نقدی با … و صدور کارت اعتباری با …»: <see cref="ChoiceText"/>).</summary>
+    private static List<string>? Theirs(string said, string text, IReadOnlyList<(string Kind, string Name)> names)
+    {
+        var parts = Between().Split(said);
+        if (parts.Length < 2 || !said.Contains(" با ", StringComparison.Ordinal) && !said.Contains("عهده", StringComparison.Ordinal) && !said.Contains(" دست ", StringComparison.Ordinal)) return null;
+        var each = new List<(string Who, string Work)>();
+        var now = "";
+        foreach (var part in parts)
+        {
+            // («اداره پشتیبانی و تدارکات»: one name)
+            now = now.Length == 0 ? part.Trim() : $"{now} و {part.Trim()}";
+            if (TheirPart().Match(now) is not { Success: true } m || StagesText.Work(m.Groups["w"].Value.Trim()) is null || !StagesText.Whole(m.Groups["p"].Value.Trim(), names)) continue;
+            each.Add((m.Groups["p"].Value.Trim(), m.Groups["w"].Value.Trim()));
+            now = "";
+        }
+        if (now.Length > 0 || each.Count < 2) return null;
+        var kinds = Listed().Matches(text).SelectMany(m => Between().Split(m.Groups["l"].Value).SelectMany(x => x.Split(" یا "))).Select(x => x.Trim()).Where(x => x.Length > 1).ToList();
+        return each.Any(x => kinds.Any(k => ComposerText.ContainsWords(x.Work, k))) ? null : [.. each.Select(x => StagesText.Told(x.Who, x.Work, ""))];
+    }
+
     /// <summary>What people leave out or say another way, put as whole sentences before anything else is looked for.</summary>
     private static string Everyday(string text, IReadOnlyList<(string Kind, string Name)> names)
     {
         var now = text;
         // («تمدید بیمه‌نامه شعب با اداره پشتیبانی است. کارشناس پشتیبانی فرم … را پر می‌کند»: whose process it is, and what it is called)
         now = Owner().Replace(now, m => StagesText.Work(m.Groups["x"].Value.Trim()) is { } work && !Lexicon.Approve.Contains(work.Noun) && Somebody(m.Groups["p"].Value, names) ? $"عنوان فرایند: {m.Groups["x"].Value.Trim()}\n" : m.Value, 1);
+        // («بررسی مدارک با کارشناس حقوقی است، صدور قرارداد با مسئول قراردادها و پرداخت با صندوق»)
+        now = Several().Replace(now, m => Theirs(m.Groups["x"].Value, now, names) is { } each ? string.Join(". ", each) + (m.Groups["e"].Value.Length > 0 ? m.Groups["e"].Value : "") : m.Value);
         // («هر واحدی که بخواهد تجهیزات را خارج کند باید مجوز بگیرد. درخواست را مسئول واحد ثبت می‌کند …»: what it is for, before anybody does anything)
         now = Need().Replace(now, "", 1);
         // («درخواست را ثبت می‌کند و در آن نوع تجهیزات و شماره اموال را می‌آورد»)

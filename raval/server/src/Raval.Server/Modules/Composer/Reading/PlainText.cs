@@ -133,7 +133,8 @@ internal static partial class PlainText
                 case >= '\uFB50' and <= '\uFDFB' or >= '\uFE70' and <= '\uFEFC': sb.Append(Letters(ch.ToString().Normalize(NormalizationForm.FormKC))); break;
                 default: sb.Append(ch); break;
             }
-        var now = UpToDate().Replace(Compound().Replace(Too().Replace(Joined().Replace(sb.ToString(), "${m}\u200c"), "${w}ش هم"), "${a}\u200c${b}"), "به\u200cروز");
+        var now = LeftOver().Replace(UpToDate().Replace(Compound().Replace(Too().Replace(Joined().Replace(sb.ToString(), "${m}\u200c"), "${w}ش هم"), "${a}\u200c${b}"), "به\u200cروز"), "مانده");
+        now = TakesUp().Replace(now, m => "بردار" + (m.Groups["e"].Success ? m.Groups["e"].Value : m.Groups["s"].Value == "ه" ? "د" : "ند"));
         return TheirUnit().Replace(now, m => $"{m.Groups["h"].Value} {(m.Groups["u"].Success ? m.Groups["u"].Value : m.Groups["s"].Value[..^1] + "ه")} خودش");
     }
 
@@ -142,6 +143,12 @@ internal static partial class PlainText
 
     /// <summary>«پیاده سازی»، «بسته بندی»، «راه اندازی» typed without the half-space: one word.</summary>
     [GeneratedRegex(@"(?<!\p{L})(?<a>پیاده|آماده|مستند|شبیه|بهینه|یکسان|فعال|غیرفعال|ذخیره|شخصی|مسدود|جمع|دسته|بسته|رتبه|طبقه|زمان|قالب|راه|بار|سرمایه|قیمت|علامت|شماره|هدف|نشانه|کد|به[\s\u200c]?روز|اطلاع) (?<b>سازی|بندی|اندازی|گذاری|رسانی)(?!\p{L})")] private static partial Regex Compound();
+
+    /// <summary>«بنر را برمی‌دارد»: takes it up; read apart it would say that it has something («دارد»).</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])بر[\s\u200c]?می[\s\u200c]?(?:دار(?<e>د|ند)|دار(?<s>ه|ن))(?![\p{L}\u200c])")] private static partial Regex TakesUp();
+
+    /// <summary>«یه روز مونده به آخر مهلت»: how long before, and no verb.</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])مونده(?=\s(?:به|تا)\s)")] private static partial Regex LeftOver();
 
     /// <summary>«سیستم را به روز می‌کند»: brought up to date.</summary>
     [GeneratedRegex(@"(?<!\p{L})به\s+روز(?=\s*(?:\u200c?رسانی|می[\s\u200c]|کن(?:د|ند|یم)|شود|بشود|بشه|نمای|شد))")] private static partial Regex UpToDate();
