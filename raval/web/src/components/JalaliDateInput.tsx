@@ -342,16 +342,32 @@ export type JalaliDateInputProps = {
    * The value once the person is done with the field — its calendar closes (a day picked, Escape, a click elsewhere) or
    * focus leaves it, or Enter — if it differs from the value they began with: for a page that acts on the date at once (a
    * save, a query), where onChange would act on each whole date typed on the way («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»).
+   * One commit is on its way at a time: while the page's answer is a promise not settled yet (a save), a date chosen
+   * meanwhile waits for it, and of the dates chosen meanwhile only the newest is sent once it has come — not the date on
+   * its way, chosen again (its answer is that date's), nor one the page holds by then; neither a refusal nor a promise
+   * that fails (its error left to surface) keeps the newest from being sent, and a field that goes away meanwhile still
+   * has it sent. The page takes the dates in the order they were chosen, the last one last. An answer that is not a
+   * promise (a filter, which takes the date at once) holds nothing. Each date goes to the onCommit the page gave as it
+   * was chosen, however late it is sent: to the record it was chosen for, not to one the page shows in the field by
+   * then. A field stands for one record: a page that shows another record in its place gives it that record's key, so
+   * that the dates chosen for the one before, and the answers to them, stay with the field of the one before.
    * Given without onChange, the field keeps the date being chosen itself and shows the page's value until then; a commit
    * the page refuses (false, or a promise of false) shows the page's value again, at once, whether the person has left
-   * the field or is still in it — unless they have chosen another date since (typed while the page's answer was on its
-   * way), which stays theirs and is sent when they are done with it; the date refused, chosen again, is sent again. A
-   * commit the page takes and reads back late (its value becomes the date committed once they have chosen another since)
-   * leaves the date chosen since to them alike.
+   * the field or is still in it, as long as the field still says the date refused. What they have typed since (while the
+   * page's answer was on its way) stays theirs, a date or half of one: a date is sent when they are done with it, half of
+   * one is theirs to finish; only what they begin with changes — Escape or text the field refuses then gives back the
+   * page's value. The date refused, chosen again, is sent again. A commit the page takes and reads back late (its value
+   * becomes the date committed once they have chosen another since) leaves what they typed since to them alike. The field
+   * tells a value the page reads back from one it sets by the dates committed: a date committed is remembered until the
+   * page's value becomes it (read back), the page refuses it, or the page's value becomes a date committed after it; the
+   * page's value becoming a date remembered, once the person has chosen another since choosing it, is that commit's late
+   * answer. A page that took a commit without reading it back and then set that same date itself would be read so too:
+   * no page may do that (each reads back what it saves, or acts on the date at once).
    * Given with onChange, the page keeps the value as onChange gives it (the input shows the value): a date the page
    * puts back as it refuses the commit, in the same keystroke as the day picked too, is shown. A date it refuses and
    * keeps is not sent again as the person leaves it; a date they choose after it, typed while the answer was on its way
-   * and given in onChange meanwhile, is sent when they are done with it, and so is the date refused, chosen again then.
+   * and given in onChange meanwhile, is sent when they are done with it, and so is the date refused, chosen again then;
+   * text the field refuses then gives back the newest date the page did not refuse (not a date refused before it).
    */
   onCommit?: (v: string | null) => unknown;
   withTime?: boolean;
@@ -406,9 +422,11 @@ export type JalaliDateInputProps = {
  * keystroke, would keep the date refused); so is the page's value when, once the person is done, it does not hold the
  * date the field sent it, which it may never have rendered (refused in the keystroke that picked the day, or not taken in
  * onChange). The calendar stays as it was: open, it opens again, as after an Enter the page takes, so the next Escape
- * still closes only the calendar. A refusal that comes once the person has chosen another date (a save answered late,
- * the next date typed meanwhile) leaves that date to them: it is not written over, and is committed as any other; so
- * does the page's value read back late, with onCommit alone, when it is the date committed before that one.
+ * still closes only the calendar. A refusal that comes once the person has typed again (a save answered late, the next
+ * date, or half of one, typed meanwhile) leaves what they typed to them: it is not written over, and a date is committed
+ * as any other; so does the page's value read back late, with onCommit alone, when it is the date committed before. The
+ * person then begins again with the newest date the page did not refuse. Commits whose answers are promises go one at a
+ * time, the newest date chosen meanwhile once the answer has come (see onCommit).
  *
  * A page's Ctrl+S (app/shortcuts) has the field settle as on being left, focus kept in its input: the calendar closes, as
  * Escape closes it, or the input shows the value again (the one the person began with after text the field refuses), and
@@ -427,53 +445,84 @@ export function JalaliDateInput(props: JalaliDateInputProps) {
 }
 
 /**
+ * What DraftedField gives its DateField: the page's value, and its count of the dates committed. DateField decides when
+ * a date is sent (one at a time), sends it to the page's onCommit and decides what an answer does to the field.
+ */
+type Ledger = {
+  /** the page's value */
+  current: string | null;
+  /** the dates chosen to commit so far: the <n>th is the date chosen <n>th, sent or not (one waiting may be replaced) */
+  made: number;
+  /** the <n>th date chosen, being sent to the page */
+  sent(v: string | null, n: number): void;
+  /** the <n>th date chosen, refused by the page */
+  refused(n: number): void;
+  /** the date refused, if the field still keeps it, gives way to the page's value */
+  back(v: string | null): void;
+};
+
+/**
  * The field of a page that acts on the date only once it is chosen (onCommit without onChange): the date being chosen is
  * the field's own, each whole date typed on the way included. A value from the page (read back, cleared, set by another
- * control) replaces it; a commit the page refuses brings the page's value back in place of the date refused. Neither
- * comes over a date the person has chosen since the commit the page answers, its answer coming late (a save on its way):
- * that date is theirs to commit. A value the page reads back is told from one it sets by the dates committed: the page's
- * value becoming one of them that it has not given back yet, once the person has chosen another date since committing
- * it, is the late answer of that commit (and of those before it); any other value is the page's own.
+ * control) replaces it; a commit the page refuses brings the page's value back in place of the date refused, if the field
+ * still says that date. Neither comes over what the person has typed since the commit the page answers, its answer coming
+ * late (a save on its way): a date (or half of one) that is theirs to commit or put right. A value the page reads back is
+ * told from one it sets by the dates committed: the page's value becoming one of them that it has not given back yet, once
+ * the person has chosen another date since choosing it, is the late answer of that commit (and of those before it); any
+ * other value is the page's own. A date committed is remembered until it is read back, refused, or a later one is read
+ * back: a page that took a commit without reading it back, and then set that same date itself, would be read as answering
+ * it late — no page does (each reads back what it saves, or acts on the date at once).
  */
 function DraftedField({ value, onCommit, ...props }: JalaliDateInputProps & { onCommit: (v: string | null) => unknown }) {
   const page = value ?? null;
-  // the date being chosen; <after>, for a date the person chose (none for the page's value): the commits made before it
+  // the date being chosen; <after>, for a date the person chose (none for the page's value): the dates chosen to commit
+  // before it
   const [draft, setDraft] = useState<{ value: string | null; after?: number }>({ value: page });
   const [seen, setSeen] = useState(page);
-  // the dates committed (the <n>th commit) neither read back nor refused yet, oldest first
+  // the dates committed (the <n>th chosen) neither read back nor refused yet, oldest first
   const [sent, setSent] = useState<Array<{ value: string | null; n: number }>>([]);
-  const commits = useRef(0);
   if (page !== seen) {
     setSeen(page);
     // a date committed, read back: that commit is answered, and so are those before it
     const i = sent.findIndex((s) => shown(s.value, props.withTime) === shown(page, props.withTime));
     if (i >= 0) setSent(sent.slice(i + 1));
-    // read back once the person has chosen another date since committing it, the answer came late: the date chosen
-    // since stays theirs. Any other value from the page replaces the date being chosen.
+    // read back once the person has chosen another date since choosing it, the answer came late: the date chosen since
+    // stays theirs. Any other value from the page replaces the date being chosen.
     const late = i >= 0 && draft.after !== undefined && draft.after >= sent[i].n;
     if (!late) setDraft({ value: page });
   }
-  const latest = useRef(page);
-  latest.current = page;
+  const [ledger] = useState(() => {
+    const l: Ledger = {
+      current: page,
+      made: 0,
+      sent: (v, n) => setSent((s) => [...s, { value: v, n }]),
+      refused: (n) => setSent((s) => s.filter((c) => c.n !== n)),
+      back: (v) => setDraft((d) => (d.value === v ? { value: l.current } : d)),
+    };
+    return l;
+  });
+  ledger.current = page;
   return (
-    <DateField {...props} value={draft.value} onChange={(v) => setDraft({ value: v, after: commits.current })} page={latest}
-      onCommit={async (v) => {
-        const n = ++commits.current;
-        setSent((s) => [...s, { value: v, n }]);
-        if ((await onCommit(v)) !== false) return;
-        setSent((s) => s.filter((c) => c.n !== n));
-        setDraft((d) => (d.value === v ? { value: latest.current } : d));
-        return false;
-      }} />
+    <DateField {...props} value={draft.value} onChange={(v) => setDraft({ value: v, after: ledger.made })} onCommit={onCommit} page={ledger} />
   );
 }
 
+/** Whether an answer is a promise (or another thenable): one still on its way. */
+const pending = (answer: unknown): answer is PromiseLike<unknown> =>
+  !!answer && (typeof answer === "object" || typeof answer === "function") && typeof (answer as PromiseLike<unknown>).then === "function";
+
 /**
- * The field itself. <page> is the page's own value where the field keeps the date being chosen itself (DraftedField):
- * what a commit the page refuses leaves the person to begin with again.
+ * A date the person chose, to send: <n>, with a <page>, the number of dates chosen before it and it; <to>, the page's
+ * onCommit as it was chosen — the record it was chosen for, however late it is sent.
+ */
+type Commit = { v: string | null; n: number; to?: (v: string | null) => unknown };
+
+/**
+ * The field itself. <page>, where the field keeps the date being chosen itself (DraftedField), counts the dates committed
+ * and holds the page's own value: what a commit the page refuses leaves the person to begin with again.
  */
 function DateField({ value, onChange, onCommit, page, withTime, disabled, placeholder, minDate, maxDate, id, status, ref, ...aria }:
-  JalaliDateInputProps & { page?: { readonly current: string | null } }) {
+  JalaliDateInputProps & { page?: Ledger }) {
   const { token } = theme.useToken();
   const box = useRef<HTMLDivElement>(null);
   const picker = useRef<any>(null);
@@ -501,6 +550,16 @@ function DateField({ value, onChange, onCommit, page, withTime, disabled, placeh
   // the calendar was open as a new picker took the old one's place for a value from outside, the person still in the
   // field: the new picker opens it again — the field as it was, an Enter the page refuses as one it takes
   const reopen = useRef(false);
+  // the newest date the page holds that it has not refused: its value from outside, or a date it took — what a person
+  // whose commit is refused late, having chosen another since, begins with again
+  const base = useRef<string | null>(value ?? null);
+  // a commit on its way (the page's answer a promise not settled yet), and the newest date chosen meanwhile, which is
+  // sent once that answer has come
+  const sending = useRef(false);
+  const waiting = useRef<Commit | null>(null);
+  // the page's onCommit as it last rendered it: the one a date chosen now goes to, whenever it is sent
+  const latestCommit = useRef(onCommit);
+  latestCommit.current = onCommit;
   // a new picker shows the value's text: the picker has no other way to be told its text
   const [generation, setGeneration] = useState(0);
   const [layer, setLayer] = useState(token.zIndexPopupBase + 50);
@@ -539,38 +598,89 @@ function DateField({ value, onChange, onCommit, page, withTime, disabled, placeh
     holds.current = { key, value: value ?? null };
     // a value the page set is not one the person chose
     if (began.current !== undefined) began.current = value ?? null;
+    if (outside) base.current = value ?? null;
   } else given.current.key = key;
 
   const input = () => box.current?.querySelector("input") ?? null;
   const calendar = () => document.getElementById(calendarId) ?? document.querySelector<HTMLElement>(`.rmdp-wrapper.${calendarId}`);
   /** What the input's text is: the value (what a form sends), text the field refuses, or a date the page set meanwhile. */
   const text = () => readText(input()?.value ?? "", current.current, withTime, minDate, maxDate);
+  const same = (a: string | null | undefined, b: string | null | undefined) => shown(a, withTime) === shown(b, withTime);
+  /**
+   * The person is done with the date: it is sent, if it is not the one they began with — or waits for the one on its way
+   * — to the page's onCommit as it is now.
+   */
   const commit = () => {
     const [v, from] = [holds.current.value, began.current];
     began.current = within.current ? v : undefined;
     committed.current = within.current;
-    if (from === undefined || shown(v, withTime) === shown(from, withTime)) return;
-    // A commit the page refuses (false, or a promise of false) to someone still in the field, nothing committed since.
-    // Where the field keeps the date being chosen itself (<page>) they begin with the page's value again, though the
-    // field may show another date by then (one typed while a save was on its way): the date refused, chosen again, is
-    // sent again; text the field refuses gives back the page's value, not the date refused. Where the page keeps the
-    // value (onChange), a date it puts back reaches `began` as any value it sets; one it keeps, the field still holding
-    // it, is the one they begin with (leaving sends it no second time); once they have chosen another — whose onChange
-    // made it the page's value too — they begin again with the date before the one refused: the date chosen is sent,
-    // and so is the date refused, chosen again.
-    Promise.resolve(onCommit?.(v)).then((answer) => {
-      if (answer !== false || began.current === undefined || shown(began.current, withTime) !== shown(v, withTime)) return;
-      if (page) began.current = page.current;
-      else if (shown(holds.current.value, withTime) !== shown(v, withTime)) began.current = from;
-    });
+    if (from === undefined || same(v, from)) return;
+    const c: Commit = { v, n: page ? ++page.made : 0, to: latestCommit.current };
+    if (sending.current) waiting.current = c;
+    else send(c);
+  };
+  /**
+   * A date sent to the page. An answer that is a promise (a save) holds the dates chosen after it until it settles; one
+   * that is not (a filter, which takes the date at once) holds nothing. Its answer is read, then the date waiting is sent.
+   */
+  const send = ({ v, n, to }: Commit) => {
+    page?.sent(v, n);
+    const answer = to?.(v);
+    const later = pending(answer);
+    sending.current = later;
+    const done = () => {
+      sending.current = false;
+      const next = waiting.current;
+      waiting.current = null;
+      // the date waiting, unless it is the one just answered (chosen again meanwhile: its answer is that one's) or the
+      // page holds it by now (the date before the one answered, chosen again, the one answered refused)
+      if (next && !same(next.v, v) && !same(next.v, base.current)) send(next);
+    };
+    Promise.resolve(answer).then(
+      (a) => {
+        answered(v, n, a);
+        if (later) done();
+      },
+      (e) => {
+        if (later) done();
+        throw e;
+      },
+    );
+  };
+  /**
+   * The page's answer to a date sent. One it takes (anything but false) is the newest date it holds (a page reads back
+   * what it took). One it refuses (false) leaves the person to begin again with the newest date the page did not refuse
+   * — if they are still in the field and have chosen nothing since (a date chosen meanwhile is theirs, and sent) — and,
+   * where the field keeps the date being chosen itself (<page>), shows the page's value in place of the date refused, at
+   * once, as long as the input still says that date: what they have typed since, a date or half of one, stays theirs to
+   * go on with (Escape or text the field refuses then gives back the page's value). Where the page keeps the value
+   * (onChange), a date it puts back reaches `began` as any value it sets; one it keeps, the field still holding it, is the
+   * one they begin with (leaving sends it no second time); once they have chosen another — whose onChange made it the
+   * page's value too — they begin again with the newest date the page did not refuse, so the date chosen is sent, and so
+   * is a date refused, chosen again (not the one before the date refused, which may have been refused too).
+   */
+  const answered = (v: string | null, n: number, answer: unknown) => {
+    if (answer !== false) {
+      base.current = v;
+      return;
+    }
+    page?.refused(n);
+    const left = began.current === undefined;
+    const mine = !left && same(began.current, v);
+    if (page) {
+      if (mine) began.current = base.current;
+      if ((left || mine) && readText(input()?.value ?? "", v, withTime, minDate, maxDate) === "value") page.back(v);
+    } else if (mine && !same(holds.current.value, v)) began.current = base.current;
   };
   /**
    * Text the field refuses, once the person is done with it: the value they began with again, in the input and for the
-   * page, and nothing committed — not the whole date the picker took on the way to that text.
+   * page, and nothing committed — not the whole date the picker took on the way to that text. The picker holds it as it
+   * comes back: a value the field gives, not one from outside.
    */
   const restore = () => {
     const back = began.current === undefined ? current.current : began.current;
-    if (shown(back, withTime) !== shown(current.current, withTime)) onChange?.(back);
+    holds.current = { key: shown(back, withTime), value: back };
+    if (!same(back, current.current)) onChange?.(back);
     setGeneration((g) => g + 1);
     began.current = within.current ? back : undefined;
   };

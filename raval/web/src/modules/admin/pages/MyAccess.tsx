@@ -186,14 +186,16 @@ function MyTokens() {
   );
 }
 
-function OwnedGroups({ groups }: { groups: any[] }) {
+export function OwnedGroups({ groups }: { groups: any[] }) {
   const [selected, setSelected] = useState<string>(groups[0]?.id);
   const g = groups.find((x) => x.id === selected);
   if (!g) return <Empty />;
   return (
     <>
       <Tabs size="small" activeKey={selected} onChange={setSelected} items={groups.map((x) => ({ key: x.id, label: x.name }))} />
-      <GroupMembers group={g} />
+      {/* each group's own list (its search, its page and its members' fields): a person in two of the groups keeps no
+          field from one tab to the next, so a date chosen for one group is saved to it, not to the other */}
+      <GroupMembers key={g.id} group={g} />
     </>
   );
 }
