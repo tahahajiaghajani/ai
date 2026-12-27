@@ -6,6 +6,7 @@ import QRCode from "qrcode";
 import { faNum } from "@/lib/persian";
 import { api, ApiError, errorMessage } from "./api";
 import { DemoQuickSignIn } from "./demo/DemoQuickSignIn";
+import { BrandLockup } from "./Brand";
 
 export interface Me {
   user: {
@@ -138,8 +139,9 @@ export function FullSpin() {
 }
 
 /**
- * The pages before the app (sign-in, first run, two-step sign-in, a new password): a gradient brand panel — the app's name
- * and its one line — beside the page's card, and what goes under the card (`below`). Styles: brand.css.
+ * The pages before the app (sign-in, first run, two-step sign-in, a new password): a gradient brand panel — the brand's
+ * Persian lockup, which the heading's hidden text names, and the app's one line — beside the page's card, and what goes
+ * under the card (`below`). Styles: brand.css.
  */
 function CenterCard({ title, children, width = 400, below }: { title: ReactNode; children: ReactNode; width?: number; below?: ReactNode }) {
   // read before any of these pages shows (AuthProvider waits for it)
@@ -149,8 +151,10 @@ function CenterCard({ title, children, width = 400, below }: { title: ReactNode;
     <div className="raval-signin">
       <aside className="raval-signin-brand">
         <div className="raval-signin-brand-inner">
-          <span className="raval-logo" aria-hidden>{name.slice(0, 1)}</span>
-          <h1 className="raval-signin-name">{name}</h1>
+          <h1 className="raval-signin-name">
+            <BrandLockup />
+            <span className="sr-only">{name}</span>
+          </h1>
           {app?.tagline && <p className="raval-signin-tagline">{app.tagline}</p>}
         </div>
       </aside>

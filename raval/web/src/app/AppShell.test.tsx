@@ -1,10 +1,12 @@
 // The signed-in frame's header: the person's menu opens from their avatar — their initials on the brand's tint, the name
-// in its tooltip; and the side menu, a drawer on a phone. Run: npx vitest run src/app/AppShell.test.tsx
+// in its tooltip; and the side menu, headed by the brand's mark, a drawer on a phone.
+// Run: npx vitest run src/app/AppShell.test.tsx
 import { act } from "react";
 import { ConfigProvider } from "antd";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { click, fakeApi, problem, renderRoutes, waitFor } from "@/modules/process/testing";
 import { AppShell, MENU_DRAWER_ID } from "./AppShell";
+import { MARK_GLYPH } from "./Brand";
 import { appConfig } from "./theme";
 
 vi.mock("./modules", () => ({
@@ -163,6 +165,28 @@ describe("the side menu", () => {
     expect(sider.className).not.toContain("ant-layout-sider-collapsed");
     await click(item(sider, "کارتابل"));
     expect(page.router.state.location.pathname).toBe("/kartable");
+    await page.unmount();
+  });
+
+  it("heads with the brand's mark beside the app's name — the mark hidden from screen readers, the name read on the rail too", async () => {
+    screenWidth(1440);
+    api();
+    const page = await renderRoutes(shell, "/");
+    await waitFor(() => !!document.querySelector(".ant-layout-sider .raval-brand"), "the side menu's head");
+    const brand = () => document.querySelector<HTMLElement>(".ant-layout-sider .raval-brand")!;
+    const mark = brand().querySelector<HTMLElement>(".raval-logo")!;
+    // the drawing of the «و» (Brand.tsx: the master's path), not the name's first letter
+    expect(mark.getAttribute("aria-hidden")).toBe("true");
+    expect(mark.querySelector("svg path")!.getAttribute("d")).toBe(MARK_GLYPH);
+    expect(mark.textContent).toBe("");
+    expect(mark.nextElementSibling!.textContent).toBe("روال");
+    expect(brand().textContent).toBe("روال");
+    // the rail keeps the mark; the name is there for screen readers only
+    await click(menuButton());
+    expect(document.querySelector(".ant-layout-sider")!.className).toContain("ant-layout-sider-collapsed");
+    expect(brand().querySelector(".raval-logo[aria-hidden='true'] svg")).not.toBeNull();
+    expect(brand().querySelector(".sr-only")!.textContent).toBe("روال");
+    expect(brand().textContent).toBe("روال");
     await page.unmount();
   });
 
