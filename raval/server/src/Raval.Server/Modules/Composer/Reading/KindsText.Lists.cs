@@ -138,8 +138,12 @@ internal static partial class KindsText
             thing = Fields().Matches(before + after).Where(f => f.Groups["w"].Success && kinds.Count(k => ComposerText.Words(k).Any(w => w.EndsWith(ComposerText.Norm(f.Groups["w"].Value), StringComparison.Ordinal))) >= 2).Select(f => f.Groups["w"].Value).FirstOrDefault() ?? thing;
         var label = thing is null ? null : Label(thing);
         // «کارمند برای پارکینگ درخواست می‌دهد: | …»
-        if (head.TrimEnd().EndsWith(':') && tail.Trim(' ', '،').Length == 0 && Enters().IsMatch(head) && (label ?? "نوع درخواست") is { } asks)
-            return $"{before}{head.TrimEnd().TrimEnd(':').TrimEnd()} و {asks} {choices} را مشخص می‌کند. {after}".TrimEnd();
+        if (head.TrimEnd().EndsWith(':') && tail.Trim(' ', '،').Length == 0 && Enters().IsMatch(head))
+        {
+            // («کارمند برای مرخصی درخواست می‌دهد: استحقاقی، …»: the leave is what has kinds, though «درخواست استحقاقی» is said later; and that is what the process is called)
+            var asks = AsksFor().Match(head) is { Success: true } of && Regex.IsMatch(of.Groups["x"].Value, "^" + Asked + "$") ? "نوع " + of.Groups["x"].Value : label ?? "نوع درخواست";
+            return $"{before}{AsksFor().Replace(head, "درخواست ${x} ${v}", 1).TrimEnd().TrimEnd(':').TrimEnd()} و {asks} {choices} را مشخص می‌کند. {after}".TrimEnd();
+        }
         if (label is null) return null;
         // somebody does something there: what they do stays, and the kinds are entered where the case begins
         if (DoesSomething().IsMatch(head + " " + tail)) return Beside(before + said + ". ", after, label, thing!, Told(kinds));
@@ -147,6 +151,8 @@ internal static partial class KindsText
         return Beside(before, after, label, thing!, Told(kinds));
     }
 
+    /// <summary>«برای مرخصی درخواست می‌دهد».</summary>
+    [GeneratedRegex(Begin + @"برای(?>\s+)(?<x>" + Word + @")(?>\s+)(?:درخواست|تقاضا)(?>\s+)(?<v>(?:می[\s\u200c]?)?(?:دهد|دهند|ده|دن|کند|کنند|کنه))" + End)] private static partial Regex AsksFor();
     [GeneratedRegex(Begin + @"(?<o>" + Word + @")\s+(?:را|رو)\s+(?:(?:در|به|توی)\s+)?(?:یکی\s+از\s+)?(?:(?:این\s+)?" + Count + @"\s+)?(?:دسته|گروه|طبقه|رده|سطح|نوع)(?:[\u200c\s]?های)?\s*[:،]?\s*$")] private static partial Regex Into();
     [GeneratedRegex(@"^\s*(?:(?:قرار|جای)\s+می[\s\u200c]?(?:دهد|ده|دهند)|می[\s\u200c]?گذار(?:د|ند)|(?:تقسیم|دسته[\s\u200c]?بندی|طبقه[\s\u200c]?بندی|تفکیک|جدا)\s+می[\s\u200c]?(?:کند|کنه|کنند))")] private static partial Regex Puts();
     [GeneratedRegex(Begin + @"(?<v>(?:مشخص|تعیین|اعلام|انتخاب|معلوم)\s+می[\s\u200c]?(?:کند|کنه|کنند))\s+(?:که\s+)?(?:(?:این|آن|ان)\s+)?(?<x>" + Word + @")?\s*$")] private static partial Regex SaysWhich();

@@ -90,10 +90,11 @@ internal static partial class KindsText
     /// <param name="notes">What a kind said of itself that is in no choice.</param>
     /// <param name="amounts">Kinds that are only amounts (<see cref="Bands"/>): nobody chooses them.</param>
     /// <param name="held">Words said to be an amount in a way that was not read: nobody chooses these either.</param>
-    public static string Rewrite(string text, List<string>? notes = null, IReadOnlyList<(string Label, string Option)>? amounts = null, IReadOnlyList<string>? held = null)
+    /// <param name="unsure">What is told of one kind and could not be said whole.</param>
+    public static string Rewrite(string text, List<string>? notes = null, IReadOnlyList<(string Label, string Option)>? amounts = null, IReadOnlyList<string>? held = null, List<string>? unsure = null)
     {
         var known = (amounts?.Select(a => a.Option) ?? []).Concat(held ?? []).Select(ComposerText.Norm).ToHashSet(StringComparer.Ordinal);
-        text = Whose(OneByOne(text));
+        text = Whose(OneByOne(ByLines(text, amounts ?? [], [.. (held ?? []).Select(ComposerText.Norm)], unsure)));
         if (Any().IsMatch(text)) text = Listed(text, notes, known);
         for (var pass = 0; pass < 3; pass++)
         {
@@ -120,7 +121,7 @@ internal static partial class KindsText
             foreach (var kind in list.Kinds.Where(k => k.Contains(' ')))
             {
                 var first = kind[..kind.IndexOf(' ')];
-                if (first.Length < 3 || NoWord.Contains(ComposerText.Norm(first)) || ComposerText.Norm(first) is "غیر" or "بدون" or "بیش" or "کمتر" or "نامه" or "درخواست" || list.Kinds.Count(k => k == first || k.StartsWith(first + " ", StringComparison.Ordinal)) > 1) continue;
+                if (first.Length < 3 || NoWord.Contains(ComposerText.Norm(first)) || ComposerText.Norm(first) is "غیر" or "بدون" or "بیش" or "کمتر" or "نامه" or "درخواست" || Lexicon.TitleHeads.Contains(ComposerText.Norm(first)) || list.Kinds.Count(k => k == first || k.StartsWith(first + " ", StringComparison.Ordinal)) > 1) continue;
                 var at = text.IndexOf(kind, StringComparison.Ordinal);
                 if (at < 0) continue;
                 // (a mention with the whole name is left as it is)
@@ -240,12 +241,13 @@ internal static partial class KindsText
     }
 
     /// <summary>The kinds beside the information they are of, where it is entered already («نوع شکایت»، «طبقه‌بندی»), else with what whoever starts enters: right after the first sentence that enters something.</summary>
-    private static string? Beside(string before, string after, string label, string thing, List<string> kinds, string kind = "", bool itself = false)
+    /// <param name="named">The text names the information itself: no other that is only called «موضوع» or «دسته» is it.</param>
+    private static string? Beside(string before, string after, string label, string thing, List<string> kinds, string kind = "", bool itself = false, bool named = false)
     {
         var choices = $" ({string.Join("، ", kinds)})";
         if (before.Length > 0 && !char.IsWhiteSpace(before[^1])) before += " ";
         var marked = before + "\u0001" + after;
-        if (Field(marked, label, thing, kind, itself) is { } at) return marked.Insert(at, choices).Replace("\u0001", "", StringComparison.Ordinal);
+        if (Field(marked, label, thing, kind, itself, named) is { } at) return marked.Insert(at, choices).Replace("\u0001", "", StringComparison.Ordinal);
         var whole = before + after;
         // (before anything is told of one of them: «رئیس شعبه درخواست را با شرح می‌فرستد. نظر مشورتی را …»)
         var told = Sentence().Matches(whole).ToList();
@@ -264,7 +266,7 @@ internal static partial class KindsText
     [GeneratedRegex(Begin + @"(?<!(?:هر|دو|سه|چهار|پنج|شش|چند|همه|همین|این|آن|ان)\s)(?<h>" + Typed + @")(?:\s+(?!(?:و|را|رو|هم|نیز|به|در|با|از|که|یا|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین|درخواست\s+(?:می|را))" + End + ")(?<w>" + Word + @")(?:\s+(?!(?:و|را|رو|هم|نیز|به|در|با|از|که|یا|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین)" + End + ")(?<w>" + Word + @"))?)?(?!\s*\()(?=\s*(?:[،,.؛;\n]|$)|\s+(?:و|را|رو|هم|نیز|ثبت|وارد|پر|تکمیل|مشخص|انتخاب|تعیین)" + End + ")")] private static partial Regex Fields();
 
     /// <summary>Where the name of the information ends that these kinds are of; null when none is entered.</summary>
-    private static int? Field(string text, string label, string thing, string kind = "", bool itself = false)
+    private static int? Field(string text, string label, string thing, string kind = "", bool itself = false, bool named = false)
     {
         var said = Regex.Match(text, Begin + string.Join(@"[\s\u200c]+", ComposerText.Words(label).Select(Regex.Escape)) + End + @"(?!\s*\()(?=\s*(?:[،,.]|(?:و|را|رو|هم|ثبت|وارد|پر|تکمیل|درخواست|ارسال)\s))");
         if (said.Success && Entered(text, said.Index)) return said.Index + said.Length;
@@ -276,6 +278,7 @@ internal static partial class KindsText
         // («منظور حواله» of «حواله ارزی به سه منظور»; «اندازه پروژه» of «دو جور پروژه»; «نوع بیمه» of «بیمه‌نامه‌ها»)
         foreach (var fits in new Func<(int At, string Head, List<string> Of), bool>[] { f => f.Head == its[0] && Of(f.Of), f => f.Head == ComposerText.Norm(kind) && Of(f.Of), f => f.Of.Count > 0 && Of(f.Of) && f.Head is not ("هدف" or "منظور" or "میزان" or "روش" or "شیوه" or "نحوه" or "شدت" or "اولویت" or "فوریت"), f => f.Head == "نوع" && f.Of.Count > 0 && about.Any(w => w.StartsWith(f.Of[0], StringComparison.Ordinal)) })
             if (fields.Where(fits).ToList() is { Count: > 0 } some) return some[0].At;
+        if (named) return null;
         // («… با شماره، تاریخ و طبقه‌بندی ثبت می‌کند»)
         return fields.Where(f => f.Of.Count == 0 && f.Head is not ("هدف" or "منظور" or "میزان" or "روش" or "شیوه" or "نحوه" or "شدت" or "اولویت" or "فوریت")).ToList() is [var one] ? one.At : null;
     }

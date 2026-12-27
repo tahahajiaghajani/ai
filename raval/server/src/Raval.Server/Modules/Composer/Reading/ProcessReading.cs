@@ -157,7 +157,7 @@ internal sealed partial class ProcessReading
     {
         var known = names.ToList();
         var bands = new Bands();
-        (description, var worked) = WorkedOut.Take(KindsText.Rewrite(StartText.Rewrite(TimeText.Rewrite(bands.Take(Bands.Between(CasesText.Rewrite(IfText.Rewrite(AskedText.Rewrite(TodayText.Rewrite(TalkText.Rewrite(MemoText.Rewrite(PlainText.Letters(description)), Remarks), known, Remarks), description, Remarks), known, Remarks), known))), Remarks)), Remarks, bands.Kinds, bands.Held));
+        (description, var worked) = WorkedOut.Take(KindsText.Rewrite(StartText.Rewrite(TimeText.Rewrite(bands.Take(Bands.Between(CasesText.Rewrite(IfText.Rewrite(AskedText.Rewrite(TodayText.Rewrite(TalkText.Rewrite(MemoText.Rewrite(PlainText.Letters(description)), Remarks), known, Remarks), description, Remarks), known, Remarks), known))), Remarks)), Remarks, bands.Kinds, bands.Held, Unsure));
         Unsure.AddRange(bands.Unsure);
         instructions = instructions?.Select(x => { var (rest, more) = WorkedOut.Take(TimeText.Rewrite(Bands.Between(IfText.Rewrite(PlainText.Letters(x), known, Remarks)), Remarks)); worked.AddRange(more); return rest; }).ToList();
         // («تا تاریخ بازگشت»: read as a length of time, and the day itself in the plan)
