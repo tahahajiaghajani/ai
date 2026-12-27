@@ -826,7 +826,7 @@ public static partial class PlanParser
         var naming = text.Find(label).Select(at => text.SentenceOf(at.From)).Distinct().Where(n => text.Says(n, Cases)).ToHashSet();
         var words = Enumerable.Range(0, text.Tokens.Count).Where(i => naming.Contains(text.SentenceOf(i))).ToList();
         bool Names(string of) => text.Covers(of, words) >= 0.5;
-        var parts = CompileRun.WhenPart().Matches(when).ToList();
+        var parts = PlanField.WhenPart().Matches(when).ToList();
         return words.Count > 0 && parts.Count > 0 && parts.All(m =>
         {
             var (of, value) = (m.Groups["l"].Value, m.Groups["v"].Value);

@@ -184,9 +184,6 @@ internal sealed partial class CompileRun
     private static int? Days(Match m) => m.Groups["d"].Success && Bpm.Calendar.IsoDuration.TryParse(PersianText.ToLatinDigits(m.Groups["d"].Value).ToUpperInvariant(), out var by) && by is { Hours: 0, Minutes: 0, Seconds: 0 } && !by.IsZero
         ? (int)by.Approximate.TotalDays * (m.Groups["s"].Value == "+" ? 1 : -1) : null;
 
-    /// <summary>One comparison of what a field is asked under («[نوع مرخصی] = استعلاجی یا زایمان»).</summary>
-    [GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>\[[^\[\]]{1,200}\]|[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)")] internal static partial Regex WhenPart();
-
     /// <summary>
     /// What is asked only in one case (<see cref="PlanField.When"/>: «گواهی پزشک» only for «[نوع مرخصی] = استعلاجی»), as the form's own condition: shown then, and required then if it
     /// is. A condition over what the form does not have, or what is entered later, is told, and the field may be left empty; so too of a form of the organisation that is reused, which
@@ -215,7 +212,7 @@ internal sealed partial class CompileRun
     }
 
     /// <summary>«[نوع مرخصی] = استعلاجی» in words: ««نوع مرخصی» استعلاجی باشد».</summary>
-    private static string Asking(string when) => string.Join(" و ", WhenPart().Matches(PersianText.Clean(when)).Select(m => $"«{PersianText.Clean(m.Groups["l"].Value)}» {m.Groups["o"].Value switch { ">" => "بیشتر از ", "<" => "کمتر از ", ">=" => "دست‌کم ", "<=" => "حداکثر ", _ => "" }}{m.Groups["v"].Value} {(m.Groups["o"].Value == "!=" ? "نباشد" : "باشد")}")) is { Length: > 0 } said
+    private static string Asking(string when) => string.Join(" و ", PlanField.WhenPart().Matches(PersianText.Clean(when)).Select(m => $"«{PersianText.Clean(m.Groups["l"].Value)}» {m.Groups["o"].Value switch { ">" => "بیشتر از ", "<" => "کمتر از ", ">=" => "دست‌کم ", "<=" => "حداکثر ", _ => "" }}{m.Groups["v"].Value} {(m.Groups["o"].Value == "!=" ? "نباشد" : "باشد")}")) is { Length: > 0 } said
         ? said : $"«{PersianText.Clean(when)}»";
 
     private (string? Expr, string Text, string? Wrong) Asked(FormInfo form, FieldInfo f, string when)
@@ -224,7 +221,7 @@ internal sealed partial class CompileRun
         var parts = new List<Compiled>();
         for (var at = 0; at < said.Length;)
         {
-            var m = WhenPart().Match(said, at);
+            var m = PlanField.WhenPart().Match(said, at);
             if (!m.Success || m.Length == 0) return (null, "", $"شرط «{said}» خوانا نیست");
             at = m.Index + m.Length;
             var label = PersianText.Clean(m.Groups["l"].Value);

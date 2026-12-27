@@ -613,6 +613,10 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.DoesNotContain(names, n => n is { Kind: "unit", Name: "شعبه ونک" });
         Assert.Contains(names, n => n is { Kind: "group", Name: "کمیته اعتباری" });
         Assert.Contains(names, n => n is { Kind: "role", Name: "رئیس شعبه" });
+        // the head office is called by its first word alone («ستاد مرکزی»), and not named where the text says nothing of it
+        Assert.DoesNotContain(names, n => n is { Kind: "unit", Name: "ستاد مرکزی" });
+        foreach (var said in new[] { "کارشناس حقوقی ستاد نظر خود را ثبت می‌کند.", "پرونده به ستاد مرکزی فرستاده می‌شود." })
+            Assert.Contains(await app.Knowledge((_, d) => d.Names(who, said)), n => n is { Kind: "unit", Name: "ستاد مرکزی" });
 
         var (_, outsider) = await app.BankDesigner(directory: false);
         Assert.All(await app.Knowledge((_, d) => d.Names(outsider, text)), n => Assert.Contains(n.Kind, new[] { "role", "skill" }));

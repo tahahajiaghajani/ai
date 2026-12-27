@@ -286,7 +286,7 @@ public sealed class PlanSection
     public List<PlanField> Fields { get; set; } = [];
 }
 
-public sealed class PlanField
+public sealed partial class PlanField
 {
     /// <summary>Persian label.</summary>
     public string Label { get; set; } = "";
@@ -323,6 +323,11 @@ public sealed class PlanField
     /// <summary>Asked only when this holds of others of its form: «[نوع مرخصی] = استعلاجی», «[مبلغ] &gt; ۵۰ میلیون تومان», several values with «یا», several of them with
     /// «و»: shown then, and required then if it is; null: always.</summary>
     public string? When { get; set; }
+
+    /// <summary>One comparison of <see cref="When"/>, each where the one before it ended: what is compared, how, and with what («[نوع مرخصی] = استعلاجی یا زایمان»).</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>\[[^\[\]]{1,200}\]|[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)")]
+    internal static partial System.Text.RegularExpressions.Regex WhenPart();
+
     /// <summary>grid: what each of its rows holds («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»). A column's own <see cref="Formula"/> is over the others of its row; the form's
     /// formulas name all of a column together («[جدول هزینه‌ها › مبلغ]»: their sum).</summary>
     public List<PlanField> Columns { get; set; } = [];

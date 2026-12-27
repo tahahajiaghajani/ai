@@ -818,8 +818,9 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         if (!directory) return found;
         // a group or a unit is worth reading by when the text holds a word that tells it from the others («ونک», not «شعبه»)
         var words = ComposerText.Words(text).ToHashSet(StringComparer.Ordinal);
+        // («کارشناس حقوقی ستاد»: «ستاد مرکزی», whose words tell it from none, is called by its first)
         bool Said(string name) => ComposerText.Words(name) is { Length: > 0 } parts
-            && (parts.All(p => Common.Contains(p)) ? parts.All(words.Contains) : parts.Any(p => p.Length > 1 && !Common.Contains(p) && (words.Contains(p) || words.Any(w => w.Length > 3 && p.Length > 3 && (w.StartsWith(p, StringComparison.Ordinal) || Near1(w, p))))));
+            && (parts.All(p => Common.Contains(p)) ? parts.All(words.Contains) || parts[0] == "ستاد" && words.Contains(parts[0]) : parts.Any(p => p.Length > 1 && !Common.Contains(p) && (words.Contains(p) || words.Any(w => w.Length > 3 && p.Length > 3 && (w.StartsWith(p, StringComparison.Ordinal) || Near1(w, p))))));
         foreach (var name in await db.Query<string>("select name from iam.groups where deleted_at is null order by name, id limit 2000", ct: ct))
             if (Said(name)) found.Add(new DirectoryHint("group", name));
         foreach (var name in await db.Query<string>("select name from iam.org_units where deleted_at is null order by name, id limit 5000", ct: ct))
