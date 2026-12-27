@@ -211,7 +211,8 @@ The names of the directory are made ready once for the whole reading (`Directory
      for and never lost — called, and quoted in a doubt, by the list's own words («تحویل کارت به مشتری»), not by that sentence. Only a whole list of works is one: lines with details under them, of
      several kinds of mark or under somebody's name are read as they stand. A list on one line begins after its title («فرایند پرداخت خسارت: ۱- …») and **ends with the last stage's own sentence**: what is
      said after it is said of the whole, never of that stage. Semicolons part it as commas do. What is said of somebody after the list is of the stage that is theirs: what whoever asks enters is entered
-     with the request («… ← پرداخت (اداره مالی). کارمند مبلغ و علت را وارد می‌کند.»), «مدیر مستقیم ظرف دو روز تأیید می‌کند» is how long that approval may take; what comes «در پایان» stays last. Where a text
+     with the request («… ← پرداخت (اداره مالی). کارمند مبلغ و علت را وارد می‌کند.»), «مدیر مستقیم ظرف دو روز تأیید می‌کند» is how long that approval may take; what comes «در پایان» stays last.
+     Three stages or more told one after another without a verb («کارمند درخواست را ثبت می‌کند؛ تأیید مدیر مستقیم؛ استعلام قیمت؛ خرید.») are a list too. Where a text
      gives only the hands a case goes through («کارمند → مدیر مستقیم → کارگزینی»), whoever heads others approves, the rest see to it, and a note says that this was assumed.
      So with the hands told in one breath («متصدی باجه شروع می‌کند، بعد کارشناس اعتبارات و بعد رئیس شعبه»).
    - `PlainText`: letters written the same way; a title over the text becomes the process's name; what a writer takes back («نه ببخشید»), asks
@@ -324,7 +325,8 @@ The names of the directory are made ready once for the whole reading (`Directory
    - What is made only under a condition is approved only under it («اگر میانگین کمتر از ۳ شد … برنامه اصلاحی می‌فرستد. مدیر بازرسی برنامه را تأیید می‌کند»).
    - What somebody outside the system answers («کارشناس با مشتری تماس می‌گیرد. اگر مشتری تأیید کرد …») is a yes/no of whoever asked them.
    - «مطالب مربوط به نرخ سود را باید اداره حقوقی هم تأیید کند» is of some cases only: whether this is one is asked.
-   - What a refusal leads to ends the case, also after several approvals in a row: each has it, and what «در صورت تأیید …» says is simply what comes next.
+   - What a refusal leads to ends the case, also after several approvals in a row: each has it, and what «در صورت تأیید …» says is simply what comes next. A review beside them («کارشناس سوابق را بررسی
+     می‌کند») is work and refuses nothing, unless the refusal is told right after it.
    - Whoever something is sent to and does nothing later is told. A refused case sent to somebody who had it before goes back to their step
      (`RejectTo`), also by the work alone («برگردد به همان بررسی فنی»).
    - What stands between «اگر … بود» and the «اگر … نبود» said after it is of the first; the person is told so.
