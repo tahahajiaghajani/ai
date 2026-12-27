@@ -635,13 +635,17 @@ public sealed partial class ProcessEngine(
         if (timer is null || timer.Status != "waiting") return;
         await InRun(UserContext.System(), timer.InstanceId, async run =>
         {
-            var status = await run.C.ExecuteScalarAsync<string?>(run.Tx.Cmd("select status from bpm.timers where id = @timerId", new { timerId }, ct));
-            if (status != "waiting") return false;
+            var row = await run.C.QueryFirstOrDefaultAsync<(string? Status, Guid? JobId)>(run.Tx.Cmd("select status, job_id from bpm.timers where id = @timerId", new { timerId }, ct));
+            if (row.Status != "waiting") return false;
             var inst = await run.Load(timer.InstanceId);
             if (inst.Row.Status == "suspended") return false; // queued again when the case resumes
             await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.timers set status = 'fired' where id = @timerId", new { timerId }, ct));
             if (inst.Row.Ended) return false;
-            await run.FireTimer(inst, timer.TokenId, timer.NodeId, timer.Kind, timer.Cycle);
+            // the moment the timer stands for: when its job was due (a job run late still closes a step at that moment; a
+            // resumed case's timer that came due while it was suspended is due at the resume), else when it was planned
+            var at = (row.JobId is { } job ? await run.C.ExecuteScalarAsync<DateTime?>(run.Tx.Cmd("select run_at from core.jobs where id = @job", new { job }, ct)) : null)
+                ?? timer.DueAt;
+            await run.FireTimer(inst, timer.TokenId, timer.NodeId, timer.Kind, timer.Cycle, at);
             return true;
         }, ct);
     }
@@ -767,7 +771,9 @@ public sealed partial class ProcessEngine(
     }
 
     // ------------------------------------------------------------------------------------------ SLA, reminders, escalation
-    public async Task<JobOutcome> SlaJob(JsonObject payload, CancellationToken ct)
+    /// <summary>An SLA job: the case's goal or deadline, or one of a task's (<see cref="TaskSla"/>). <paramref name="jobId"/>:
+    /// the job's own id, whose due time is the moment it stands for (without it, the job queued under its key).</summary>
+    public async Task<JobOutcome> SlaJob(JsonObject payload, CancellationToken ct, Guid? jobId = null)
     {
         var kind = payload["kind"].S() ?? "";
         if (payload["instanceId"].G() is { } instanceId)
@@ -800,75 +806,182 @@ public sealed partial class ProcessEngine(
             var task = await LoadTask(run.Tx, taskId, ct);
             var inst = await run.Load(task.InstanceId);
             if (task.Status != "open" || inst.Row.Status != "active") return false;
-            var link = $"/tasks/{task.Id}";
-            // the assignee, else the task's whole queue (its groups', units' and roles' members too): a queued task's
-            // notices reach the people who may pick it up, not only its candidate users
-            async Task Tell(string type, string title)
-            {
-                foreach (var u in await run.NoticeHolders(task)) await run.Notify(u, type, title, ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
-            }
-            // the goal and the deadline pass once each and in turn, whichever job comes to them first: jobs due at one moment
-            // (a goal as late as the deadline, both come due while the task waited, a level tied to them) may run in any
-            // order — engine workers take them at once and the case lock lets either in first — so the deadline passes the
-            // goal first (it is never later) and a level tied to either passes it first (see "escalate")
-            async Task GoalPassed()
-            {
-                if (task.SlaStatus != Sla.OnTrack) return;
-                await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
-                await Tell("task.at_risk", $"مهلت «{task.Name}» رو به پایان است");
-                await SlaLevel(run, inst, task, "goal", ct);
-            }
-            async Task DeadlinePassed()
-            {
-                if (task.SlaStatus == Sla.Breached) return;
-                if (task.WarnAt is not null) await GoalPassed();
-                await SetTaskSla(run, inst, task, Sla.Breached, ct);
-                await Tell("task.overdue", $"مهلت «{task.Name}» گذشت");
-                await SlaLevel(run, inst, task, "deadline", ct);
-            }
-            switch (kind)
-            {
-                case "warn":
-                    await GoalPassed();
-                    break;
-                case "due":
-                    await DeadlinePassed();
-                    break;
-                case "remind":
-                {
-                    await Tell("task.reminder", $"یادآوری: {task.Name}");
-                    var index = payload["index"].I() ?? 0;
-                    var left = payload["left"].I() ?? 0;
-                    if (left > 0 && task.Config?["reminders"] is JsonArray rs && index < rs.Count && rs[index] is JsonObject r && IsoDuration.TryParse(r["repeat"].S(), out var repeat))
-                    {
-                        var cal = await calendar.Snapshot(ct);
-                        var business = r["businessTime"] is null || r["businessTime"].B();
-                        await Enqueue(run.Tx, "bpm.sla", new { taskId, kind = "remind", index, left = left - 1 }, cal.Add(run.Now, repeat, business), $"bpm:sla:{taskId}:remind{index}:{left - 1}", ct);
-                    }
-                    await run.TaskAction(inst.Row.Id, task.Id, "remind", null, null, task.AssigneeId, null);
-                    break;
-                }
-                case "escalate":
-                {
-                    var index = payload["index"].I() ?? 0;
-                    // a level tied to the goal or the deadline comes after it, in the case history and the audit log: its
-                    // own job is due at the same moment (or before) but may run after this one, and then finds it done
-                    switch (EngineRun.Escalation(task, index) is { } level ? Linter.EscalationOn(level) : null)
-                    {
-                        case "goal" when task.WarnAt is not null:
-                            await GoalPassed();
-                            break;
-                        case "deadline" or "pastDeadline" when task.DueAt is not null:
-                            await DeadlinePassed();
-                            break;
-                    }
-                    await Escalate(run, inst, task, index, Math.Max(1, payload["round"].I() ?? 1), ct);
-                    break;
-                }
-            }
+            // an interrupting boundary timer due before this job closed the step at its moment, though its own job may run
+            // after this one: what was due after the step closed never happens. One due at this very moment closes the
+            // step right after this job's part (SlaBeforeClose does the same when the timer's job runs first).
+            var at = await SlaMoment(run, taskId, payload, jobId, ct);
+            var closing = await ClosingTimer(run, task, ct);
+            if (closing is { } first && first.At < at) return false;
+            await TaskSla(run, inst, task, payload, closing is { } same && same.At == at ? same.Boundary : null, ct);
             return true;
         }, ct);
         return JobOutcome.Done();
+    }
+
+    /// <summary>
+    /// What a task's SLA job does: the goal or the deadline passes, a reminder goes out, an escalation level fires. Each
+    /// happens once, whoever comes to it first — its own job, a job tied to it (a level passes its goal or deadline first, a
+    /// deadline its goal), the boundary timer that closes the step at or after its moment (<see cref="SlaBeforeClose"/>), or
+    /// its job taken again after a worker stopped before marking it done: the goal and the deadline by the task's SLA status,
+    /// a reminder and a level by their record in the case history. <paramref name="closedBy"/>: the boundary event that
+    /// closes the step at this job's very moment — a reassignment level then only notifies (<see cref="Escalate"/>).
+    /// </summary>
+    private async Task TaskSla(EngineRun run, InstanceState inst, TaskRow task, JsonObject payload, string? closedBy, CancellationToken ct)
+    {
+        var kind = payload["kind"].S() ?? "";
+        var link = $"/tasks/{task.Id}";
+        // the assignee, else the task's whole queue (its groups', units' and roles' members too): a queued task's
+        // notices reach the people who may pick it up, not only its candidate users
+        async Task Tell(string type, string title)
+        {
+            foreach (var u in await run.NoticeHolders(task)) await run.Notify(u, type, title, ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+        }
+        // the goal and the deadline pass once each and in turn, whichever job comes to them first: jobs due at one moment
+        // (a goal as late as the deadline, both come due while the task waited, a level tied to them) may run in any
+        // order — engine workers take them at once and the case lock lets either in first — so the deadline passes the
+        // goal first (it is never later) and a level tied to either passes it first (see "escalate")
+        async Task GoalPassed()
+        {
+            if (task.SlaStatus != Sla.OnTrack) return;
+            await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
+            await Tell("task.at_risk", $"مهلت «{task.Name}» رو به پایان است");
+            await SlaLevel(run, inst, task, "goal", ct);
+        }
+        async Task DeadlinePassed()
+        {
+            if (task.SlaStatus == Sla.Breached) return;
+            if (task.WarnAt is not null) await GoalPassed();
+            await SetTaskSla(run, inst, task, Sla.Breached, ct);
+            await Tell("task.overdue", $"مهلت «{task.Name}» گذشت");
+            await SlaLevel(run, inst, task, "deadline", ct);
+        }
+        switch (kind)
+        {
+            case "warn":
+                await GoalPassed();
+                break;
+            case "due":
+                await DeadlinePassed();
+                break;
+            case "remind":
+            {
+                var index = payload["index"].I() ?? 0;
+                var left = payload["left"].I() ?? 0;
+                // once: its record says which reminder of which list it was
+                if (await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("""
+                    select exists(select 1 from bpm.task_actions where task_id = @id and action = 'remind' and data @> jsonb_build_object('index', @index, 'left', @left))
+                    """, new { id = task.Id, index, left }, ct))) break;
+                await Tell("task.reminder", $"یادآوری: {task.Name}");
+                if (left > 0 && task.Config?["reminders"] is JsonArray rs && index < rs.Count && rs[index] is JsonObject r && IsoDuration.TryParse(r["repeat"].S(), out var repeat))
+                {
+                    var cal = await calendar.Snapshot(ct);
+                    var business = r["businessTime"] is null || r["businessTime"].B();
+                    await Enqueue(run.Tx, "bpm.sla", new { taskId = task.Id, kind = "remind", index, left = left - 1 }, cal.Add(run.Now, repeat, business),
+                        $"bpm:sla:{task.Id}:remind{index}:{left - 1}", ct);
+                }
+                await run.TaskAction(inst.Row.Id, task.Id, "remind", null, null, task.AssigneeId, null, new JsonObject { ["index"] = index, ["left"] = left });
+                break;
+            }
+            case "escalate":
+            {
+                var index = payload["index"].I() ?? 0;
+                // a level tied to the goal or the deadline comes after it, in the case history and the audit log: its
+                // own job is due at the same moment (or before) but may run after this one, and then finds it done
+                switch (EngineRun.Escalation(task, index) is { } level ? Linter.EscalationOn(level) : null)
+                {
+                    case "goal" when task.WarnAt is not null:
+                        await GoalPassed();
+                        break;
+                    case "deadline" or "pastDeadline" when task.DueAt is not null:
+                        await DeadlinePassed();
+                        break;
+                }
+                await Escalate(run, inst, task, index, Math.Max(1, payload["round"].I() ?? 1), closedBy, ct);
+                break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// An interrupting boundary timer closes the token's step at its moment (<paramref name="closing"/>: when its job was
+    /// due): what the step's deadline planned up to that moment and has not happened yet — its goal, its deadline,
+    /// reminders, escalation levels — happens first, in the order it was due, as its own jobs would have done it whichever
+    /// job a worker takes first (each then finds its part done, or the step closed). What is due at the very moment of the
+    /// close happens too, but a reassignment level then only notifies (a step being closed is handed to nobody); what is
+    /// due after it never happens: its job is withdrawn with the step. The jobs whose part ran here are done.
+    /// </summary>
+    internal async Task SlaBeforeClose(EngineRun run, InstanceState inst, TokenRow token, EngineRun.Closing closing, CancellationToken ct)
+    {
+        var tasks = (await run.C.QueryAsync<Guid>(run.Tx.Cmd("select id from bpm.tasks where token_id = @id and status = 'open' order by created_at, id",
+            new { id = token.Id }, ct))).ToList();
+        foreach (var id in tasks)
+        {
+            var jobs = (await run.C.QueryAsync<(Guid Id, string Payload, DateTime RunAt)>(run.Tx.Cmd("""
+                select id, payload::text, run_at from core.jobs
+                where kind = 'bpm.sla' and dedupe_key like @p and status in ('queued', 'running') and run_at <= @at
+                order by run_at, id
+                """, new { p = $"bpm:sla:{id}:%", at = closing.At }, ct))).ToList();
+            if (jobs.Count == 0) continue;
+            foreach (var job in jobs)
+            {
+                // read again for each: a level before it may have handed the step over or raised its status
+                var task = await LoadTask(run.Tx, id, ct);
+                if (task.Status != "open") break;
+                if (JsonNode.Parse(job.Payload) is JsonObject payload)
+                    await TaskSla(run, inst, task, payload, job.RunAt == closing.At ? closing.Boundary : null, ct);
+            }
+            // a job a worker holds finds the step closed and does nothing; one still queued is not withdrawn as if its part
+            // had not happened
+            await run.C.ExecuteAsync(run.Tx.Cmd("""
+                update core.jobs set status = 'done', finished_at = now(), result = '{"result":"boundary"}'::jsonb where id = any(@ids) and status = 'queued'
+                """, new { ids = jobs.Select(j => j.Id).ToArray() }, ct));
+        }
+    }
+
+    /// <summary>The interrupting boundary timer still to fire that closes the task's step first — on its activity, on a
+    /// sub-process around it or on the activity that called its case — with its moment (when its job is due) and name.</summary>
+    private async Task<EngineRun.Closing?> ClosingTimer(EngineRun run, TaskRow task, CancellationToken ct)
+    {
+        var timers = await run.C.QueryAsync<(Guid VersionId, string NodeId, DateTime At)>(run.Tx.Cmd("""
+            with recursive up(id, depth) as (
+              select @token::uuid, 0
+              union all
+              select coalesce(k.parent_id, i.parent_token_id), up.depth + 1
+              from up join bpm.tokens k on k.id = up.id join bpm.instances i on i.id = k.instance_id
+              where up.depth < 64 and coalesce(k.parent_id, i.parent_token_id) is not null)
+            select i.version_id, tm.node_id, j.run_at
+            from up join bpm.timers tm on tm.token_id = up.id and tm.kind = 'boundary' and tm.status = 'waiting'
+            join core.jobs j on j.id = tm.job_id and j.status in ('queued', 'running')
+            join bpm.instances i on i.id = tm.instance_id
+            order by j.run_at, j.id
+            """, new { token = task.TokenId }, ct));
+        foreach (var (versionId, nodeId, at) in timers)
+            if ((await models.Get(versionId, run.Tx, ct)).Nodes.GetValueOrDefault(nodeId) is { CancelActivity: true } node)
+                return new EngineRun.Closing(at, node.DisplayName);
+        return null;
+    }
+
+    /// <summary>The moment an SLA job stands for: when it was due (a job run late is still of its moment); without its id
+    /// (called directly), the job queued under its key; else now.</summary>
+    private static async Task<DateTime> SlaMoment(EngineRun run, Guid taskId, JsonObject payload, Guid? jobId, CancellationToken ct)
+    {
+        DateTime? at;
+        if (jobId is { } id) at = await run.C.ExecuteScalarAsync<DateTime?>(run.Tx.Cmd("select run_at from core.jobs where id = @id", new { id }, ct));
+        else
+        {
+            var index = payload["index"].I() ?? 0;
+            var round = payload["round"].I() ?? 1;
+            var key = (payload["kind"].S() ?? "") switch
+            {
+                "remind" => $"remind{index}:{payload["left"].I() ?? 0}",
+                "escalate" => round > 1 ? $"esc{index}r{round}" : $"esc{index}",
+                var other => other,
+            };
+            at = await run.C.ExecuteScalarAsync<DateTime?>(run.Tx.Cmd("""
+                select run_at from core.jobs where dedupe_key = @key and status in ('queued', 'running') order by run_at limit 1
+                """, new { key = $"bpm:sla:{taskId}:{key}" }, ct));
+        }
+        return at ?? run.Now;
     }
 
     private static async Task SetTaskSla(EngineRun run, InstanceState inst, TaskRow task, string status, CancellationToken ct)
@@ -892,48 +1005,75 @@ public sealed partial class ProcessEngine(
     /// <summary>
     /// An escalation level fires: it notifies its target, or hands the task to it — the target is an assignment rule like a
     /// task's (a person, a role in a unit, a unit's head, a group, an expression …; by default the manager of whoever holds
-    /// the task, or of the initiator; with «queueManager» of a queued one the manager its people share). A person away is replaced by their deputy; a queue target (several holders of a role,
-    /// a group, a unit) is notified as its members (at most ProcessSettings.LivePushLimit) and takes the task as its shared
-    /// queue. Each firing is recorded under the level's label in the case history and the audit log, with whom it reached
-    /// or why it reached nobody; a level with «repeat» plans its next round (a later round of a reassignment only notifies).
+    /// the task, or of the initiator; with «queueManager» of a queued one the manager more than half of its people share,
+    /// <see cref="QueueManager"/>). The default target passes over a manager the step is about, or whom maker-checker keeps
+    /// from an approval step, for the manager above them. A person away is replaced by their deputy; a queue target (several
+    /// holders of a role, a group, a unit) is notified as its members (at most ProcessSettings.LivePushLimit) and takes the
+    /// task as its shared queue. Each firing is recorded under the level's label in the case history and the audit log, with
+    /// whom it reached or why it reached nobody — once a round, whoever comes to it first (<see cref="TaskSla"/>); a level
+    /// with «repeat» plans its next round (a later round of a reassignment only notifies, and so does a reassignment at the
+    /// moment a boundary timer closes the step: <paramref name="closedBy"/>).
     /// </summary>
-    private async Task Escalate(EngineRun run, InstanceState inst, TaskRow task, int index, int round, CancellationToken ct)
+    private async Task Escalate(EngineRun run, InstanceState inst, TaskRow task, int index, int round, string? closedBy, CancellationToken ct)
     {
         if (EngineRun.Escalation(task, index) is not { } e) return;
         var level = index + 1;
+        if (await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("""
+            select exists(select 1 from bpm.task_actions where task_id = @id and action = 'escalate' and data @> jsonb_build_object('level', @level, 'round', @round))
+            """, new { id = task.Id, level, round }, ct))) return;
         var label = e["label"].S() is { } l && !string.IsNullOrWhiteSpace(l) ? l.Trim() : $"سطح {PersianText.ToPersianDigits(level.ToString())}";
         var on = Linter.EscalationOn(e);
         var action = e["action"].S() == "reassign" ? "reassign" : "notify";
         string? problem = null;
         AssignmentResult? target = null;
-        // the person the step is about whom the default level passed over for the manager above them, and the case history's note
+        // the manager the default level passed over for the manager above them (a person the step is about, or whom
+        // maker-checker keeps from it), and the case history's note
         string? passedOver = null, passedNote = null;
         var nobodyAbove = false;
         var to = e["to"] as JsonObject;
         if (to?["rule"].S() is null or "assigneeManager")
         {
-            var holder = task.AssigneeId ?? (e["queueManager"].B() ? await OneOfTheQueue(run, task, ct) : null) ?? inst.Row.InitiatorId;
-            if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m)
+            // whose manager: the holder's; of a task still in its queue the initiator's, or with «queueManager» the one more
+            // than half of the queue's people share (the initiator's when no manager is)
+            var m = task.AssigneeId is { } holder ? await AssignmentResolver.ManagerOf(run.Tx, holder, ct)
+                : e["queueManager"].B() && await QueueManager(run, task, ct) is { } shared ? shared
+                : inst.Row.InitiatorId is { } init ? await AssignmentResolver.ManagerOf(run.Tx, init, ct) : null;
+            if (m is { } first)
             {
-                // the manager who is a person the step is about is passed over for the manager above them, climbing while it is
-                // still one of them (as a manager rule with skipSubject climbs); a delegation is followed to, through or from
-                // none of them — never their deputy acting for them on it
-                Guid? found = m;
-                for (var i = 0; i < 20 && found is { } s && task.Subjects.Contains(s); i++) found = await AssignmentResolver.ManagerOf(run.Tx, s, ct);
-                if (found is { } above && !task.Subjects.Contains(above))
+                // a manager who is a person the step is about, or whom maker-checker keeps from an approval step (the
+                // initiator, whoever did an earlier exclusive step), is passed over for the manager above them, climbing while
+                // it is still one of them (as a manager rule with skipSubject climbs, as an approval's assignment climbs past
+                // the initiator); a delegation is followed to, through or from none of the people the step is about — never
+                // their deputy acting for them on it — nor to a deputy maker-checker keeps from it
+                var excluded = task.Approval && (await settings.Get<SecuritySettings>(ct)).MakerChecker ? await run.ExcludedUsers(inst) : [];
+                bool Barred(Guid p) => task.Subjects.Contains(p) || excluded.Contains(p);
+                Guid? found = first, told = null;
+                for (var i = 0; i < 20 && found is { } s && Barred(s); i++)
                 {
-                    var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, above, inst.Process, ct, task.Subjects);
+                    // the first of them maker-checker keeps from the step may still be told of it
+                    if (told is null && !task.Subjects.Contains(s)) told = s;
+                    found = await AssignmentResolver.ManagerOf(run.Tx, s, ct);
+                }
+                // nobody above may take it: that first one is only told (a reassignment notifies them, below)
+                if ((found is { } free && !Barred(free) ? free : told) is { } above)
+                {
+                    // nobody acts on the step for someone maker-checker keeps from it: their deputy is not followed, nor a
+                    // delegation to a deputy it keeps from it
+                    var (deputy, away) = Barred(above) ? (above, (Guid?)null) : await AssignmentResolver.Delegate(run.Tx, above, inst.Process, ct, task.Subjects);
+                    if (excluded.Contains(deputy)) (deputy, away) = (above, null);
                     target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != above ? away : null };
-                    if (above != m)
+                    if (above != first)
                     {
-                        passedOver = await PersonName(run, m, ct);
-                        passedNote = $"این مرحله دربارهٔ «{passedOver}» است؛ تشدید به مدیر بالاتر از او رسید.";
+                        passedOver = await PersonName(run, first, ct);
+                        passedNote = task.Subjects.Contains(first)
+                            ? $"این مرحله دربارهٔ «{passedOver}» است؛ تشدید به مدیر بالاتر از او رسید."
+                            : $"طبق اصل چهار چشم «{passedOver}» نمی‌تواند این مرحله را انجام دهد؛ تشدید به مدیر بالاتر از او رسید.";
                     }
                 }
                 else
                 {
                     // nobody above them: the escalation reaches nobody, and the case's monitors hear of it (an incident below)
-                    problem = $"این مرحله دربارهٔ «{await PersonName(run, m, ct)}» است و بالاتر از او مدیری نیست؛ تشدید به کسی نرسید.";
+                    problem = $"این مرحله دربارهٔ «{await PersonName(run, first, ct)}» است و بالاتر از او مدیری نیست؛ تشدید به کسی نرسید.";
                     nobodyAbove = true;
                 }
             }
@@ -973,7 +1113,9 @@ public sealed partial class ProcessEngine(
         var handed = false;
         if (action == "reassign" && target is { Empty: false } && round == 1 && !aboutTarget)
         {
-            if (target.Assignee is { } person)
+            // a boundary timer closes the step at this very moment: a step being closed is handed to nobody
+            if (closedBy is not null) problem = $"این مرحله در همین لحظه با «{closedBy}» بسته شد؛ به «{targetName}» سپرده نشد و فقط اعلان شد.";
+            else if (target.Assignee is { } person)
             {
                 if (await MakerCheckerBlocks(run, inst, task, person, ct)) problem = $"طبق اصل چهار چشم «{targetName}» نمی‌تواند این مرحله را انجام دهد؛ فقط اعلان شد.";
                 // one person, one vote: a committee member's vote is not handed to someone who has another one
@@ -1037,17 +1179,38 @@ public sealed partial class ProcessEngine(
     }
 
     /// <summary>
-    /// Whose manager «the holder's manager» is for a level with «queueManager» while a task is still in its queue: one of the people it waits for whose
-    /// manager more than half of them share — not whoever started the case, whose manager has nothing to do with their being late. Null when they are
-    /// of different managers.
+    /// The manager a level with «queueManager» reaches while a task is still in its queue: the one more than half of the
+    /// queue's active people share — the people the task waits for, not whoever started the case, whose manager has nothing
+    /// to do with their being late. The whole queue counts (its candidate users and every member of its groups, units and
+    /// roles; not the people maker-checker keeps from it nor those it is about), each person's manager found as
+    /// <see cref="AssignmentResolver.ManagerOf"/> finds it — their active direct manager, else the active head of their unit
+    /// or of the nearest unit above it that is someone else — in one statement besides the queue's own, so neither its size
+    /// nor the order its people are read in changes the answer. Null when no manager has a majority.
     /// </summary>
-    private static async Task<Guid?> OneOfTheQueue(EngineRun run, TaskRow task, CancellationToken ct)
+    private async Task<Guid?> QueueManager(EngineRun run, TaskRow task, CancellationToken ct)
     {
-        var people = (await run.NoticeHolders(task)).Take(20).ToList();
-        var under = new List<(Guid Person, Guid Manager)>();
-        foreach (var person in people)
-            if (await AssignmentResolver.ManagerOf(run.Tx, person, ct) is { } manager) under.Add((person, manager));
-        return under.GroupBy(x => x.Manager).FirstOrDefault(g => g.Count() * 2 > people.Count)?.First().Person;
+        var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
+        var queue = await AssignmentResolver.ExpandUsers(run.Tx, task.CandidateUsers, task.CandidateGroups, task.CandidateUnits, roles, int.MaxValue, ct);
+        var people = queue.Except(task.ExcludedUsers).Except(task.Subjects).ToArray();
+        if (people.Length == 0) return null;
+        return await run.C.ExecuteScalarAsync<Guid?>(run.Tx.Cmd("""
+            with recursive people as (
+              select u.id, u.org_unit_id,
+                     case when m.status = 'active' and m.deleted_at is null and u.manager_id <> u.id then u.manager_id end as direct
+              from iam.users u left join iam.users m on m.id = u.manager_id
+              where u.id = any(@people) and u.status = 'active' and u.deleted_at is null),
+            climb(person, unit, depth, manager) as (
+              select p.id, p.org_unit_id, 0, null::uuid from people p where p.direct is null and p.org_unit_id is not null
+              union all
+              select c.person, ou.parent_id, c.depth + 1,
+                     case when m.status = 'active' and m.deleted_at is null and ou.manager_id <> c.person then ou.manager_id end
+              from climb c join iam.org_units ou on ou.id = c.unit left join iam.users m on m.id = ou.manager_id
+              where c.manager is null and c.depth < 20),
+            found as (select person, manager from climb where manager is not null),
+            managers as (select coalesce(p.direct, f.manager) as manager from people p left join found f on f.person = p.id)
+            select manager from managers where manager is not null
+            group by manager having count(*) * 2 > (select count(*) from people)
+            """, new { people }, ct));
     }
 
     /// <summary>A person's name whatever their status (the person a clearance is about may have left).</summary>

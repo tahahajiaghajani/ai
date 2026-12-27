@@ -389,10 +389,10 @@ public sealed partial class EngineRun
     }
 
     /// <summary>Cancels an instance and everything under it (tasks, timers, called instances).</summary>
-    public async Task CancelInstance(InstanceState inst, string reason, string status = "cancelled")
+    public async Task CancelInstance(InstanceState inst, string reason, string status = "cancelled", Closing? closing = null)
     {
         if (inst.Row.Ended) return;
-        foreach (var x in inst.LiveIn(null).ToList()) await CancelToken(inst, x, reason);
+        foreach (var x in inst.LiveIn(null).ToList()) await CancelToken(inst, x, reason, closing);
         inst.Row.Status = status;
         inst.Row.EndedAt = Now;
         inst.Row.EndReason = reason;
@@ -426,16 +426,17 @@ public sealed partial class EngineRun
             """, new { instanceId, ids, now = Now }, Ct));
     }
 
-    /// <summary>Cancels a token, its children, its tasks, timers, subscriptions and called instance.</summary>
-    public async Task CancelToken(InstanceState inst, TokenRow t, string reason)
+    /// <summary>Cancels a token, its children, its tasks, timers, subscriptions and called instance (<paramref name="closing"/>:
+    /// a boundary timer closes them, <see cref="Closing"/>).</summary>
+    public async Task CancelToken(InstanceState inst, TokenRow t, string reason, Closing? closing = null)
     {
         if (!t.Live) return;
-        foreach (var child in inst.Tokens.Values.Where(x => x.Live && x.ParentId == t.Id).ToList()) await CancelToken(inst, child, reason);
-        if (t.WaitKind is "task" or "rework" || t.WaitKind == "incident") await CancelTasksOf(t, reason);
+        foreach (var child in inst.Tokens.Values.Where(x => x.Live && x.ParentId == t.Id).ToList()) await CancelToken(inst, child, reason, closing);
+        if (t.WaitKind is "task" or "rework" || t.WaitKind == "incident") await CancelTasksOf(inst, t, reason, closing);
         if (t.CallInstanceId is { } ci && t.WaitKind is "call" or "incident")
         {
             var called = await Load(ci);
-            await CancelInstance(called, reason);
+            await CancelInstance(called, reason, closing: closing);
         }
         await ClearWaits(t);
         await LogEnd(t, "cancelled");
@@ -680,11 +681,18 @@ public sealed partial class EngineRun
             }
     }
 
-    /// <summary>A boundary event of a waiting activity happened (interrupting ones cancel the activity first).</summary>
-    public async Task TriggerBoundary(InstanceState inst, TokenRow activity, FlowNode boundary, JsonObject? vars)
+    /// <summary>
+    /// A boundary timer closing its activity's steps: its moment (when its job was due) and its name. What the steps'
+    /// deadlines planned up to that moment happens before they close (<see cref="ProcessEngine.SlaBeforeClose"/>).
+    /// </summary>
+    public readonly record struct Closing(DateTime At, string Boundary);
+
+    /// <summary>A boundary event of a waiting activity happened (interrupting ones cancel the activity first; a timer's
+    /// <paramref name="closing"/> lets what its steps' deadlines planned up to its moment happen first).</summary>
+    public async Task TriggerBoundary(InstanceState inst, TokenRow activity, FlowNode boundary, JsonObject? vars, Closing? closing = null)
     {
         if (vars is not null) Merge(inst, vars);
-        if (boundary.CancelActivity) await CancelToken(inst, activity, "رویداد مرزی «" + boundary.DisplayName + "»");
+        if (boundary.CancelActivity) await CancelToken(inst, activity, "رویداد مرزی «" + boundary.DisplayName + "»", closing);
         var token = NewToken(inst, boundary.Id, activity.ParentId);
         token.ActivityId = await LogStart(inst, token, boundary);
         Leave(inst, token);

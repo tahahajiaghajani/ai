@@ -470,4 +470,50 @@ public class ModelTests
         Assert.DoesNotContain(m.Flows, f => f.To == "late");
         Assert.Contains(m.Flows, f => f.To == "a" && m.Nodes.Single(n => n.Id == f.From).Type == "start");
     }
+
+    /// <summary>
+    /// A model without a start whose every activity has a way in — here only from the timer on it — gets a start that leads
+    /// to the activity, never into the timer: a path into an event on an activity would pass the activity by.
+    /// </summary>
+    [Fact]
+    public async Task AStartMadeForAModelWithoutOneNeverLeadsIntoATimerOnATask()
+    {
+        var model = new SimpleModel
+        {
+            Name = "خرید",
+            Nodes =
+            [
+                new SimpleNode { Id = "B", Type = "boundaryTimer", Name = "مهلت", AttachedTo = "T", Value = "P1D" },
+                new SimpleNode { Id = "T", Type = "userTask", Name = "تأیید", Config = new System.Text.Json.Nodes.JsonObject { ["assignment"] = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""") } },
+            ],
+            Flows = [new SimpleFlow { From = "B", To = "T" }],
+        };
+        var m = BpmnWriter.Normalize(model);
+        var (start, task) = (Assert.Single(m.Nodes, n => n.Type == "start"), Assert.Single(m.Nodes, n => n.Type == "userTask"));
+        Assert.Equal(task.Id, Assert.Single(m.Flows, f => f.From == start.Id).To);
+        Assert.DoesNotContain(m.Flows, f => m.Nodes.Single(n => n.Id == f.To).Type == "boundaryTimer");
+        // and what is written publishes, the task reached from the start and closed by its timer
+        var r = await Linter.Run(BpmnWriter.Write(model), Expr, null);
+        Assert.True(r.CanPublish, string.Join(" | ", r.Issues.Select(i => i.Message)));
+        Assert.Empty(Assert.Single(r.Model!.BoundariesOf(task.Id)).Incoming);
+    }
+
+    /// <summary>A path into an event on an activity is refused at publish: the event happens on its activity, and a path to
+    /// it would go on past the activity as if the event had happened.</summary>
+    [Fact]
+    public async Task APathIntoAnEventOnAnActivityIsRefused()
+    {
+        async Task<Linter.LintResult> Lint(string decided) => await Linter.Run(B.Doc($$"""
+            {{B.Start()}}{{B.User("a", new { assignment = B.ToUser(U), due = new { duration = "P2D" } })}}{{B.Xor("x", "f_x_b")}}
+            {{B.User("b", new { assignment = B.ToUser(U), due = new { duration = "P1D" } })}}
+            {{B.BoundaryTimer("late", "b", "P3D")}}
+            {{B.End()}}{{B.End("over")}}
+            {{B.Flows("start", "a", "x", "b", "end")}}{{B.Flow("x", decided, "amount > 10")}}{{B.Flows("late", "over")}}
+            """), Expr, null);
+        var fine = await Lint("over");
+        Assert.True(fine.CanPublish, string.Join(" | ", fine.Issues.Select(i => i.Message)));
+        var into = await Lint("late");
+        Assert.False(into.CanPublish);
+        Assert.Contains(into.Issues, i => i.Code == "boundary_incoming" && i.ElementId == "late");
+    }
 }
