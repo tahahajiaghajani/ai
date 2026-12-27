@@ -331,14 +331,11 @@ public class BackupRestoreTests
                 Assert.Equal(s.Role, await s.Scalar<string>("select tableowner from pg_tables where schemaname = 'core' and tablename = 't_rows'"));
                 Assert.Equal(s.Role, await s.Scalar<string>("select pg_get_userbyid(proowner) from pg_proc where proname = 't_after'"));
                 Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_indexes where schemaname = 'core' and indexname = 't_rows_idx'"));
-                await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection)
+                await using (var c = await PatientConnects.Open(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection)
                              {
                                  Database = s.Name, Username = s.Role, Password = s.Options.Db.Password, Pooling = false,
                              }.ConnectionString))
-                {
-                    await c.OpenAsync();
                     await c.ExecuteAsync("insert into core.t_rows values ('b'); reindex index core.t_rows_idx");
-                }
                 await s.Login("bk_person");
                 Assert.Equal(1, await s.Scalar<long>("select count(*) from iam.sessions"));
                 Assert.False(File.Exists(marker), $"the backup's code ran as the superuser once restored ({(File.Exists(marker) ? File.ReadAllText(marker).Trim() : "")})");

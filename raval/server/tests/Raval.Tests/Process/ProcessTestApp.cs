@@ -73,7 +73,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
             s.AddSingleton<RecordingHubLifetimeManager>();
             s.AddSingleton<Microsoft.AspNetCore.SignalR.HubLifetimeManager<Raval.Core.Realtime.LiveHub>>(sp => sp.GetRequiredService<RecordingHubLifetimeManager>());
         }, b => b.WebHost.UseTestServer());
-        await App.StartAsync();
+        await App.StartPatiently();
         // only this fixture runs engine jobs (deterministic timers)
         var settings = Services.GetRequiredService<SettingsService>();
         var q = await settings.Get<QueueSettings>();
@@ -81,13 +81,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
         await settings.Set(q, null);
     }
 
-    public async Task DisposeAsync()
-    {
-        await App.StopAsync();
-        await App.DisposeAsync();
-        await Database.DisposeAsync();
-        try { Directory.Delete(Options.DataDir, true); } catch { }
-    }
+    public Task DisposeAsync() => FixtureServer.End(App, Database, Options);
 
     // ------------------------------------------------------------------------------------------ people
     public async Task<Guid> CreateUser(string username, bool admin = false, Guid? orgUnitId = null, Guid? managerId = null, string? displayName = null)

@@ -41,7 +41,7 @@ public class ServerCertificateTests
                 Ai = { Runtime = "off" },
             };
             app = ServerHost.Build([], options);
-            await app.StartAsync();
+            await app.StartPatiently();
 
             using (var handler = new HttpClientHandler { ServerCertificateCustomValidationCallback = (_, _, _, _) => true })
             using (var http = new HttpClient(handler))

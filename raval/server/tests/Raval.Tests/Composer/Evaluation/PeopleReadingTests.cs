@@ -3,12 +3,14 @@ using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 using Raval.Modules.Composer.Reading;
+using Raval.Tests.Infrastructure;
 using Xunit.Abstractions;
 
 namespace Raval.Tests.Composer.Evaluation;
 
 /// <summary>Who does a step, by any title or office and before any work (<c>readings/people.txt</c>): a title is read whole, and no word of the work with it —
-/// also in an organisation that has no such name, where the person is asked who it is.</summary>
+/// also in an organisation that has no such name, where the person is asked who it is. Some 27,000 readings on every processor: alone, after the other tests.</summary>
+[Collection(EveryProcessor.Name)]
 public class PeopleReadingTests(ITestOutputHelper output)
 {
     private static readonly Lazy<(string[] Who, string[] What)> Lists = new(() =>
@@ -27,7 +29,7 @@ public class PeopleReadingTests(ITestOutputHelper output)
         var wrong = new ConcurrentBag<string>();
         // (where the names are known, one in three: they are found by the directory)
         var said = who.SelectMany(w => what.Select(x => (Who: w, Said: x.Contains("{T}", StringComparison.Ordinal) ? x.Replace("{T}", w, StringComparison.Ordinal) : $"{w} {x}"))).Where((_, i) => !known || i % 3 == 0).ToList();
-        Parallel.ForEach(said, x =>
+        Parallel.ForEach(said, ParallelLoops.Alone, x =>
         {
             // (a notice alone is no process: somebody does something after it)
             var after = new[] { "اطلاع", "پیامک", "جریان", "نسخه برای" }.Any(x.Said.Contains) ? " ممیز کل پرونده را می‌بندد." : "";

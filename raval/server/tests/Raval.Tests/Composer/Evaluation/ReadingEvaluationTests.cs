@@ -6,6 +6,7 @@ using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 using Raval.Modules.Composer.Reading;
+using Raval.Tests.Infrastructure;
 using Xunit.Abstractions;
 
 namespace Raval.Tests.Composer.Evaluation;
@@ -152,7 +153,7 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
         const int most = ComposerService.MaxDescription;
         string[] runs = [new(' ', most), new('\t', most), new('\u00a0', most), new('ا', most), new('۱', most), new('\u200c', most), .. new[] { "ثبت درخواست", "کارمند، ", "مبلغ (", "" }.Select(x => x + new string(' ', most - 20) + "تأیید")];
         var slow = new ConcurrentBag<string>();
-        Parallel.ForEach(patterns, x =>
+        Parallel.ForEach(patterns, ParallelLoops.Beside, x =>
         {
             var own = System.Text.RegularExpressions.Regex.Matches(x.Made.ToString(), @"\p{L}+").Select(m => m.Value).Where(w => w.Length > 1 && w[0] > 0x600).Concat(["می‌شود", "→", "۵ و", "کلمه‌ها", ":", "(", "- "]).Distinct();
             // (the pattern itself with a limit of time: some seconds are the suite's other tests on every processor)

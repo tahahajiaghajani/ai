@@ -391,18 +391,12 @@ public class AiTestApp : IAsyncLifetime
             s.RemoveAll<ILlamaProcessHost>();
             s.AddSingleton<ILlamaProcessHost>(Processes);
         }, b => b.WebHost.UseTestServer());
-        await App.StartAsync();
+        await App.StartPatiently();
         // the settings cache loads asynchronously: make sure defaults from the database are in place
         await Services.GetRequiredService<AiSettingsCache>().Refresh();
     }
 
-    public async Task DisposeAsync()
-    {
-        await App.StopAsync();
-        await App.DisposeAsync();
-        await Database.DisposeAsync();
-        try { Directory.Delete(Options.DataDir, true); } catch { }
-    }
+    public Task DisposeAsync() => FixtureServer.End(App, Database, Options);
 
     public IAiGateway Ai => Services.GetRequiredService<IAiGateway>();
 
