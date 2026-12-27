@@ -48,7 +48,8 @@ describe("the brand's mark", () => {
     expect(read("branding", "lockup-fa.svg").toString()).toContain(` d="${WORDMARK_FA}"/>`);
     expect(read("web", "public", "favicon.svg").equals(read("branding", "mark.svg"))).toBe(true);
     const html = read("web", "index.html").toString();
-    expect(html).toContain(`<link rel="icon" type="image/svg+xml" href="/favicon.svg" />`);
+    // at an address the old «R» was never served at: browsers keep a tab icon by its address
+    expect(html).toContain(`<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />`);
     expect(html).toContain(`<link rel="icon" href="/favicon.ico" sizes="32x32" />`);
     // an icon (ICONDIR: reserved 0, type 1) of 16, 32 and 48 px, made by branding/icons.py
     const ico = read("web", "public", "favicon.ico");
