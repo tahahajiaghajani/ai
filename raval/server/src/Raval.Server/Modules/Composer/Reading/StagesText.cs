@@ -316,8 +316,11 @@ internal static partial class StagesText
         text = Sentence().Replace(text, m =>
         {
             var said = IsDone().Replace(m.Groups["s"].Value.Trim(), "", 1).Trim();
+            // («فرایند خرید شامل ثبت درخواست توسط کارمند، تأیید مدیر مستقیم و … است»: after its title)
+            var title = Includes().Match(said);
+            if (title.Success) said = said[title.Length..];
             if (said.Length < 12 || said.Contains(':') || Order().Replace(said, "، ") is not { } list || Listing(list) is not { } all || all.End < list.Length) return m.Value;
-            return (m.Index > 0 && text[m.Index - 1] != '\n' ? "\n" : "") + string.Join('\n', all.Works.Select((x, i) => $"{i + 1}- {x}")) + (m.Index + m.Length < text.Length ? "\n" : "");
+            return (m.Index > 0 && text[m.Index - 1] != '\n' ? "\n" : "") + (title.Success ? title.Groups["h"].Value + ":\n" : "") + string.Join('\n', all.Works.Select((x, i) => $"{i + 1}- {x}")) + (m.Index + m.Length < text.Length ? "\n" : "");
         });
         // («گردش کار مرخصی: ثبت درخواست (کارمند) → تأیید (مدیر مستقیم) → …»)
         text = Flow().Replace(text, m => Forward().Split(m.Groups["f"].Value).Select(x => x.Trim()).Where(x => x.Length > 0).ToList() is { Count: >= 3 } flow && flow.All(x => Work(x) is not null && x.IndexOf(':') < 0)
@@ -376,6 +379,8 @@ internal static partial class StagesText
 
     [GeneratedRegex(@"(?<=^|[.\n]\s*)(?<s>\p{L}[^.\n؟?!]{10,600})(?:\.|(?=\n)|$)")] private static partial Regex Sentence();
     [GeneratedRegex(@"(?<!\s)(?>\s+)(?:انجام\s{1,3}(?:می[\s\u200c]?شود|می[\s\u200c]?گیرد|شود)|صورت\s{1,3}(?:می[\s\u200c]?گیرد|گیرد)|است|می[\s\u200c]?باشد)\s*$")] private static partial Regex IsDone();
+    /// <summary>What opens a list told in a sentence of its own: «فرایند خرید شامل …»، «مراحل کار عبارت است از …».</summary>
+    [GeneratedRegex(@"^(?<h>(?:این\s{1,3})?(?:مراحل|فرایند|فرآیند|روند|روال|گردش[\s\u200c]?کار|جریان[\s\u200c]?کار|چرخه|پروسه)(?:\s{1,3}[^\s:،,؛]+){0,6}?)\s{1,3}(?:شامل|عبارت\s{1,3}است\s{1,3}از|عبارتند\s{1,3}از|عبارت\u200cاند\s{1,3}از)\s{1,3}(?:(?:این|مراحل|مرحله[\s\u200c]?های|زیر)\s{1,3}){0,3}")] private static partial Regex Includes();
     /// <summary>What parts the works of a sentence besides its commas.</summary>
     [GeneratedRegex(@"(?<!\s)(?:\s*[،,؛])?\s+(?:و\s*)?(?:سپس|بعد\s+از\s+آن|پس\s+از\s+آن|در\s+نهایت|نهایتاً|در\s+پایان|بعد)\s+")] private static partial Regex Order();
 

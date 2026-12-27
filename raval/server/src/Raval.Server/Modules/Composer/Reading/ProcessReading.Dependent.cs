@@ -74,12 +74,17 @@ internal sealed partial class ProcessReading
             if (past > from) (only, from) = (new Clause { Index = c.Index, Sentence = c.Sentence, At = [.. c.At.Take(past)] }, past);
         }
         // («گواهی پزشک | فقط برای مرخصی استعلاجی | لازم است»: the thing first, and then its case)
+        // («شماره گذرنامه | در صورت خارجی بودن سفر | لازم است»: a condition of the clause that stands inside it)
         var until = to;
-        for (var k = from + 1; only is null && k < to - 1; k++)
+        for (var k = from + 1; k < to - 1 && until == to && (only is null || only.At is [var inside, ..] && inside > c.At[from] && inside < c.At[to - 1]); k++)
         {
             var start = words[k] is "فقط" or "تنها" or "صرفا" ? k + 1 : k;
-            if (Text.Starts(c.At[start], OnlyFor) == 0) continue;
-            (only, until) = (new Clause { Index = c.Index, Sentence = c.Sentence, At = [.. c.At.Skip(start).Take(to - start)] }, k);
+            if (Text.Starts(c.At[start], OnlyFor) is not (> 0 and var word)) continue;
+            Clause Of(IEnumerable<int> at) => new() { Index = c.Index, Sentence = c.Sentence, At = [.. at] };
+            var its = c.At.Skip(start).Take(to - start).ToList();
+            // («خارجی بودن سفر»: the choice alone is what is compared)
+            var bare = its.Skip(word).Where(i => W(i) is not ("بودن" or "شدن")).ToList();
+            (only, until) = (new[] { Of(its), only, Of(bare), Of(bare.Take(1)) }.FirstOrDefault(x => x is { At.Count: > 0 } && Compared(x, all) is not null) ?? only ?? Of(its), k);
         }
         if (only is null || c.Otherwise || Compared(only, all) is not { } of) return false;
         var thing = c.At.Skip(from).Take(until - from).ToList();

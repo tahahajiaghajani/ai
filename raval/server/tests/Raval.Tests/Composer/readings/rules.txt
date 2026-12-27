@@ -10890,7 +10890,7 @@ workflow مرخصی ساعتی:
 = start:
 = approval their manager
 = task role
-= task as s2
+= task role
 = doubted
 
 ## a list: looked at and approved by nobody named
@@ -10927,7 +10927,7 @@ workflow مرخصی ساعتی:
 = task role
 = approval role مدیر مالی
 = task role
-= task as s4
+= task role
 = doubted
 
 ## a list: «به ترتیب زیر است» with «و» before the last
@@ -10942,9 +10942,9 @@ workflow مرخصی ساعتی:
 = start:
 = approval unit اداره منابع انسانی
 = task role
-= task as s2
-= task as s2
-= task as s2
+= task role
+= task role
+= task role
 = doubted
 
 ## a list: dashes, half of them of nobody
@@ -10956,7 +10956,7 @@ workflow مرخصی ساعتی:
 - اطلاع به مشتری
 = start:
 = task role
-= task as s1
+= task role
 = approval role رئیس شعبه
 = task role
 = notify to initiator
@@ -11055,7 +11055,7 @@ workflow مرخصی ساعتی:
 = task role
 = approval role رئیس شعبه
 = task role
-= task as s3
+= task role
 = doubted
 
 ## a list: a pledge by nobody named
@@ -11066,7 +11066,7 @@ workflow مرخصی ساعتی:
 = start:
 = approval role رئیس شعبه
 = task role
-= task as s2
+= task role
 = doubted
 
 ## a contract closed, a pledge and a choice by nobody named
@@ -11116,7 +11116,7 @@ workflow مرخصی ساعتی:
 ۴- تأیید نهایی
 = start:
 = task role
-= task as s1
+= task role
 = approval role
 = doubted
 
@@ -12223,7 +12223,7 @@ workflow مرخصی ساعتی:
 تحویل: انباردار
 = start: عنوان، مبلغ
 = approval role مدیر مالی
-= task group کارپردازان
+= task group کارپردازان {شماره فاکتور}
 = task role انباردار
 
 ## whose: a list with arrows

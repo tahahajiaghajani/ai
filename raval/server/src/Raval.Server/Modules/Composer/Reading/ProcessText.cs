@@ -764,6 +764,8 @@ internal sealed class ProcessText
         // («در صورت تأمین بودجه | کارمند را …»)
         if (rest.Count > 2 && Word(rest[0]) == "تامین" && Word(rest[1]) is "بودجه" or "اعتبار" or "منابع" or "وجه" or "مالی") cut = 2;
         while (cut < rest.Count && Word(rest[cut]) is "نهایی" or "اولیه" or "شدن" or "بودن" or "نبودن" or "درخواست" or "مدارک" or "ان" or "در" or "نقص") cut++;
+        // («در صورت خارجی بودن سفر | شماره گذرنامه لازم است», where «نوع سفر» is entered: of what it is said)
+        if (cut > 1 && cut < rest.Count && Word(rest[cut - 1]) is "بودن" or "نبودن" && Enumerable.Range(1, rest[0]).Any(i => Word(i) == Word(rest[cut]) && Word(i - 1) is "نوع" or "وضعیت" or "محل" or "گروه")) cut++;
         return cut;
     }
 

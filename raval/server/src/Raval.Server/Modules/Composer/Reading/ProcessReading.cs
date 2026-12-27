@@ -252,6 +252,7 @@ internal sealed partial class ProcessReading
         AskedOnly();
         AfterRefusal();
         JustOver();
+        OneMore();
         EachOfThem();
         Worked(worked);
         HeldToTotals();
@@ -371,6 +372,30 @@ internal sealed partial class ProcessReading
                 if (p.Act == Act.Approve) way.Act = Act.Approve;
             }
             Passages.RemoveAt(i);
+        }
+    }
+
+    private static readonly HashSet<string> Finishes = Lexicon.Set("پرداخت واریز خرید صدور تحویل انتقال حواله اجرا نصب");
+
+    /// <summary>
+    /// «… ۲- تأیید رئیس شعبه ۳- پرداخت توسط اداره مالی. اگر مبلغ وام بیشتر از ۵۰ میلیون تومان بود مدیر امور شعب هم تأیید می‌کند»: one more approval in some cases, told last of all, is given with
+    /// the approvals before it, not once what it is of was paid or handed over; a note says so. What says when itself («بعد از پرداخت»، «سپس») stays where it is.
+    /// </summary>
+    private void OneMore()
+    {
+        for (var i = 2; i < Passages.Count; i++)
+        {
+            if (Passages[i] is not { Act: Act.Approve, When: { } only, Otherwise: false, Asides.Count: 0, Who.Count: > 0, Clauses: [{ Part: 0, HasVerb: true } said, ..] } more || !said.At.Any(k => W(k) is "هم" or "نیز")
+                || Text.Starts(Math.Min(said.At[0], only.At[0]), Lexicon.Leads) > 0 || Refused(only) || Approved(only)) continue;
+            var given = Passages.FindLastIndex(i - 1, q => q.Act == Act.Approve && !q.Conditional);
+            if (given < 0 || given == i - 1) continue;
+            var done = Passages.GetRange(given + 1, i - given - 1);
+            if (done.Any(q => q.Act is not (Act.Work or Act.Notify) || q.Conditional) || done.Find(q => q.Act == Act.Work && q.Clauses.Any(c => Finishes.Contains(VerbNoun(c) ?? ""))) is not { } finish) continue;
+            // (what it is asked by is entered by then)
+            if (Compared(only, [.. Passages.Take(given + 1).SelectMany(q => q.Labels)]) is null) continue;
+            Passages.RemoveAt(i);
+            Passages.Insert(given + 1, more);
+            Remarks.Add($"شرح تأیید «{Core.Persian.PersianText.Clean(more.Who[0].Actor.Text)}» را بعد از «{Pipeline.PlanParser.Short(Text.Raw(finish.Clauses[0].At), 60)}» می‌گوید؛ با تأییدهای پیش از آن گذاشته شد تا پیش از انجام کار گرفته شود. اگر باید بعد از آن باشد، بگویید.");
         }
     }
 
@@ -1278,7 +1303,9 @@ internal sealed partial class ProcessReading
             // («بعد تأیید بشود، بعد شست‌وشو انجام بشود و آخرش هم خود درخواست‌دهنده تحویل کار را تأیید کند»: another approval, of something else)
             var bare = p.Act == Act.Approve && telling.All(Lexicon.Approve.Contains);
             bool Another(Passage q, int i) => bare && (q.Who.All(w => w.Actor.Kind == ActorKinds.Initiator) || i > said + 1 && q.Clauses.Any(c => c.HasVerb && c.At.FindIndex(x => W(x) == "را") is > 0 and var ra && Telling(c.At.Take(ra).Where(x => !q.Who.Any(w => x >= w.From && x <= w.To))).Any(w => w is not ("درخواست" or "پرونده" or "فرم" or "مورد"))));
-            var again = Passages.Where((q, i) => q != p && !Another(q, i) && q is { Person: true, Who.Count: > 0 } && (i == said + 1 && AboutThat(q) || telling.Count(w => q.Words.Any(x => Same(W(x), w))) >= Math.Max(1, telling.Count * 0.6)))
+            // («کارشناس خرید قیمت را استعلام می‌کند … خرید انجام می‌شود»: a word of who does it is no work of theirs)
+            bool Does(Passage q, string w) => q.Words.Any(x => Same(W(x), w) && !q.Who.Any(a => x >= a.From && x <= a.To));
+            var again = Passages.Where((q, i) => q != p && !Another(q, i) && q is { Person: true, Who.Count: > 0 } && (i == said + 1 && AboutThat(q) || telling.Count(w => Does(q, w)) >= Math.Max(1, telling.Count * 0.6)))
                 .OrderBy(q => Math.Abs(Passages.IndexOf(q) - said)).FirstOrDefault();
             if (again is null) continue;
             again.Clauses.InsertRange(0, p.Clauses);
@@ -3440,7 +3467,10 @@ internal sealed partial class ProcessReading
             Passages.RemoveAt(0);
         }
         // «همکارانی که به مأموریت می‌روند باید ارز سفرشان را از بانک بگیرند. … کارمند درخواست ارز را با … ثبت می‌کند»: what it is for, then the start
-        while (Passages.Count > 2 && Passages[0] is { Act: Act.Work, Labels.Count: 0, Conditional: false, Title: null, Due: null, Who: [{ Actor.Kind: ActorKinds.Initiator }] } && Passages[1] is { Act: Act.Work, Conditional: false, Labels.Count: >= 2, Who: [{ Actor.Kind: ActorKinds.Initiator }] })
+        while (Passages.Count > 2 && Passages[0] is { Act: Act.Work, Labels.Count: 0, Conditional: false, Title: null, Due: null, Who: [{ Actor.Kind: ActorKinds.Initiator }] } && Passages[1] is { Act: Act.Work, Conditional: false, Labels.Count: > 0, Who: [{ Actor.Kind: ActorKinds.Initiator }] } fills
+            // («کارمند درخواست را ثبت می‌کند. کارمند مبلغ را وارد می‌کند.»: one thing alone, said right after it; «سپس کارمند فاکتور را پیوست می‌کند» is done after it)
+            && (fills.Labels.Count > 1 || fills.Title is null && fills.Clauses is [{ HasVerb: true, Under: null } enters1] && enters1.Sentence - Passages[0].Clauses[^1].Sentence is 0 or 1 && Text.Starts(enters1.At[0], Lexicon.Leads) == 0 && VerbNoun(enters1) is { } deed1 && Lexicon.Enter.Contains(deed1)
+                && Passages[0].Clauses.Any(c => VerbNoun(c) is "ثبت" or "ارسال" or "تکمیل" or "پر" or "ارایه")))
         {
             foreach (var c in Passages[0].Clauses) Left(c);
             Passages.RemoveAt(0);
