@@ -120,7 +120,7 @@ export function InstancePage() {
       <Row gutter={16}>
         <Col xs={24} lg={16}>
           <Card size="small" title="نمودار" extra={node && <a onClick={() => setNode(null)}>نمایش همه ({nodeNames[node] ?? node})</a>}>
-            <BpmnViewerView xml={d.xml} done={d.completedNodes} active={d.activeNodes} incident={d.incidentNodes} onClick={(eid) => setNode(known.has(eid) ? eid : null)} height={380} />
+            <BpmnViewerView xml={d.xml} tone="status" done={d.completedNodes} active={d.activeNodes} incident={d.incidentNodes} onClick={(eid) => setNode(known.has(eid) ? eid : null)} height={380} />
             <Space size={4} style={{ marginTop: 6, fontSize: 12 }} className="muted">
               <Tag color="blue">در جریان</Tag><Tag color="green">انجام‌شده</Tag><Tag color="red">خطا</Tag> برای دیدن کارهای یک مرحله روی آن بزنید.
             </Space>

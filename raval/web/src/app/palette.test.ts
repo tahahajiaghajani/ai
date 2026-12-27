@@ -55,6 +55,9 @@ const DATA_COLOURS: Record<string, "all" | string[]> = {
   ],
   // the process map's activities and arrows, and the ink readable on the reports' warning amber
   "modules/analytics/charts.ts": ["#5c3d00", "#9aa4b2", "#eef5fd"],
+  // BPMN diagrams' figures: each kind of element in its colours, the quiet tone of a case's diagram, labels' ink, the
+  // shade under steps and the canvas's dots (the designer, the viewers and their tools read the same)
+  "modules/process/bpmn/look.ts": "all",
   // file types as people know them (a PDF red, a sheet green) and folders
   "modules/documents/bits.tsx": ["#d4a017", "#c0392b", "#2b579a", "#217346", "#d24726", "#8e44ad"],
   // the ink a signature is drawn in is part of the signature's picture
