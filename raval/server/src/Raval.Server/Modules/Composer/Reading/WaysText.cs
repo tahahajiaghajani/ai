@@ -514,6 +514,13 @@ internal sealed partial class WaysText : IWayWords
         /// <summary>Somebody named in a part of it.</summary>
         public SaidActor? Named(string name) => Part(name, out var s) ? text._who.All(new Clause { At = [.. Enumerable.Range(s.From, s.To - s.From)] }, labelled: true).FirstOrDefault(a => a.Actor.Kind != ActorKinds.Initiator) : null;
 
+        /// <summary>
+        /// An office of the organisation, not of the country: what «اداره …»، «دفتر …»، «شعبه …» is called is the name of one of its units, or an office every
+        /// organisation has («اداره حقوقی»); «اداره مالیات»، «اداره ثبت»، «دفتر اسناد رسمی» stand outside. A title or another kind of unit is somebody of its own.
+        /// </summary>
+        public bool InHouse(string name) => Word(name) is not ("اداره" or "دفتر" or "شعبه" or "کمیسیون" or "مرکز") || Words(name).Count() == 1
+            || Part(name, out var s) && (text._text.Starts(s.From + 1, Lexicon.Offices, s.To) > 0 || Named(name) is { Guess: false } known && known.From == s.From && known.To == s.To - 1);
+
         private WaysText There => text._of ?? text;
 
         /// <summary>The clauses elsewhere (in the description an instruction is about) where this person does something.</summary>

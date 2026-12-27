@@ -270,10 +270,14 @@ internal static partial class FormsText
         if (Any().IsMatch(p.Said) && Entered(p, names, first)) return;
         if (Given(p.Said, names) is { } given)
         {
-            (p.Name, p.Holds, p.Rest, p.Told) = (given.Name, given.Holds, given.Then, true);
+            // («فرم توسط مدیر واحد خرید تکمیل می‌شود»: what «توسط» opens is who fills it in, no name of the form)
+            var (called, who) = (given.Name, given.Who);
+            if (ComposerText.Words(called) is var words && Array.IndexOf(words, "توسط") is >= 0 and var by && called.IndexOf("توسط", StringComparison.Ordinal) is >= 0 and var from)
+                (called, who) = (called[..from].Trim(), by + 1 < words.Length ? $"{called[(from + "توسط".Length)..].Trim()} {who}" : who);
+            (p.Name, p.Holds, p.Rest, p.Told) = (called, given.Holds, given.Then, true);
             var lead = given.Lead.TrimEnd();
             if (lead.Length > 0) lead = Stage().IsMatch(lead) ? lead + ": " : lead + " ";
-            p.Said = $"{lead}{given.Who} فرم {(given.Own ? "جداگانه " : "")}{(given.Name.Length > 0 ? $"«{given.Name}» " : "")}را پر می‌کند";
+            p.Said = $"{lead}{who} فرم {(given.Own ? "جداگانه " : "")}{(called.Length > 0 ? $"«{called}» " : "")}را پر می‌کند";
             return;
         }
         if (Used().Match(p.Said) is not { Success: true } used || Called(used) is not { } name) return;

@@ -132,6 +132,7 @@ Commit runs in the person's own request.
 ### 2.1 Reading by rules
 
 `ComposerReader.Read` turns the description and the later instructions into a `ReadPlan`. It has no AI and asks nobody.
+The names of the directory are made ready once for the whole reading (`DirectoryNames`: how each is said, and which begin with a word); no reader and no item of a list goes over all of them.
 
 1. **The text is put in order**, each step leaving a text it does not concern as it is:
    - `TodayText`: **how it goes today, told before what is wanted** («الان خودپرداز که خراب می‌شود من زنگ می‌زنم … چیزی که می‌خواهیم این است که متصدی …»، «هر بار به من زنگ می‌زنند. از این به بعد رئیس واحد …»،
@@ -143,12 +144,13 @@ Commit runs in the person's own request.
      چرا» (of every refusal), «یک ماه یا کمتره دیگه شلوغش نکن», «بیشتر از یک ماه که شد …».
    - `AskedText`: **information told as a question or a clause** («بنویسد مشکل چه بود و دستگاه چه ساعتی راه افتاد»، «می‌گوید چند نفرند و شهر محل خدمتش کجاست»، «معلوم می‌کند بینشان رایانه هست یا نه»، «… کم آورده یا
      زیاد»، «کاری که دارند») is the name of what is written down («مشکل، ساعت راه افتادن دستگاه»، «تعداد نفرات»، «وجود رایانه (بله/خیر)»، «وضعیت (کم، زیاد)»، «شرح کار»). What somebody may not have («نام تحویلدار (اگر
-     بداند)»، «عکس را هم اگر داشت بگذارد») may be left empty. What the first form holds, told at the end («فرم اول این‌ها را لازم دارد: …»), is of the first form.
+     بداند)»، «عکس را هم اگر داشت بگذارد») may be left empty. What the first form holds, told at the end («فرم اول این‌ها را لازم دارد: …»), is of the first form. What one case alone asks
+     for is said of the information itself («گواهی پزشک فقط برای مرخصی استعلاجی»، «شماره گذرنامه (در صورت خارجی بودن)») and becomes its `When`.
    - `IfText`: **conditions and times said without their word**, as people type and speak: «ناقص باشه برمی‌گردونه، کامل باشه می‌ره برای مدیر مالی»، «قبول شد، به نگهبانی پیام برود، رد شد، فقط به رئیس واحد»، «هر کدام مخالفت
      کرد …»، «هر جا رد شد …»، «نامه‌ای که ایراد داشته باشد …»، «تیم توسعه که ساخت، …». What is wanted of a process is told in the present, so a verb of the past, or «باشد», in the middle of a sentence with what is done
      after it is a condition. What looks like one and is none says that something is done either way: «نتیجه هر چه بود …»، «چه تأیید شود چه رد …»، «…، حتی اگر رئیس شعبه مخالفت کرده باشد» are «در هر صورت …», after which a
      refusal goes on. **Whoever goes on where something is so and refuses where it is not decides there** («مسئول رفاه واحد خالی داشت شماره‌اش را می‌زند، نداشت ردش می‌کند»): that is their approval, with what they write in it, and no
-     question to whoever asked, who cannot know it; a note says so.
+     question to whoever asked, who cannot know it; a note says so. «مرخصی‌هایی که بیش از ده روز است نیاز به تأیید معاون هم دارد» is a condition too: only those, and besides whoever approved before.
    - `CasesText`: **what is wrong, told case by case with who sees to each** («اگر شبکه قطع باشد واحد ارتباطات رسیدگی می‌کند. اگر قطعه خراب شده باشد پیمانکار تعمیر می‌کند. اگر پول تمام شده باشد …»). Alone each would be a
      question of its own; together they are one choice, «نوع خرابی (قطع بودن شبکه، خراب شدن قطعه، تمام شدن پول)», made by whoever looked at it right before, or where the case begins. So with two kinds of one thing («اگر
      درخواست فوری بود …، اگر عادی بود …»). Only states nobody enters, told in one breath or of something that is wrong: «اگر سفر خارجی باشد …. اگر ویزا لازم باشد …» may both be so, and each is asked where every case
@@ -162,7 +164,10 @@ Commit runs in the person's own request.
      told in a note and never stays among the words of what is entered: an hour of the day («تا ساعت ۱۴» is the end of that day, «تا ظهر روز بعد» a working day), a day of the calendar («تا آخر هفته»، «تا پنجم هر ماه»:
      none), a time before the case begins («حداکثر تا ظهر روز کاری قبل»).
    - `StartText`: the start told after what follows it («مدیر مستقیم تأیید می‌کند … درخواست را خود کارمند ثبت می‌کند»، «ثبت درخواست با کارشناس هر واحد است»، «شروع‌کننده کارمند است») goes before the first
-     sentence that says what is done; read where it stands it would be the last step, and somebody else would begin the case. Whoever asks begins it even where a review is told before. Registered in an office («نامه دادگاه در دبیرخانه ثبت می‌شود با شماره و تاریخ نامه») is begun by that office, and so a fault somebody reports
+     sentence that says what is done; read where it stands it would be the last step, and somebody else would begin the case. Whoever asks begins it even where a review is told before, after somebody else has registered what was approved, and
+     with what they enter between who and the verb («درخواست را کارمند با مقصد و تاریخ ثبت می‌کند»، «این فرایند با ثبت درخواست توسط کارمند … شروع می‌شود»، «ابتدا کارمند …»). What is only decided before («اگر مبلغ … مدیر مالی تأیید می‌کند
+     وگرنه رئیس شعبه»، a list of amounts and who approves each) begins nothing: whoever enters what is compared does. A report the employee writes at the end, where nobody says how it began, stays the end. «ثبت … توسط کارمند با مبلغ و شرح است» gives
+     the first form its fields. Registered in an office («نامه دادگاه در دبیرخانه ثبت می‌شود با شماره و تاریخ نامه») is begun by that office, and so a fault somebody reports
      («سرایدار خرابی ساختمان را گزارش می‌دهد»).
    - `KindsText`: **the kinds of a thing, however they are told**. They are choices of a piece of information — «نوع مرخصی (استحقاقی، استعلاجی، بدون حقوق)» —, and what becomes of each is read after them (`ChoiceText`).
      Three things say what they are, in this order:
@@ -172,23 +177,31 @@ Commit runs in the person's own request.
        نگهبانی …»). At least two are told of, or one and «بقیه را …». This is the way that needs no form of words, and it is why a list of fields or of papers is no list of kinds;
      - nothing but that («کارمند درخواست خرید می‌دهد. خرید جزئی را رئیس واحد و خرید عمده را کمیسیون معاملات تأیید می‌کند»): two cases of the thing that is asked for. What a thing is found to be («موجود بود … ناموجود بود»،
        «مدارک کامل باشد») and when it came are no kinds.
+     Told one to a line after a colon («وام ضروری: رئیس شعبه تأیید می‌کند.»، «۱- عادی: …»، «برای وام مسکن: …»; `KindsText.Lines`), under a heading («انواع وام:»، «سطوح دسترسی:»), after the information they are of or for the thing that is asked
+     for, they are the ways of one decision and no steps in a row; the name of a kind is nobody («مدیر سیستم: مدیر فناوری اطلاعات …»). Offices, stages and remarks before a colon stay what they are. A way that parts again in itself
+     («… مدیر مالی، وگرنه رئیس شعبه») is doubted.
      The choices stand beside the information they are of where it is entered already, by whatever name («نوع وام»، «طبقه‌بندی»، «شدت»، «کاربری ملک»; «سطحش» and «نوع آن» are of what was just spoken of); else whoever starts
      enters them, in a sentence before anything is told of one kind. How much one of them says of itself in the list («وام ضروری تا سقف ۵۰ میلیون») is no part of its name, and a note says where to put it.
      Kinds told one by one («یکی تازه می‌خواهد اجاره کند، یکی کلیدش را گم کرده، یکی هم وارث صاحب صندوق است») are named by what each is («اجاره»، «گم کردن کلید»، …), and «اولی»، «دومی»، «نوع سوم» are said by those names. People are kinds
      of people («نوع متقاضی») only where what is told later goes by them. **What one kind alone must bring** («از دومی تعهدنامه می‌گیریم، رئیس شعبه …»، «استعلاجی گواهی پزشک می‌خواهد»، «و برای شرکت‌ها تصویر آگهی تغییرات») is asked of
      whoever begins, in that case; two kinds that need the same thing share its condition («[نوع مشتری] = گم کردن کلید یا وارث»), and what somebody else enters by the same name in another case is a field of its own.
    - `Bands`: kinds that are only amounts («خریدها سه دسته‌اند: کوچک (زیر ۵۰۰ میلیون)، متوسط (…) و بزرگ (…)»، «تا ۲۰۰ میلیون خرد است و بالاتر از آن کلان») are asked of nobody: what is told of «خرید کوچک» is said of its amount.
+     So with the thing between the amount and the kind («تا ۵۰ میلیون خرید جزئی است و بالاتر از آن عمده»), the kind first («خرید جزئی یعنی تا …»), each in a sentence of its own, or with «اگر». «وام ضروری تا ۵۰ میلیون است و وام مسکن تا ۵۰۰ میلیون»
+     says how much each may be, and those are chosen. What is compared is the information entered whose unit fits («تا ۳ روز»: «مدت سفر»، not «تعداد همراهان»), of several the one of that thing or the whole («مبلغ کل»); where none or more than
+     one is left the sentence stays as it is and the reading is not sure. An amount of money nobody enters is «مبلغ», asked at the start with a note.
      «اگر مبلغ ۲۰۰ تا ۵۰۰ میلیون باشد» is «بین ۲۰۰ تا ۵۰۰».
    - `Moments`: **a time that is a day the case knows** — «تا تاریخ بازگشت»، «سه روز قبل از تاریخ سفر»، «در تاریخ شروع دسترسی را باز می‌کند»، «تا آن تاریخ»، «باید همان روز بررسی کند» — where that
      day stands among what somebody enters. Every pass of the reading knows how long somebody has, so such a time is written over as a length nobody says («۸۷۰۱ روز»), read as any other, and stands in
      the plan as the day it is (`PlanMoment`: «[تاریخ سفر] - P3D»، «[امروز]»: the day the step is given); every word the person sees has what they wrote. A sentence that only says how early
      something is asked for («مرخصی باید حداقل سه روز قبل از تاریخ شروع درخواست شود»، «… ۴۸ ساعت قبل از …») is no step but a rule of that day on the form (`PlanField.Check`: `>= [امروز] + P3D`).
+     The day may be called by what it is the day of, said whole («تا شروع مرخصی» of «تاریخ شروع مرخصی»، «تا پایان مأموریت»), and may be entered earlier in the same sentence. «مهلتش تا دو روز قبل از
+     تاریخ شروع است» is the deadline of the step it is said of.
    - `WhoseText`: **whose each step is**, told apart from what is done there: «مسئول تأیید، مدیر مالی است»، «تأیید را به مدیر مالی بسپار و خرید را به کارپردازان»، «مرحله دوم به عهدهٔ … است
      که …»، «برای مرحله تأیید … را بگذار»، «کاری برای … ساخته شود تا …»، «به کارتابل … برود و او …»; the blocks and lines of a stage («انجام‌دهنده: …»، «عملیات: …»، «ثبت درخواست، مسئول: کارمند،
      فرم: …»، «مرحله «ثبت سفارش»: نقش فروشنده، …»)، arrows («تأیید → مدیر مالی»)، notes of somebody and what they do and enter («کارشناس امنیت: ارزیابی ریسک (کم، متوسط، زیاد)، نظر»)، stages
      counted first and given to people by their number after it («چهار مرحله دارد: … . مسئول مرحله اول کارمند، …»)، and roles told of before anything is done («سه نقش داریم: …»). Each becomes
      what that somebody does («مدیر مالی تأیید می‌کند»), said where the step is told: at the stage of the list, at the sentence that tells the work without a doer, else where it stood.
-     Works given to several people one after another are each their own, though it is said once that they are («بررسی مدارک با کارشناس حقوقی است، صدور قرارداد با مسئول قراردادها و پرداخت با صندوق»).
+     Works given to several people one after another are each their own, though it is said once that they are («مسئول مرحله اول کارمند، مرحله دوم مسئول تدارکات و … است»، «بررسی مدارک با کارشناس حقوقی است، صدور قرارداد با مسئول قراردادها و پرداخت با صندوق»).
      Somebody found for a work («یک نفر را برای بازدید تعیین کند. آن شخص …») is «مسئول بازدید», a person who is picked there and does what is said of «آن شخص». A condition said without «اگر» gets
      one («بودجه بالای ۲۰۰ میلیون تومان باید مدیر مالی هم تأیید کند»، «اختلاف نظر اگر بود …»، «هر شعبه‌ای خرابی داشت …»).
      Stages may be counted from the second or the third on, the request standing for the first («رئیس شعبه در فرم اول … . فرم دوم مخصوص اداره پشتیبانی است: …»، «مرحله چهارم هم مال واحد … است که …»),
@@ -207,7 +220,12 @@ Commit runs in the person's own request.
    - `StagesText`: a process told as a list of works without verbs («۱- ثبت درخواست ۲- تأیید مدیر ۳- صدور کارت»، «مراحل: ثبت درخواست توسط کارمند، تأیید مدیر مستقیم، …»،
      «ثبت درخواست (کارمند) ← تأیید (مدیر) ← …»، «تأیید: مدیر مستقیم»، stages counted in one paragraph). Each stage goes on a line of its own and is said of whoever it names
      («توسط»، in brackets, after the work, «ثبت در دبیرخانه»); one that names nobody is said as something done («کارت صادر می‌شود»), so that it is a step somebody is asked
-     for and never lost. Only a whole list of works is one: lines with details under them, of several kinds of mark or under somebody's name are read as they stand. Where a text
+     for and never lost — called, and quoted in a doubt, by the list's own words («تحویل کارت به مشتری»), not by that sentence. Only a whole list of works is one: lines with details under them, of
+     several kinds of mark or under somebody's name are read as they stand. A list on one line begins after its title («فرایند پرداخت خسارت: ۱- …») and **ends with the last stage's own sentence**: what is
+     said after it is said of the whole, never of that stage. Semicolons part it as commas do. What is said of somebody after the list is of the stage that is theirs: what whoever asks enters is entered
+     with the request («… ← پرداخت (اداره مالی). کارمند مبلغ و علت را وارد می‌کند.»), «مدیر مستقیم ظرف دو روز تأیید می‌کند» is how long that approval may take; what comes «در پایان» stays last.
+     Three stages or more told one after another without a verb («کارمند درخواست را ثبت می‌کند؛ تأیید مدیر مستقیم؛ استعلام قیمت؛ خرید.») are a list too, and so is a sentence that only says what
+     the whole consists of («فرایند خرید شامل ثبت درخواست توسط کارمند، تأیید مدیر مستقیم و … است»). One thing alone in brackets after a work is what is written there («پرداخت: اداره مالی (شماره سند)»). Where a text
      gives only the hands a case goes through («کارمند → مدیر مستقیم → کارگزینی»), whoever heads others approves, the rest see to it, and a note says that this was assumed.
      So with the hands told in one breath («متصدی باجه شروع می‌کند، بعد کارشناس اعتبارات و بعد رئیس شعبه»).
    - `PlainText`: letters written the same way; a title over the text becomes the process's name; what a writer takes back («نه ببخشید»), asks
@@ -234,7 +252,8 @@ Commit runs in the person's own request.
      مدیرعامل هم لازم دارد»، «وام مسکن باید سه استعلام قیمت داشته باشد»، «سفر خارجی فقط با تأیید مدیرعامل ممکن است»), and the others by how many they are («بقیه»، «دو نوع دیگر»). Whoever is named by a choice does it in that case
      («بسته به نوع پیشنهاد، کارشناس فنی یا کارشناس مالی آن را ارزیابی می‌کند»). «هم» in a case is besides whoever approved before it. It is read before `WaysText` and once more after it, since what a way writes over may be a case.
    - `LadderText`: whose approval how much needs («تا ۵۰ میلیون … رئیس شعبه، تا ۲۰۰ میلیون … مدیر مالی و بالاتر از آن …»), in one
-     sentence or as a list, becomes one whole sentence per rung. Lengths of time are compared in days.
+     sentence or as a list, becomes one whole sentence per rung. Lengths of time are compared in days. «خرید کمتر از ۱۰ میلیون نیازی به تأیید رئیس واحد ندارد» is no rung: it takes that approval away below the amount, and without a name
+     every approval told before it; where nobody of that name approves, it is doubted.
    - `SpokenText`: a wish in speech («می‌خوام خودم بنویسم …، بعد مدیرم تأیید کنه»).
    - `NotesText`: tables, arrows, «کارمند: …» lines, headings with keys.
 2. **Words, sentences, clauses** (`ProcessText`): Persian ends a clause with its verb. Each clause is a statement, a condition
@@ -271,8 +290,13 @@ Commit runs in the person's own request.
    - **Messages while a step waits** (`ProcessReading.Reminders`) are no steps: before its deadline («یک روز قبل از پایان مهلت»)، so long after it was given («بعد از ۲ روز»)، again and again («تا وقتی
      تأیید نکرده هر روز»). Of several things that come of one step's being late the last is its escalation, and what somebody is only told besides is a reminder; a second one that takes the step away
      or ends the case is a doubt. «هر مرحله» and «همهٔ مراحل» say it of every step with a deadline, «هر کدام» of those whose deadlines were told right before, a name («فقط در مورد اداره حقوقی») of theirs.
+     «یک روز بعد از پایان مهلت» and «اگر دو روز دیگر هم تأیید نکرد» count from the end of the deadline; «واحد مربوط»، «کارشناس مربوطه» is whoever has the step, unless the case names such a unit.
    - «مدیرش»، «مدیر مستقیم او»، «مافوقش» told of a step that is late are the manager of **whoever has the step**; «مدیر مستقیم» with nothing beside it stays the requester's, as everywhere.
-   - The first thing whoever starts does («قرارداد را ثبت می‌کند»، «شکایت می‌کند»، «کالا را سفارش می‌دهد») is the start itself, and what it is done on is asked on its form.
+   - The first thing whoever starts does («قرارداد را ثبت می‌کند»، «شکایت می‌کند»، «کالا را سفارش می‌دهد») is the start itself, and what it is done on is asked on its form. So is what they enter in the
+     sentence right after it («کارمند درخواست را ثبت می‌کند. کارمند مبلغ را وارد می‌کند.»).
+   - **One more approval in some cases, told last of all** («… ۳- پرداخت توسط اداره مالی. اگر مبلغ بیشتر از ۵۰ میلیون تومان بود مدیر امور شعب هم تأیید می‌کند»), stands with the approvals before it and not after the
+     money has gone (`OneMore`); a note says so. What says when itself («بعد از پرداخت»، «سپس») stays where it is told.
+   - An exemption («خرید زیر ۱۰۰ میلیون تومان نیاز به تأیید مدیر مالی ندارد») frees the approval it names, told before it or after.
    - «معاون شعب» looks after the branches and «معاون شعبه» after one: a letter apart and somebody else. A title's first word alone («دبیر») is the one the text named in full before.
    - People among what is entered are people («نام همکار جایگزین را مشخص می‌کند» picks one, who then does what is said of «همکار جایگزین»). «تیک بزند که انجام شد» is a yes/no of that work, «امتیاز
      از ۱۰۰» a mark of 0 to 100, «شیفت (صبح، عصر، شب)» a choice, «فایلش را بارگذاری می‌کند» the file of what was just drawn up.
@@ -320,14 +344,16 @@ Commit runs in the person's own request.
    - What is made only under a condition is approved only under it («اگر میانگین کمتر از ۳ شد … برنامه اصلاحی می‌فرستد. مدیر بازرسی برنامه را تأیید می‌کند»).
    - What somebody outside the system answers («کارشناس با مشتری تماس می‌گیرد. اگر مشتری تأیید کرد …») is a yes/no of whoever asked them.
    - «مطالب مربوط به نرخ سود را باید اداره حقوقی هم تأیید کند» is of some cases only: whether this is one is asked.
-   - What a refusal leads to ends the case, also after several approvals in a row: each has it, and what «در صورت تأیید …» says is simply what comes next.
+   - What a refusal leads to ends the case, also after several approvals in a row: each has it, and what «در صورت تأیید …» says is simply what comes next. A review beside them («کارشناس سوابق را بررسی
+     می‌کند») is work and refuses nothing, unless the refusal is told right after it.
    - Whoever something is sent to and does nothing later is told. A refused case sent to somebody who had it before goes back to their step
      (`RejectTo`), also by the work alone («برگردد به همان بررسی فنی»).
    - What stands between «اگر … بود» and the «اگر … نبود» said after it is of the first; the person is told so.
 4. **The plan** (`ReadingPlanner`, `ReadingForms`, `KnownForms`): steps, decisions and parallel work, names, forms and fields.
    - The process's name is what the text calls it: a title, how the person asks for it («ورکفلوی خرید تجهیزات می‌خواهم که …»، «ارزیابی تأمین‌کنندگان را می‌خواهیم مکانیزه
      کنیم»), or what stands before its list («مراحل درخواست وام: …»), without the words for a list or a flow (`ProcessName`).
-   - A text of works nobody is named for gives its steps when it is a list of stages, or each is a clear sentence; whoever does them is asked, one question for each.
+   - A text of works nobody is named for gives its steps when it is a list of stages, or each is a clear sentence; whoever does them is asked, one question for each stage of a list (in prose, for works
+     told one after another once).
    - Whoever tells a need first («مدیر واحد نیاز به نیرو را اعلام می‌کند») starts the process.
    - A decision goes one way only. Conditions that can hold together («بیشتر از ۱۰ روز … هم»، «بیشتر از ۲۰ روز … هم») are steps
      with conditions of their own; `ConditionRanges` tells which. A model's decision asks the narrower limit first. Two amounts that only meet («تا ۲۰۰ میلیون» and «بین ۲۰۰ تا ۵۰۰ میلیون») are two ways of
@@ -370,6 +396,9 @@ time per match (`ReadingTime.PatternMs`) and a reading one of its own (`ReadingT
 goes on without it, and the person is told that a part of the text was not read and how to write it (`ReadingTime.Note`; the reading is
 then not `Sure`, so a model reads it too where there is one). The steps left are logged, never the text; nothing is thrown at the person.
 
+Where nothing is read for the start, its form asks for «شرح درخواست» and a note says why. That the text does not say what is entered is said only where it does not: what whoever starts enters
+at a later step of theirs is named with that step, and so is a start that names something («… با …») no field was read from.
+
 **Holding a model to the text** (`ComposerReader.Hold`, `TextEvidence`): from a model's plan everything the text does not say is taken
 out — a deadline, an amount, a notice, a person nobody named — and the plan is scored by the share of the text it holds.
 
@@ -411,6 +440,7 @@ in another.
   - `When` («[نوع مرخصی] = استعلاجی»، «[مبلغ] > ۵۰ میلیون تومان»; several values with «یا», several comparisons with «و») becomes the field's `visibleIf`: it is shown, and
     required if it is, only then. It compares as the conditions of §3.5 do, over what the same form holds and is known when the field is entered; one that is not (no such field,
     no such choice, entered later) is a warning that says so, and the field is always shown and may be left empty. A field may be compared with another («[مبلغ نهایی] > [مبلغ]»).
+    A form that is reused cannot take it (below).
   - `Formula` («[تعداد] * [قیمت واحد]», labels in brackets with `+ - * /`; from one date to another «[تاریخ پایان] - [تاریخ شروع] + 1» counts days,
     from one time of the day to another «[ساعت پایان] - [ساعت شروع]» hours, over midnight too)
     becomes the field's `calc`, read-only wherever it is shown: nobody enters it, it is known where the last of its parts is entered (§3.2) and
@@ -424,9 +454,13 @@ in another.
     form's formulas name all of a column together, «[اقلام › مبلغ ردیف]», which is their sum (`sumOf`). A required table has a row at least, its columns of money are added up
     under it (not the price of one), and it is as sensitive as any of its columns. No condition compares a table: its total is a number of the form.
   - A model that writes the forms anew keeps the settings the text says (`PlanParser.KeepSettings`), over the labels it used, and the text's tables: what it wrote as a line is a
-    table again, one it left out is put back, and the columns it asked for one by one beside it go.
+    table again, one it left out is put back, and the columns it asked for one by one beside it go. A `When` of its own hides the field from everybody else, so it stands only where
+    the text said none and a sentence that names the field says that case («اگر …»، «برای …» with the same choice or amount); otherwise the text's own is taken, or none, with a note.
+  - A field of money is in rials, beside its box and in words. An amount in another money («مبلغ ارزی»، «قیمت به دلار»، a help that says «به یورو») is a number that says of what, also
+    where a model calls it `currency`, and is never taken for the organisation's «مبلغ» in rials: neither its known field nor that of a form to reuse.
 - **Lookups.** A `lookup` field is made only when the plan names a list (`Lookup`) that matches exactly one published
-  list in the snapshot. Otherwise the field is a `select` with the plan's options, and the preview gets an info note.
+  list in the snapshot. Otherwise the field is a `select` with the plan's options, and the preview gets an info note. A field the text gives the choices of, or goes by («وام ضروری … وام مسکن …»), is never
+  taken from the organisation's fields of type `lookup`: a condition knows of such a field only whether it was filled in.
 - **Required.** `required: true` at the form level only for fields the initiator enters at the start. Fields entered
   later are required through that step's field state `required`.
 - **Reusing an existing form.** A form whose `Existing` names a published form the person may browse is reused
@@ -434,6 +468,9 @@ in another.
   plan fields are missing from it, a required question `form:<ref>` offers:
   - `reuse:<key>`: use it without them, and those fields' steps lose them;
   - `new`: a new form, which copies the existing form's fields and adds the missing ones.
+
+  A field asked only in one case (`When`) that the form asks of everybody is optional there, with a warning, and the same question, not required, offers a new form with that condition; where
+  the form requires it of everybody, the new form is made. A form with a condition of its own for the field keeps to it, and that is told.
 - **Lint.** Every new form's schema passes `FormLinter.Lint` without errors. Lint warnings become warnings.
 
 ### 3.2 Field states per step
@@ -457,7 +494,7 @@ and, when it cannot decide, a question `actor:<stepId>`.
 | group | `{rule: "candidates", principals: [{type: "group", id, name}]}` (`pick` roundRobin/leastLoaded → that rule over the group) |
 | role «رئیس شعبه» | the role's holders sit in **several units** → `{rule: "initiatorRole", roleId, roleName}` (the nearest holder above the initiator); `Unit` names a kind → `{rule: "roleInUnit", unitFrom: "initiator", unitKind, roleId}`; `Unit` names a unit → `{rule: "roleInUnit", unitFrom: "fixed", unitId, unitName, roleId}`; holders in **one unit** only → `{rule: "candidates", principals: [{type: "role", id, unitId}]}`; no holder → the initiatorRole rule and a warning «کسی این سمت را ندارد» |
 | unit «واحد حقوقی» | `{rule: "candidates", principals: [{type: "org_unit", id, name}]}` |
-| unitManager | named unit → `{rule: "unitManager", unitFrom: "fixed", unitId, unitName}`; a kind → `{rule: "unitManager", unitFrom: "initiator", unitKind}`; else the initiator's unit |
+| unitManager | named unit → `{rule: "unitManager", unitFrom: "fixed", unitId, unitName}`; a kind → `{rule: "unitManager", unitFrom: "initiator", unitKind}`; else the initiator's unit. Of the last two, units with people whose head is nobody are named in a warning (below) |
 | initiatorManager with `Of` («مدیر مستقیم کارمند» of a case about somebody else) | `{rule: "personManager", variable: <field key>, skipSubject: true, subjectVariable: <field key>}`: the manager of whoever was chosen in the case, never that person |
 | role or unitManager with `Of` («رئیس همان شعبه») | as a unit that is the label of a unit field (below) |
 | initiator / initiatorManager / managerChain(levels 1–5) / previousManager | `initiator` / `initiatorManager` / `managerChain` + levels / `previousAssigneeManager` |
@@ -489,14 +526,22 @@ people on as the installer configures it, and reads fewer whole), the nearest tw
 the organisation has: no lookup is a pattern that every person must be read for — a word of two letters (the «به» of «به‌روزی») gives the
 trigram index nothing to look up, and is a part of many names.
 
-An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>` or `initiator` (and the like) to `actor:<stepId>` wins.
+An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>`, `unitManager[:<unit id or kind>]` or `initiator` (and the like) to `actor:<stepId>` wins.
 Its id is checked to exist and to be visible.
 
 A name the directory does not settle is asked about **once**: «واحد آموزش» of three steps is one question (`actor:<the first of them>`), and its answer is for
 every step that names the same («همان …»، somebody's manager and what depends on the step are not such names).
 
-«مدیر بخش»، «رئیس اداره»، «سرپرست واحد» where no job of the organisation is called so is whoever heads the requester's own unit (of that kind, where the word names one), and a note
-says that it was taken so.
+«مدیر بخش»، «سرپرست واحد» where no job of the organisation is called so is whoever heads the requester's own unit, and a note says that it was taken so. «رئیس اداره»، whose word names a kind
+of unit, is the head of the nearest unit of that kind only where everybody works in one; where some do not (a branch is in no «اداره») it is asked, with the head of their own unit and the
+head of that kind among the options, and says who is left out. Without the directory it is always asked.
+
+The head of the requester's own unit may be nobody: the units with people in them that have no head (or none of that kind at or above them) are named in one warning (`no_head`), a few by name
+and the rest by their number, at the first step that is theirs — their people's requests stop there. The units are gone through once for each such head of a compile (its own unit's, or a kind's), however many steps name it, and only for whoever may
+browse the directory.
+
+A task (not an approval, which the four-eyes rule already gives to somebody else) of the head of the requester's own unit gets `skipSubject: true`: when whoever asks is that head, it is the
+head's above them. The engine then takes the step to be about whoever asks and tells them nothing of its being late, so where the text says they are told, it is left out.
 
 `Display` is Persian, for example «سمت رئیس شعبه (نزدیک‌ترین واحد بالای متقاضی)», «گروه کارشناسان حقوقی»,
 «احمد احمدی (کارشناس اعتبارات)».
@@ -510,8 +555,8 @@ and the layout is automatic.
 | task | `userTask`; config `assignment`, `form`, `fieldStates`, `defaultFieldState`, `due` |
 | approval | `userTask` with `approval: true`, then gateway «نتیجه؟»: `tasks.<node>.outcome == "approve"` goes on; reject follows `OnReject` |
 | notify | `serviceTask` with the engine's notification connector (`EngineRun.Services.cs`, `type: "notification"`); recipients the connector cannot express → the closest supported + a warning |
-| wait | timer intermediate event: an ISO duration by the clock, or the day itself where it is one the case knows (an expression over the field; «اگر تا تاریخ بازگشت برنگشت» waits till that day is over) |
-| decision | exclusive split with each branch's compiled condition, the branches, an exclusive merge. The `Otherwise` branch is `default`. Without one, the last is only when the conditions leave no case out (`ConditionRanges.Gaps`); else a case none of them holds for goes past the decision, and the person is told which («بین ۵۰ و ۱۰۰ میلیون») |
+| wait | timer intermediate event: an ISO duration by the clock (by the organisation's working time where the text counts in it, «۱۰ روز کاری صبر می‌کنیم»: `WaitWorking` → `businessTime`), or the day itself where it is one the case knows (an expression over the field; «اگر تا تاریخ بازگشت برنگشت» waits till that day is over) |
+| decision | exclusive split with each branch's compiled condition, the branches, an exclusive merge. The `Otherwise` branch is `default`. Without one, the last is only when the conditions leave no case out (`ConditionRanges.Gaps`); else a case none of them holds for goes past the decision, and the person is told which («بین ۵۰ و ۱۰۰ میلیون»، a kind nobody is named for: «ساختمانی») |
 | parallel | parallel split, the branches, parallel join |
 | operation | `record` → `serviceTask` `formRecord` into the named form (by key, fields mapped by key); `decision` → `businessRuleTask` with the named decision table's key; `inquiry` → a user task «انجام دستی: …» assigned to the step's actor + a warning (connections need a URL and a mapping the designer sets) |
 | end | an end event on its branch |
@@ -534,13 +579,18 @@ What a rejection does (`OnReject`):
 Deadlines, reminders and escalation:
 - `Due` → `due: {duration, businessTime: true}`; twenty-four hours or more are working days («۴۸ ساعت» is two of them, not six days of eight hours), and a note says so. A day the case knows
   (`PlanMoment`) → `due: {expression}` over its field: the end of that day, `[امروز]` the end of the day the step is given. Where the field may be left empty there is no deadline while it is (and a wait
-  is over at once); a field that is no date, or that nobody enters before the step, gives none, and a warning says so (`CompileRun.Moments`);
+  is over at once); a field that is no date, or that nobody enters before the step, gives none, and a warning says so (`CompileRun.Moments`). «تاریخ و ساعت حرکت» of a form that asks «تاریخ حرکت» and
+  «ساعت حرکت» apart is that hour of that day (the whole day where no hour was entered); more than ten years before or after a day is `bad_duration`;
 - escalation → the engine's escalations (see `sla.tsx` and the SLA job): `notify` and `reassign` with whom (nobody named: the manager of whoever is late). `end` and `continue` are the diagram's: a
-  boundary timer «پایان مهلت» on the step, to an end «مهلت گذشت» or on past the step;
+  boundary timer «پایان مهلت» on the step, to an end «مهلت گذشت» or on past the step. It comes when the deadline does, also one that is as many days as were entered. An approval that goes on so is a yes
+  («تأیید شده تلقی شود»): where a condition of the plan asks how it came out, the timer passes a script task first that writes what a given approval leaves in `tasks`. So does one that ends so
+  («خودکار رد شود») where the plan says what a refusal leads to (`OnReject` `continue`): silence is a no and goes that way;
+- a length of time of more than a million days (`IsoDuration.MaxDays`) is no duration but a slip (`bad_duration`), and so is a reminder's of more than ten years;
 - `Reminders` → what the engine has for each (`CompileRun.Reminders`): so long before the deadline to whoever has the step is its own warning (`warnBefore`); anything else to them, once or again and
   again until it is done (a hundred times at most), is `reminders`; to somebody else, an escalation level that only tells (where it names nobody, the manager of whoever has the step: a level without `to` and
-  with `queueManager`, so that of a step nobody has taken yet it is the manager its people share, not the requester's). One that would come before the step is given comes as it is given, with a
-  warning, and a second one before the same deadline is counted from the step's beginning;
+  with `queueManager`, so that of a step nobody has taken yet it is the manager its people share, and the requester's only where they share none, as `Late` says). One that would come before the step is
+  given comes as it is given, with a warning, and a second one before the same deadline is counted from the step's beginning. One that would come after its step is closed by itself (`end`, `continue`)
+  could never go, for the task is taken back by then: it is left out, with a warning;
 - `CaseDue` → the process config's `due`, a day of the start form too.
 
 `ComposedStep.Late` holds what comes of a step's deadline in words («۱ روز پیش از پایان مهلت: یادآوری به انجام‌دهنده»), for the page and the review.
@@ -562,6 +612,10 @@ Node ids are `Activity_<stepId>`, `Gateway_…` and so on. Approval outcome cond
 A value in brackets is another field («مبلغ درخواستی بیشتر از سقف مجاز»: `"value": "[سقف مجاز]"`; a model may name it without them). Only things of one kind are compared — money with money, a date
 with a date, a number with a number —, by `> >= < <= == !=`; the two are both known where the condition is asked, or the expression says what holds when one is not.
 
+What is asked about must be known by then. A field that neither the start nor any step before enters («بیش از ۱۰ میلیون با مدیر مالی …» told before who writes the amount down) would send every
+case one way without a word, so the required question `entered:<label>` asks who enters it before — whoever starts (`start`) or a step before it (`step:<stepId>`) — and they do; whoever enters it later
+may still change it. What a formula works out, or a step's own form holds, cannot be asked for sooner by itself: a warning says so.
+
 `All` and `Any` give `&&` and `||`. Every expression passes `ExpressionEngine.SyntaxError`.
 
 Each of these becomes an error with a repairable code, never a dropped condition:
@@ -576,7 +630,8 @@ The XML runs through `Linter.Run` with a reference checker. That checker:
 - answers form fields for the composition's own forms from their schemas;
 - answers everything else from the workspace's references (`ProcessDefinitions.ReferencesIn`).
 
-Linter errors become `error` issues (code `lint:<code>`), and warnings stay warnings. Steps nobody gave a deadline for (`no_due`) are one note that names them, not a warning each.
+Linter errors become `error` issues (code `lint:<code>`), and warnings stay warnings. Steps nobody gave a deadline for (`no_due`) are one note that names them, not a warning each; the correction a
+refusal sends back to whoever asked is none of them. What is only a note is told once, however many steps it is about.
 
 The `Composition` is the preview: name, summary, suggested key, the XML, steps, forms, issues, questions, similar
 processes and reuse counts. It holds everything commit needs.
@@ -610,7 +665,7 @@ The reading may also say `"or": [ACTOR]` in an actor (others who may do it inste
 are not asked for them, and a plan a model revises keeps them for the steps it leaves as they were (`PlanParser.Keep`).
 
 A `due`, a `wait`, an escalation's `after` and `caseDue` may be a day the case knows instead of a length of time: «[تاریخ سفر]»، «[تاریخ سفر] - P3D»، «[امروز]» (`PlanParser.When` takes «[تاریخ سفر] – ۳ روز»
-too). An escalation's `action` may also be `end` or `continue`. The reading's `reminders` (`{at, every, to, manager}`, `at` since the step was given or «[مهلت] - P1D») are not asked of the agents, who
+too). `waitWorking` beside a `wait` is the reading's, taken from the text whoever wrote the plan. An escalation's `action` may also be `end` or `continue`. The reading's `reminders` (`{at, every, to, manager}`, `at` since the step was given or «[مهلت] - P1D») are not asked of the agents, who
 see them only in words, and `Keep` keeps them.
 
 Conditions are one level deep (`all`/`any` hold plain conditions). A `value` in brackets («[سقف مجاز]») names other information of the case.
@@ -825,6 +880,10 @@ should look at step by step. Silent losses found on the way were worse than what
 («گواهی و تعهدنامه را ثبت می‌کند» left none), and a limit in euros held against an amount in rials.
 
 The examples of the kinds in §2.1 were then tried as they stand there: three of the first sixteen were read wrong, one of them without a word, and are cases of `rules.txt` now.
+
+**Two reviews of the code** wrote 107 more, short and ordinary most of them, that the rules read wrong or in part: what is said after a list, kinds told one to a line, a deadline told steps later, a start told
+last, an exemption after a ladder. Three were right before the rules were changed for them. Of sixteen everyday descriptions typed after that, seven were wrong or in doubt at first (one thing alone in brackets, a
+wait said after its verb, an exemption told before everything). All of them are cases now, and `MadeProcessTests` plays the ones that decide who gets the work.
 
 So the number to expect of a new text has stayed at about two thirds to three quarters of its steps for the rules alone; what the rounds change is what happens with the rest: it is
 doubted, asked or told, and less of it is sure and wrong.

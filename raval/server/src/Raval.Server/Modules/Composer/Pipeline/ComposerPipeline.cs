@@ -12,9 +12,11 @@ using Raval.Core.Settings;
 using Raval.Modules.Ai;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Composer.Catalog;
+using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Reading;
 using Raval.Modules.Composer.Store;
+using Raval.Modules.Forms.Model;
 using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Composer.Pipeline;
@@ -54,10 +56,23 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     public const string ReviewFailed = "بازبینی نهایی هوش مصنوعی انجام نشد.";
     public const string StepsTooLong = "فهرست مراحل برای یک پرسش از هوش مصنوعی بلند بود؛ فرم‌ها از جمله‌های شرح ساخته شدند.";
 
-    public const string NoStartNote = "شرح نمی‌گوید در آغاز چه اطلاعاتی وارد می‌شود؛ «شرح درخواست» گذاشته شد. اگر فیلدهای دیگری لازم است، آن‌ها را بگویید.";
+    private const string NothingAtStart = "شرح نمی‌گوید در آغاز چه اطلاعاتی وارد می‌شود", SubjectPut = "«شرح درخواست» گذاشته شد. اگر فیلدهای دیگری لازم است، آن‌ها را بگویید.";
+    public const string NoStartNote = NothingAtStart + "؛ " + SubjectPut;
 
-    private static string Suggested(IEnumerable<string> labels) =>
-        $"شرح نمی‌گوید در آغاز چه اطلاعاتی وارد می‌شود؛ این فیلدها پیشنهاد هوش مصنوعی‌اند: {string.Join("، ", labels)}. هر کدام را نمی‌خواهید بگویید تا برداشته شود.";
+    private static string Suggested(string why, IEnumerable<string> labels) =>
+        $"{why}؛ این فیلدها پیشنهاد هوش مصنوعی‌اند: {string.Join("، ", labels)}. هر کدام را نمی‌خواهید بگویید تا برداشته شود.";
+
+    /// <summary>
+    /// Why nothing is asked at the start. The text is not silent where it has whoever starts enter something at a step of theirs that comes later, nor where the start names something no field
+    /// was read from («ثبت درخواست توسط کارمند با … است»): then that is what is told.
+    /// </summary>
+    private static string BareStart(ComposerPlan plan, string? said)
+    {
+        foreach (var step in PlanParser.Flatten(plan.Steps).Where(x => x.Actor?.Kind == ActorKinds.Initiator))
+            if (step.Fills.Where(f => PlanParser.FindField(plan, f) is { } field && !FieldTypes.Boolean.Contains(field.Type)).ToList() is { Count: > 0 } later)
+                return $"شرح در آغاز اطلاعاتی نمی‌خواهد و {CompileText.Quoted(later)} را آغازکننده بعدتر، در «{step.Name}»، وارد می‌کند (اگر همان آغاز لازم است، بگویید: «{later[0]} را به فرم آغاز اضافه کن»)";
+        return said is not null && ComposerText.ContainsWords(said, "با") ? $"از «{PlanParser.Short(said, 160)}» فیلدی برای آغاز خوانده نشد" : NothingAtStart;
+    }
     private static string NotInPlan(IEnumerable<string> sentences) =>
         $"این بخش از شرح در فرایند نیامده است؛ اگر کاری در آن هست، جداگانه و کوتاه بگویید: {string.Join("، ", sentences.Select(x => "«" + x + "»"))}";
     private static string Uncertain(IReadOnlyCollection<string> words) =>
@@ -338,7 +353,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             if (read.Plan.Forms.FirstOrDefault(f => f.Role == FormRoles.Case) is { Existing: null } main) main.Title = PlanParser.CaseTitle(read.Plan);
         }
         // (what was proposed is still no word of theirs)
-        if (s.Proposed is { ByModel: true } && read.Proposed.Where(l => l != PlanParser.Subject).ToList() is { Count: > 0 } proposed) s.Note(Suggested(proposed.Select(l => "«" + l + "»")));
+        if (s.Proposed is { ByModel: true } && read.Proposed.Where(l => l != PlanParser.Subject).ToList() is { Count: > 0 } proposed) s.Note(Suggested(BareStart(read.Plan, read.Quotes.GetValueOrDefault(SaidIn.Start)), proposed.Select(l => "«" + l + "»")));
         foreach (var done in read.Done) s.Note(done);
         foreach (var note in read.Notes) s.Note(note);
         if (read.Unread.Count > 0) s.Note(NotInPlan(read.Unread));
@@ -421,7 +436,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             if (revised.Wait is { } w) return Waiting(w);
             if (revised.Json is not null && PlanParser.Forms(revised.Json, plan) is { Count: > 0 } forms)
             {
-                if (await Read(run, ct) is { } told) PlanParser.KeepSettings(told.Plan.Forms, forms);
+                Unsaid(s, PlanParser.KeepSettings((await Read(run, ct))?.Plan.Forms ?? [], forms, Words(run.Row.Description, s)));
                 UseForms(run, forms);
                 return Continue(ComposerStages.Compile);
             }
@@ -463,7 +478,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             s.Part++;
         }
         // («مبلغ کل = تعداد × قیمت واحد»، «حداکثر ۱۲»: what the text says of a field, whoever wrote the form)
-        if (s.FormsByModel && await Read(run, ct) is { } said) PlanParser.KeepSettings(said.Plan.Forms, draft.Forms);
+        if (s.FormsByModel) Unsaid(s, PlanParser.KeepSettings((await Read(run, ct))?.Plan.Forms ?? [], draft.Forms, Words(run.Row.Description, s)));
         // a model's forms are left as they are (the compiler reports what is missing and the repair round asks for it);
         // forms made from sentences alone get what the steps and conditions need at once
         UseForms(run, draft.Forms, fillGaps: !s.FormsByModel);
@@ -506,15 +521,29 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         }
         if (s.NoStartFields)
         {
+            var why = BareStart(plan, s.Quotes.GetValueOrDefault(SaidIn.Start));
             var added = PlanParser.StartFields(plan, fields);
             if (s.Proposed is null) s.Proposed = new ProposedStart { Name = name, Fields = added, ByModel = fields.Count > 0 };
-            s.Note(fields.Count > 0 ? Suggested(fields.Select(f => "«" + f.Label + "»")) : NoStartNote);
+            s.Note(fields.Count > 0 ? Suggested(why, fields.Select(f => "«" + f.Label + "»")) : $"{why}؛ {SubjectPut}");
         }
         else if (name is not null) s.Proposed ??= new ProposedStart { Name = name };
         s.NoStartFields = false;
         s.StructureJson = PlanParser.StructureJson(plan);
         s.FormsJson = PlanParser.FormsJson(plan);
         return Continue(ComposerStages.Compile);
+    }
+
+    /// <summary>The person's words, for what a model says beside them; null for a text the rules stumble over: then nothing of it is taken to be said.</summary>
+    private Reading.ProcessText? Words(string description, ComposerState s)
+    {
+        try { return new Reading.ProcessText(description, s.Instructions); }
+        catch (Exception e) when (ComposerReader.Stumbled(e, log)) { return null; }
+    }
+
+    /// <summary>A case a model wrote for a piece of information and the text does not say: it was left out, and the person is told.</summary>
+    private static void Unsaid(ComposerState s, List<string> labels)
+    {
+        if (labels.Count > 0) s.Note(LeftOut(labels.Distinct().Take(8).Select(l => $"شرط پرسیدن «{l}»")));
     }
 
     private static void UseForms(Turn run, List<PlanForm> forms, bool fillGaps = false)
@@ -695,14 +724,14 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     }
 
     /// <summary>An agent's repaired JSON into the plan; false when it gave nothing usable (the plan stays as it was).</summary>
-    private static bool Apply(ComposerState s, RepairTask task, JsonNode json, string description)
+    private bool Apply(ComposerState s, RepairTask task, JsonNode json, string description)
     {
         var plan = s.Plan!;
         if (task.Agent == ComposerStages.Forms)
         {
             var forms = PlanParser.Forms(json, plan);
             if (forms.Count == 0) return false;
-            PlanParser.KeepSettings(plan.Forms, forms);
+            Unsaid(s, PlanParser.KeepSettings(plan.Forms, forms, Words(description, s)));
             plan.Forms = forms;
             PlanParser.EnsureForms(plan, fillGaps: false);
             s.FormsJson = PlanParser.FormsJson(plan);

@@ -321,6 +321,7 @@ public static partial class PlanParser
             OnlyIf = Condition(o["onlyIf"] ?? o["condition"], nested: false),
             Outcomes = Labels(o["outcomes"], MaxOutcomes).Where(x => OutcomeKey(x) is null).ToList(),
             Wait = When(Str(o["wait"]) ?? Str(o["duration"])),
+            WaitWorking = Bool(o["waitWorking"]),
         };
         var notice = o["notice"] as JsonObject;
         if (notice is not null || kind == StepKinds.Notify)
@@ -765,10 +766,15 @@ public static partial class PlanParser
 
     [GeneratedRegex(@"\[([^\[\]]{1,200})\]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InBrackets();
 
-    /// <summary>What is said of a piece of information beside its name — from where to where, how long, what stands there at first, how it is worked out, what it
-    /// is held to — kept where a model wrote its forms anew and left it out.</summary>
-    public static void KeepSettings(IEnumerable<PlanForm> before, IEnumerable<PlanForm> now)
+    /// <summary>
+    /// What is said of a piece of information beside its name — from where to where, how long, what stands there at first, how it is worked out, what it
+    /// is held to — kept where a model wrote its forms anew and left it out. The case it is asked in (<see cref="PlanField.When"/>) is the text's: it hides the field from everybody
+    /// else, so a model's own stands only where the text (<paramref name="text"/>) says it and nothing was read of it before.
+    /// </summary>
+    /// <returns>The information a model wrote another case for than the text says.</returns>
+    internal static List<string> KeepSettings(IEnumerable<PlanForm> before, IEnumerable<PlanForm> now, Reading.ProcessText? text = null)
     {
+        var unsaid = new List<string>();
         var told = before.SelectMany(f => f.Sections).SelectMany(s => s.Fields).ToList();
         KeepTables(told, [.. now]);
         var here = now.SelectMany(f => f.Sections).SelectMany(s => s.Fields).ToList();
@@ -790,7 +796,14 @@ public static partial class PlanParser
         }
         foreach (var f in here)
         {
-            if (told.Find(x => SameLabel(x.Label, f.Label)) is not { } was || ReferenceEquals(was, f)) continue;
+            var was = told.Find(x => SameLabel(x.Label, f.Label));
+            if (ReferenceEquals(was, f)) continue;
+            if (f.When is { } only)
+            {
+                f.When = Over(was?.When) ?? (text is not null && SaysCase(text, f.Label, only) ? only : null);
+                if (!ComposerText.Words(only).ToHashSet().SetEquals(ComposerText.Words(f.When))) unsaid.Add(f.Label);
+            }
+            if (was is null) continue;
             // (limits go together: one of them alone may be past the other)
             if (f.Min is null && f.Max is null) (f.Min, f.Max) = (was.Min, was.Max);
             if (f.MinLength is null && f.MaxLength is null) (f.MinLength, f.MaxLength) = (was.MinLength, was.MaxLength);
@@ -801,6 +814,29 @@ public static partial class PlanParser
             f.Formula = formula;
             f.Required = false;
         }
+        return unsaid;
+    }
+
+    /// <summary>What opens the case something is asked in.</summary>
+    private static readonly string[][] Cases = [.. Reading.Lexicon.If, .. Reading.Lexicon.When, .. Reading.Lexicon.InCase, .. Reading.Lexicon.Phrases("برای", "ویژه", "مخصوص", "در مورد")];
+
+    /// <summary>Whether the text asks for this information in this case: the sentences that name it and open a case say what is compared («اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست
+    /// می‌کند» of «گواهی پزشک» for «[نوع مرخصی] = استعلاجی»).</summary>
+    private static bool SaysCase(Reading.ProcessText text, string label, string when)
+    {
+        var naming = text.Find(label).Select(at => text.SentenceOf(at.From)).Distinct().Where(n => text.Says(n, Cases)).ToHashSet();
+        var words = Enumerable.Range(0, text.Tokens.Count).Where(i => naming.Contains(text.SentenceOf(i))).ToList();
+        bool Names(string of) => text.Covers(of, words) >= 0.5;
+        var parts = PlanField.WhenPart().Matches(when).ToList();
+        return words.Count > 0 && parts.Count > 0 && parts.All(m =>
+        {
+            var (of, value) = (m.Groups["l"].Value, m.Groups["v"].Value);
+            // (another piece of information; an amount; yes or no; a choice, or several)
+            if (value.StartsWith('[')) return Names(of) && Names(value.Trim('[', ']'));
+            if (PersianAmount.TryParse(value, out var n)) return Names(of) && text.SaysNumber(n.Value);
+            if (ComposerText.Norm(value) is "بله" or "خیر" or "بلی" or "نه" or "دارد" or "ندارد") return Names(of);
+            return value.Split(" یا ", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).All(x => text.Covers(x, words) >= 1);
+        });
     }
 
     /// <summary>

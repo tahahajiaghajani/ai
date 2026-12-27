@@ -4,8 +4,10 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Http;
 using Raval.Core.Persian;
+using Raval.Modules.Bpm.Api;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Forms.Services;
 using Raval.Tests.Composer.Knowledge;
@@ -18,7 +20,7 @@ namespace Raval.Tests.Composer.Evaluation;
 
 /// <summary>What a composed process does when a case of it is really run (<see cref="MadeProcess"/>): each step reaches whoever the description says, and a case
 /// comes to its end, approved and refused.</summary>
-public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClassFixture<BankTestApp>
+public partial class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClassFixture<BankTestApp>
 {
     private static readonly SemaphoreSlim Once = new(1);
     private static readonly HashSet<string> Staffed = [];
@@ -96,6 +98,88 @@ public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClas
         Assert.Equal(["دیگری", "کارمند نمونه", "دیگری", "سارا کریمی"], await Run(500_000_000, refusals: 1));
     }
 
+    /// <summary>«رئیس اداره» where the branches are in no «اداره»: who is meant is asked, and a request of a branch gets an answer from whoever is chosen — one of the jobs, or the head of
+    /// the branch itself.</summary>
+    [DbTheory]
+    [InlineData("کارمند درخواست مساعده را با مبلغ و علت ثبت می‌کند. مدیر اداره تأیید می‌کند. اداره مالی مبلغ را واریز می‌کند.", null)]
+    [InlineData("درخواست مأموریت: کارمند مقصد، نوع مأموریت (داخلی، خارجی) و تاریخ رفت را ثبت می‌کند. اگر مأموریت خارجی بود شماره پاسپورت را هم وارد می‌کند. رئیس اداره تأیید می‌کند. مدیر منابع انسانی حکم را صادر می‌کند.", "unitManager")]
+    public async Task A_head_of_an_office_is_asked_where_whoever_starts_has_none_above_them(string description, string? answer)
+    {
+        var starter = await Staff();
+        var asked = new List<ComposerQuestion>();
+        var p = await MadeProcess.Of(app, description, q => { asked.Add(q); return answer ?? q.Options.FirstOrDefault()?.Value; });
+        Assert.Contains("«شعبه ونک»", Assert.Single(asked).Text);
+        var id = await p.Start(starter);
+        var done = await p.Play(id);
+        Assert.Equal("completed", await p.Status(id));
+        if (answer is not null) Assert.Equal(await app.Db.Scalar<Guid>("select manager_id from iam.org_units where id = @id", new { id = app.Bank.Units["شعبه ونک"] }), done[0].By);
+    }
+
+    /// <summary>«مدیر بخش درخواست را بررسی می‌کند» of a request of that head: the head above reviews it, as an approval goes to them by the four-eyes rule.</summary>
+    [DbFact]
+    public async Task The_head_of_the_unit_does_not_review_their_own_request()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند درخواست خرید را با شرح کالا ثبت می‌کند. مدیر بخش درخواست را بررسی می‌کند و نظر خود را می‌نویسد. مسئول تدارکات خرید را انجام می‌دهد.");
+        async Task<Guid> Head(string unit) => await app.Db.Scalar<Guid>("select manager_id from iam.org_units where id = @id", new { id = app.Bank.Units[unit] });
+        var head = app.Bank.People["حسین موسوی"];
+        Assert.Equal(await Head("ستاد مرکزی"), Assert.Single(await p.Open(await p.Start(head))).AssigneeId);
+        Assert.Equal(head, Assert.Single(await p.Open(await p.Start(app.Bank.People["رضا محمدی"]))).AssigneeId);
+        // (whoever works in a branch: its own head)
+        Assert.Equal(await Head("شعبه ونک"), Assert.Single(await p.Open(await p.Start(starter))).AssigneeId);
+    }
+
+    /// <summary>«تا ۵۰ میلیون تومان خرید جزئی است و بالاتر از آن عمده»: the amount says which it is, and whoever asks cannot send a large purchase to whoever approves the small ones.</summary>
+    [DbFact]
+    public async Task Kinds_that_are_amounts_go_by_the_amount_and_nobody_chooses_them()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند درخواست خرید را با مبلغ و شرح ثبت می‌کند. تا ۵۰ میلیون تومان خرید جزئی است و بالاتر از آن عمده. خرید جزئی را مدیر منابع انسانی تأیید می‌کند و خرید عمده را مدیر مالی.");
+        async Task<List<Guid>> Run(long rials) => [.. (await p.Play(await p.Start(starter, MadeProcess.Labels(("مبلغ", rials))))).Select(d => d.By)];
+        Assert.DoesNotContain(app.Bank.People["حسین موسوی"], await Run(400_000_000));
+        Assert.Equal([app.Bank.People["حسین موسوی"]], await Run(5_000_000_000));
+    }
+
+    /// <summary>The start told after what follows it: the first form asks what whoever starts enters, and nobody approves or decides over what is not there yet.</summary>
+    [DbTheory]
+    [InlineData("مدیر مستقیم درخواست مأموریت را تأیید می‌کند. سپس کارشناس منابع انسانی حکم مأموریت را صادر می‌کند. درخواست را خود کارمند با مقصد و تاریخ شروع مأموریت ثبت می‌کند.", "مقصد", 2)]
+    [InlineData("مدیر مستقیم درخواست مرخصی را تأیید می‌کند و کارشناس منابع انسانی آن را ثبت می‌کند. کارمند درخواست مرخصی را با تاریخ شروع و تاریخ پایان ثبت می‌کند.", "تاریخ پایان", 2)]
+    [InlineData("ثبت درخواست تنخواه توسط کارمند با مبلغ و شرح هزینه است. مدیر مستقیم او تأیید می‌کند. مدیر مالی مبلغ را پرداخت می‌کند.", "مبلغ", 2)]
+    public async Task A_start_told_last_asks_first_what_it_enters(string description, string entered, int steps)
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, description);
+        var asked = false;
+        var id = await p.Start(starter, f => { asked |= f.Label == entered; return (false, null); });
+        Assert.True(asked, entered);
+        var done = await p.Play(id);
+        Assert.Equal("completed", await p.Status(id));
+        Assert.Equal(steps, done.Count);
+        Assert.DoesNotContain(starter, done.Select(d => d.By));
+    }
+
+    /// <summary>«اگر مبلغ خرید بیشتر از … باشد مدیر مالی تأیید می‌کند وگرنه رئیس شعبه. کارمند شعبه … مبلغ خرید را ثبت می‌کند»: what is decided first in the text is decided on what was entered.</summary>
+    [DbFact]
+    public async Task A_decision_told_before_whoever_enters_the_amount_is_made_on_it()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "اگر مبلغ خرید بیشتر از ۱۰ میلیون تومان باشد مدیر مالی تأیید می‌کند وگرنه رئیس شعبه. کارمند شعبه شرح خرید و مبلغ خرید را ثبت می‌کند.");
+        async Task<List<Guid>> Run(long rials) => [.. (await p.Play(await p.Start(starter, MadeProcess.Labels(("مبلغ خرید", rials))))).Select(d => d.By)];
+        Assert.Equal([app.Bank.People["حسین موسوی"]], await Run(500_000_000));
+        Assert.Equal([app.Bank.People["علی محمدی"]], await Run(50_000_000));
+    }
+
+    /// <summary>«وام ضروری: رئیس شعبه تأیید می‌کند. / وام مسکن: مدیر مالی تأیید می‌کند.»: one of them for each case, and not both one after the other.</summary>
+    [DbFact]
+    public async Task Kinds_told_a_line_each_are_the_ways_of_one_decision()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند درخواست وام را با نوع وام ثبت می‌کند.\nوام ضروری: رئیس شعبه تأیید می‌کند.\nوام مسکن: مدیر مالی تأیید می‌کند.\nسپس کارشناس حقوقی قرارداد را تنظیم می‌کند.");
+        async Task<List<Guid>> Run(string kind) => [.. (await p.Play(await p.Start(starter, f => f.Label == "نوع وام" ? (true, (JsonNode?)f.Options!.First(o => o.Label == kind).Value) : (false, null)))).Select(d => d.By)];
+        Assert.Equal([app.Bank.People["علی محمدی"], app.Bank.People["سارا کریمی"]], await Run("ضروری"));
+        Assert.Equal([app.Bank.People["حسین موسوی"], app.Bank.People["سارا کریمی"]], await Run("مسکن"));
+    }
+
     /// <summary>«مبلغ کل = تعداد × قیمت واحد»، «مجموع امتیاز»: nobody enters them, the form works them out where the last of their parts is entered, and the
     /// conditions of the process read them.</summary>
     [DbFact]
@@ -168,6 +252,31 @@ public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClas
         Assert.Equal([finance], (await Run((2, 10_000_000), (3, 10_000_001))).By);
     }
 
+    /// <summary>«بیش از ۱۰ میلیون با مدیر مالی، وگرنه با رئیس شعبه» told before who writes the amount down: nobody decides on an amount nobody has entered. Where it is not understood that the
+    /// applicant begins, the person is asked who enters it before.</summary>
+    [DbFact]
+    public async Task A_decision_told_before_what_it_is_about_is_entered_goes_by_what_was_entered()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "اگر مبلغ خرید بیشتر از ۱۰ میلیون تومان باشد مدیر مالی تأیید می‌کند وگرنه رئیس شعبه. کارمند شعبه شرح خرید و مبلغ خرید را ثبت می‌کند.",
+            q => q.Id == "entered:مبلغ خرید" ? "start" : null);
+        async Task<Guid> First(long rials) => (await p.Play(await p.Start(starter, MadeProcess.Labels(("مبلغ خرید", rials)))))[0].By;
+        Assert.Equal(app.Bank.People["حسین موسوی"], await First(500_000_000));
+        Assert.Equal(app.Bank.People["علی محمدی"], await First(50_000_000));
+    }
+
+    /// <summary>«درخواست‌ها سه نوع است: برقی، مکانیکی و ساختمانی» with nobody for one of them: such a request would end with nobody having done anything, and the draft names the kind.</summary>
+    [DbFact]
+    public async Task A_kind_nobody_is_named_for_is_told_before_the_process_is_made()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند درخواست تعمیرات را ثبت می‌کند. درخواست‌ها سه نوع است: برقی، مکانیکی و ساختمانی. برقی را کارشناس فناوری اطلاعات ظرف یک روز انجام می‌دهد. مکانیکی را مسئول تدارکات ظرف سه روز انجام می‌دهد.");
+        var told = Assert.Single(p.Made.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("«ساختمانی»"));
+        Assert.DoesNotContain("«برقی»", told.Message);
+        async Task<int> Done(string kind) => (await p.Play(await p.Start(starter, f => f.Label == "نوع درخواست" ? (true, (JsonNode?)f.Options!.First(o => o.Label == kind).Value) : (false, null)))).Count;
+        Assert.Equal((1, 1, 0), (await Done("برقی"), await Done("مکانیکی"), await Done("ساختمانی")));
+    }
+
     // ================================================================== time
 
     private Task<int> Engine(Func<ProcessEngine, Task> work) => app.WithScope(async sp => { await work(sp.GetRequiredService<ProcessEngine>()); return 0; });
@@ -235,6 +344,78 @@ public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClas
         Assert.True(next.Approval && next.NodeId != opinion.NodeId);
         Assert.Single(await p.Play(id));
         Assert.Equal("completed", await p.Status(id));
+    }
+
+    /// <summary>«اگر تا ۲ روز پاسخ نداد تأیید شده تلقی شود», where the text says what a yes and what a no lead to: silence is a yes, so the way of a yes opens and the refusal's is not taken;
+    /// and whoever answers in time is heard as ever.</summary>
+    [DbTheory]
+    [InlineData("کارمند درخواست مرخصی را با تاریخ شروع ثبت می‌کند. مدیر مستقیم ظرف یک روز تأیید یا رد می‌کند. اگر تا یک روز پاسخ نداد تأیید شده تلقی شود. در صورت تأیید کارشناس منابع انسانی مرخصی را ثبت می‌کند و در صورت رد به کارمند اطلاع داده می‌شود.", "ثبت مرخصی")]
+    [InlineData("کارمند درخواست خرید را ثبت می‌کند. مدیر مالی ظرف ۲ روز تأیید می‌کند. اگر تا ۲ روز تأیید نکرد، تأیید شده تلقی شود. اگر مدیر مالی تأیید کرد کارپرداز خرید می‌کند و اگر رد کرد به کارمند اطلاع داده شود.", "خرید توسط کارپرداز")]
+    [InlineData("کارمند درخواست خرید را ثبت می‌کند. مدیر مالی ظرف ۲ روز تأیید می‌کند. اگر تا ۲ روز پاسخ نداد خودکار تأیید شود. اگر تأیید کرد کارپرداز خرید می‌کند وگرنه به کارمند اطلاع داده می‌شود.", "خرید توسط کارپرداز")]
+    [InlineData("کارمند درخواست مرخصی میده با تاریخ شروع. مدیر مستقیم ظرف یک روز تایید یا رد میکنه. اگه تا یک روز جواب نداد تایید شده حساب میشه. اگه تایید شد کارشناس منابع انسانی مرخصی رو ثبت میکنه و اگه رد شد به کارمند خبر میدیم.", "ثبت مرخصی")]
+    public async Task A_case_nobody_answers_in_time_goes_on_as_approved(string text, string next)
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, text);
+        var id = await p.Start(starter);
+        var approval = Assert.Single(await p.Open(id));
+        Assert.True(approval.Approval);
+        var timer = Assert.Single(await Timers(id));
+        await Engine(e => e.FireTimer(timer.Id, default));
+        Assert.Equal(next, Assert.Single(await p.Open(id)).Name);
+        Assert.Equal("active", await p.Status(id));
+        // nobody refused: the notice of a refusal is never reached
+        var refusal = p.Made.Steps.Single(s => s.Kind == StepKinds.Notify).NodeId;
+        Task<IEnumerable<string>> Passed(Guid of) => app.Db.Query<string>("select node_id from bpm.activity_log where instance_id = @of", new { of });
+        Assert.DoesNotContain(refusal, await Passed(id));
+        Assert.Single(await p.Play(id));
+        Assert.Equal("completed", await p.Status(id));
+        Assert.DoesNotContain(refusal, await Passed(id));
+
+        var refused = await p.Start(starter);
+        Assert.Single(await p.Play(refused, (_, _) => true));
+        Assert.Contains(refusal, await Passed(refused));
+        var approved = await p.Play(await p.Start(starter));
+        Assert.Equal([approval.Name, next], approved.Select(d => d.Name));
+    }
+
+    /// <summary>A deadline that is as many days as whoever asks enters (a plan no wording of the rules gives, a model's may), and what the case does by itself then: the task opens, and its timer comes
+    /// as the deadline does.</summary>
+    [DbTheory]
+    [InlineData("end")]
+    [InlineData("continue")]
+    public async Task A_deadline_of_so_many_days_and_its_timer_come_together(string action)
+    {
+        var starter = await Staff();
+        var admin = await app.AdminCtx();
+        PlanStep Of(string id, string name) => new() { Id = id, Name = name, Kind = StepKinds.Task, Actor = new PlanActor { Text = "مدیر مالی", Name = "مدیر مالی", Kind = ActorKinds.Role } };
+        var work = Of("s1", "تحویل کالا");
+        (work.Due, work.Escalation) = ("[مهلت تحویل]", new PlanEscalation { Action = action });
+        var plan = new ComposerPlan
+        {
+            Name = "تحویل کالا", Steps = [work, Of("s2", "پرداخت")],
+            Forms = [new PlanForm { Ref = "case", Title = "تحویل کالا", Sections = [new PlanSection { Fields = [new PlanField { Label = "مهلت تحویل", Type = "number", Required = true, Step = "start" }] }] }],
+        };
+        var (row, key) = await app.WithScope(async sp =>
+        {
+            var catalog = await sp.GetRequiredService<IComposerCatalog>().Load(admin, app.Bank.Workspace, default);
+            var made = await sp.GetRequiredService<IPlanCompiler>().Compile(admin, plan, catalog, [], new CompileOptions { ProcessOnly = true });
+            Assert.False(made.HasErrors || made.HasOpenQuestions);
+            var defs = sp.GetRequiredService<ProcessDefinitions>();
+            var id = await defs.Create(admin, new ProcessInput(app.Bank.Workspace, "days-" + action, "تحویل کالا " + action, null, null, null, null), default);
+            await defs.Publish(admin, id, new Raval.Modules.Bpm.Api.PublishInput(made.Xml, "test"), default);
+            return (await defs.Get(id, default), made.Forms[0].Fields[0].Key);
+        });
+        var instance = await app.WithScope(async sp => (await sp.GetRequiredService<ProcessEngine>().Start(BankTestApp.Ctx(starter, "starter"), row, new StartInput(new JsonObject { [key] = 3 }), default)).InstanceId);
+        Task<IEnumerable<(string Name, DateTime? Due)>> Open() => app.Db.Query<(string, DateTime?)>("select name, due_at from bpm.tasks where instance_id = @instance and status in ('open', 'waiting')", new { instance });
+        Assert.Empty(await app.Db.Query<string>("select error from bpm.incidents where instance_id = @instance and resolved_at is null", new { instance }));
+        var open = Assert.Single(await Open());
+        var timer = Assert.Single(await Timers(instance));
+        Assert.Equal(open.Due!.Value, timer.At, TimeSpan.FromSeconds(1));
+        var cal = await app.WithScope(sp => sp.GetRequiredService<BusinessCalendar>().Snapshot());
+        Assert.InRange(cal.Between(DateTime.UtcNow, timer.At), TimeSpan.FromHours(15.9), TimeSpan.FromHours(24));
+        await Engine(e => e.FireTimer(timer.Id, default));
+        Assert.Equal(action == "end" ? [] : ["پرداخت"], (await Open()).Select(t => t.Name));
     }
 
     /// <summary>«یک روز قبل از پایان مهلت به او یادآوری شود، اگر دیر شد به مدیرش خبر داده شود و بعد از ۲ روز دیگر به معاون سپرده شود»: each in its time, to whom the text means — the
@@ -320,5 +501,49 @@ public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClas
         }
         output.WriteLine($"{grammar} {seed}: {count} processes, {cases} cases, {people} steps whose people were looked up, {wrong.Count} wrong");
         Assert.True(wrong.Count == 0, string.Join("\n\n", wrong.Take(12)));
+    }
+}
+
+/// <summary>Processes made in a bank whose units mostly have no head (<see cref="MadeProcessTests"/> gives each of them one), and whose forms are changed.</summary>
+public class MadeInTheBankAsItIsTests(BankTestApp app) : IClassFixture<BankTestApp>
+{
+    /// <summary>«اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست می‌کند» on the organisation's own form, which asks everybody and requires nobody: an annual leave needs no doctor's note.</summary>
+    [DbFact]
+    public async Task A_reused_form_does_not_ask_a_sick_note_of_an_annual_leave()
+    {
+        var admin = await app.AdminCtx();
+        await app.WithScope(async sp =>
+        {
+            var forms = sp.GetRequiredService<FormStore>();
+            var form = await forms.Require(app.Bank.Forms["leave-request"]);
+            var schema = (JsonObject)form.DraftSchema.DeepClone();
+            ((JsonArray)schema["components"]!).Add(new JsonObject { ["key"] = "cert", ["label"] = "گواهی پزشک", ["type"] = "file" });
+            await forms.Update(admin, form.Id, new FormUpdate(null, null, null, null, null, schema, null));
+            await forms.Publish(admin, form.Id, "گواهی");
+            return 0;
+        });
+        var p = await MadeProcess.Of(app, "کارمند درخواست مرخصی را با نوع مرخصی، از تاریخ و تا تاریخ ثبت می‌کند. اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست می‌کند. مدیر مستقیم تأیید می‌کند.");
+        Assert.Contains(p.Made.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("«گواهی پزشک»"));
+        MadeProcess.Entry annual = f => f.Label == "نوع مرخصی" ? (true, (JsonNode?)f.Options!.First(o => o.Label == "استحقاقی").Value) : f.Label == "گواهی پزشک" ? (true, null) : (false, null);
+        var id = await p.Start(app.Bank.People["رضا محمدی"], annual);
+        await p.Play(id, told: annual);
+        Assert.Equal("completed", await p.Status(id));
+    }
+
+    [DbFact]
+    public async Task A_head_of_the_requesters_unit_that_is_nobody_is_told_in_the_draft()
+    {
+        var p = await MadeProcess.Of(app, "کارمند درخواست خرید را با شرح کالا ثبت می‌کند. مدیر بخش تأیید می‌کند. مسئول تدارکات خرید را انجام می‌دهد. مدیر بخش رسید را بررسی می‌کند.");
+        // (once, though two steps are the head's)
+        var told = Assert.Single(p.Made.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("مدیری"));
+        Assert.Contains("«اداره اعتبارات»", told.Message);
+        Assert.Contains("واحد دیگر", told.Message);
+        // a request of somebody of such a unit does stop, and one of a unit with a head does not
+        var stopped = await p.Start(app.Bank.People["علی محمدی"]);
+        await Assert.ThrowsAnyAsync<Exception>(() => p.Play(stopped));
+        Assert.Empty(await p.Open(stopped));
+        var id = await p.Start(app.Bank.People["رضا محمدی"]);
+        await p.Play(id);
+        Assert.Equal("completed", await p.Status(id));
     }
 }

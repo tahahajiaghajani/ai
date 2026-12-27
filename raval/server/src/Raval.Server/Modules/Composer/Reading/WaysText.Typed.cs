@@ -28,6 +28,9 @@ internal sealed partial class WaysText
         On("^ {app} {l} را درخواست <do>", m => m.Early0 && m.Told("l") ? $"{m["app"]} {m["l"]} را ثبت می‌کند" : null),
         On("^ {who} {l} را درخواست می? دهد/میدهد/بدهد/ده/میده/بده", m => m.Early0 && m.Told("l") ? $"{m["who"]} {m["l"]} را ثبت می‌کند" : null),
         On("^ {app} {l} را درخواست می? دهد/میدهد/بدهد/ده/میده/بده", m => m.Early0 && m.Told("l") ? $"{m["app"]} {m["l"]} را ثبت می‌کند" : null),
+        // «کارمند درخواست مساعده را با مبلغ و علت می‌دهد»: what a request is given with is what they write down
+        On("^ {who} {x} را/رو با {l} می? دهد/میدهد/بدهد/ده/میده/بده", m => m.Early0 && m.Word("x") is "درخواست" or "تقاضا" or "تقاضای" && m.Told("l") ? $"{m["who"]} {m["x"]} را با {m["l"]} ثبت می‌کند" : null),
+        On("^ {app} {x} را/رو با {l} می? دهد/میدهد/بدهد/ده/میده/بده", m => m.Early0 && m.Word("x") is "درخواست" or "تقاضا" or "تقاضای" && m.Told("l") ? $"{m["app"]} {m["x"]} را با {m["l"]} ثبت می‌کند" : null),
         // «… و هر کارمندی بتواند آن را پر کند»: the same, at the end of what the form holds
         On("و هر/همه/تمام/تمامی/کلیه {x} بتواند/بتوانند/می_تواند/میتواند/می_توانند/میتوانند/بتونه/میتونه ان/این/ان_فرم/این_فرم/فرم را? پر/ثبت/تکمیل/وارد/شروع/ارسال <do>", m => m.Words("x").Count() <= 3 && !m.Holds("x", Chiefs) ? "." : null),
         // «بعد برود واحد خرید که سه پیش‌فاکتور پیوست کنند و قیمت را وارد کنند»: they do it («در مرحله بعد می‌رود …» says when)
@@ -117,8 +120,8 @@ internal sealed partial class WaysText
         return $"{m["who"]} {m["v"].TrimEnd('.')}. سپس {m["who2"]} {m["v"]}";
     }
 
-    /// <summary>Somebody of the organisation who is asked («از واحد حقوقی استعلام می‌شود»): what they answer is written down. «از بانک مرکزی …» is asked outside.</summary>
-    private static string? Asked0(Said m) => m.Words("who").Any(w => w is "مرکزی" or "احوال" or "سازمان" or "شرکت" or "پلیس" or "دادگستری" or "بیمه") || !(Lexicon.TitleHeads.Contains(m.Word("who")) || Lexicon.Jobs.Contains(m.Word("who")) || Lexicon.Calling(m.Word("who"))) ? null
+    /// <summary>Somebody of the organisation who is asked («از واحد حقوقی استعلام می‌شود»): what they answer is written down. «از بانک مرکزی …»، «از اداره گذرنامه …» is asked outside.</summary>
+    private static string? Asked0(Said m) => m.Words("who").Any(w => w is "مرکزی" or "احوال" or "سازمان" or "شرکت" or "پلیس" or "دادگستری" or "بیمه") || !(Lexicon.TitleHeads.Contains(m.Word("who")) || Lexicon.Jobs.Contains(m.Word("who")) || Lexicon.Calling(m.Word("who"))) || !m.InHouse("who") ? null
         : $"{m["who"]} پاسخ استعلام را ثبت می‌کند";
 
     /// <summary>A mark for each of several things («به کیفیت کار، نظم و همکاری خود»); null where it is one thing, or people.</summary>

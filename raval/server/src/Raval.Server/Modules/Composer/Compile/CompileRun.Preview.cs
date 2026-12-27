@@ -25,19 +25,20 @@ internal sealed partial class CompileRun
         var result = await Linter.Run(xml, expressions, new CompositionReferences(references, newForms), ct);
         // flows are numbered as the writer numbers them (Flow_1 …): a flow's issue is about the step it leaves
         List<SimpleFlow> flows = _model is null ? [] : BpmnWriter.Normalize(_model).Flows;
-        var timeless = new List<string>();
+        var timeless = new List<StepInfo>();
         foreach (var issue in result.Issues)
         {
             var step = StepOf(issue.ElementId, flows);
             if (issue.Code == "no_assignment" && step is { ActorReported: true }) continue;
-            // (a line for each step would hide what matters)
-            if (issue.Code == "no_due" && step is not null) { if (!timeless.Contains(step.Name)) timeless.Add(step.Name); continue; }
+            // (a line for each step would hide what matters; a request sent back to be corrected is no step the person gives a deadline to)
+            if (issue.Code == "no_due" && step is not null) { if (issue.ElementId == step.NodeId && !timeless.Contains(step)) timeless.Add(step); continue; }
             var reference = step?.Id ?? issue.ElementId;
             if (issue.IsError) Error("lint:" + issue.Code, issue.Message, reference);
             else Warning(issue.Message, reference, "lint:" + issue.Code);
         }
+        var names = timeless.Select(x => x.Name).Distinct().ToList();
         if (timeless.Count > 0)
-            Add(new ComposerIssue(ComposerIssue.Info, (timeless.Count == _all.Count(x => x.Person) ? "برای هیچ مرحله‌ای مهلت گفته نشده است" : $"برای {string.Join("، ", timeless.Take(MaxTimeless).Select(x => $"«{x}»"))}{(timeless.Count > MaxTimeless ? " و …" : "")} مهلت گفته نشده است")
+            Add(new ComposerIssue(ComposerIssue.Info, (timeless.Count == _all.Count(x => x.Person) ? "برای هیچ مرحله‌ای مهلت گفته نشده است" : $"برای {string.Join("، ", names.Take(MaxTimeless).Select(x => $"«{x}»"))}{(names.Count > MaxTimeless ? " و …" : "")} مهلت گفته نشده است")
                 + "؛ اگر مهلتی دارند، بگویید (مثلاً «تأیید مدیر ظرف ۲ روز»).", null, "lint:no_due"));
     }
 
@@ -132,7 +133,7 @@ internal sealed partial class CompileRun
             else
             {
                 step.ActorResolved = true;
-                if (s.Kind == StepKinds.Wait) step.Due = s.DueText ?? (IsoDurationOf(s.Plan.Wait) is { } wait ? CompileText.Duration(wait, false) : null);
+                if (s.Kind == StepKinds.Wait) step.Due = s.DueText ?? (IsoDurationOf(s.Plan.Wait) is { } wait ? CompileText.Duration(wait, s.Plan.WaitWorking) : null);
                 if (s.Kind == StepKinds.Operation && s.OperationTitle is { } title) step.Actor = $"سامانه («{title}»)";
             }
             list.Add(step);

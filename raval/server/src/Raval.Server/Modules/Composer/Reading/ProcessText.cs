@@ -254,6 +254,8 @@ internal sealed class ProcessText
         if (a.Length == b.Length && a.Length > 6 && a[..^2] == b[..^2] && a[^2..] is "ها" or "ان" && b[^2..] is "ها" or "ان") return true;
         var (longer, shorter) = a.Length >= b.Length ? (a, b) : (b, a);
         if (shorter.Length < 3 || !longer.StartsWith(shorter, StringComparison.Ordinal)) return false;
+        // («مالیات» is no «مالی»، «عملیات» no «عملی»: the plural is of nouns, never of what ends with «ی»)
+        if (shorter[^1] == 'ی' && longer.Length == shorter.Length + 2 && longer.EndsWith("ات", StringComparison.Ordinal)) return false;
         return longer[shorter.Length..] is "ها" or "های" or "هایی" or "ی" or "یی" or "ش" or "اش" or "شان" or "ان" or "ات" or "ه";
     }
 
@@ -762,6 +764,8 @@ internal sealed class ProcessText
         // («در صورت تأمین بودجه | کارمند را …»)
         if (rest.Count > 2 && Word(rest[0]) == "تامین" && Word(rest[1]) is "بودجه" or "اعتبار" or "منابع" or "وجه" or "مالی") cut = 2;
         while (cut < rest.Count && Word(rest[cut]) is "نهایی" or "اولیه" or "شدن" or "بودن" or "نبودن" or "درخواست" or "مدارک" or "ان" or "در" or "نقص") cut++;
+        // («در صورت خارجی بودن سفر | شماره گذرنامه لازم است», where «نوع سفر» is entered: of what it is said)
+        if (cut > 1 && cut < rest.Count && Word(rest[cut - 1]) is "بودن" or "نبودن" && Enumerable.Range(1, rest[0]).Any(i => Word(i) == Word(rest[cut]) && Word(i - 1) is "نوع" or "وضعیت" or "محل" or "گروه")) cut++;
         return cut;
     }
 

@@ -53,6 +53,13 @@ public class ReadingRuleTests
         Assert.Equal(name, Assert.Single(ReadingPlanner.Make(reading)!.Plan.Steps).Name);
     }
 
+    /// <summary>What is asked for names the process, also where only its kinds follow («برای مرخصی درخواست می‌دهد: استحقاقی، …») and where the start is told last.</summary>
+    [Theory]
+    [InlineData("کارمند برای مرخصی درخواست می‌دهد: استحقاقی، استعلاجی یا بدون حقوق. درخواست استحقاقی را مدیر مستقیم تأیید می‌کند، استعلاجی را کارشناس منابع انسانی و بدون حقوق را مدیر منابع انسانی.", "درخواست مرخصی")]
+    [InlineData("مدیر مستقیم درخواست مرخصی را تأیید می‌کند و کارشناس منابع انسانی آن را ثبت می‌کند. کارمند درخواست مرخصی را با تاریخ شروع و تاریخ پایان ثبت می‌کند.", "درخواست مرخصی")]
+    public void A_process_is_named_by_what_is_asked_for(string text, string name) =>
+        Assert.Equal(name, ReadingPlanner.Make(new ProcessReading(text, null, ReadingEvaluationTests.Names))!.Plan.Name);
+
     /// <summary>The first word of a label says what it is, whatever it is about.</summary>
     [Theory]
     [InlineData("تعداد همراهان", "number")]

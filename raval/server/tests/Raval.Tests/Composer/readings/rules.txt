@@ -3506,12 +3506,11 @@ workflow مرخصی ساعتی:
 برای هر مناقصه، مدیر بازرگانی موضوع، برآورد قیمت و مهلت ارسال پیشنهاد را ثبت می‌کند. اسناد را اداره حقوقی تهیه می‌کند. تا پایان مهلت ارسال پیشنهاد صبر می‌کنیم. کمیسیون معاملات پاکت‌ها را باز می‌کند و نام برنده و مبلغ برنده را ثبت می‌کند. اگر مبلغ برنده بیشتر از برآورد قیمت بود، مدیرعامل باید تصمیم بگیرد. قرارداد را اداره حقوقی می‌نویسد و مدیرعامل امضا می‌کند.
 = start: موضوع، برآورد قیمت، مهلت ارسال پیشنهاد
 = task unit اداره حقوقی
-= wait
+= wait [مهلت ارسال پیشنهاد] + P1D
 = task group کمیسیون معاملات {نام برنده، مبلغ برنده}
 = approval role مدیرعامل if [مبلغ برنده gt [برآورد قیمت]]
 = task unit اداره حقوقی
 = task role مدیرعامل
-= doubted
 
 ## hours of overtime as a ladder whose last rung is refused
 کارمند ساعات اضافه‌کار ماه را وارد می‌کند. تا ۴۰ ساعت تأیید مدیر مستقیم کافی است. از ۴۰ تا ۸۰ ساعت علاوه بر او مدیر منابع انسانی هم لازم است. بالای ۸۰ ساعت مجاز نیست و رد می‌شود. اداره حقوق و دستمزد در فیش لحاظ می‌کند.
@@ -9930,7 +9929,7 @@ workflow مرخصی ساعتی:
 برای صدور کارت بانکی المثنی یک ورکفلو بساز. متصدی باجه اطلاعات مشتری (نام و نام خانوادگی، کد ملی، شماره حساب، شماره کارت قبلی) و علت درخواست (مفقودی، خرابی، سرقت) را ثبت کند. اگر علت سرقت بود، تصویر گزارش پلیس هم الزامی باشد. معاون شعبه تایید کند. بعد واحد کارت در مرکز، کارت جدید صادر کند و شماره کارت جدید را وارد کند، حداکثر تا ۲ روز کاری. اگر دیر شد به رییس اداره کارت اطلاع داده شود. وقتی کارت به شعبه رسید متصدی باجه آن را به مشتری تحویل دهد و امضای مشتری را بگیرد.
 = start: نام و نام خانوادگی، کد ملی، شماره حساب، شماره کارت قبلی، علت درخواست[مفقودی/خرابی/سرقت]، تصویر گزارش پلیس when [علت درخواست] = سرقت
 = approval role معاون شعبه
-= task unit واحد کارت {شماره کارت جدید} due P2D late  notify role رییس اداره کارت
+= task unit واحد کارت {شماره کارت جدید} due P2D late  notify manager of اداره کارت
 = task initiator
 = doubted
 
@@ -10891,7 +10890,7 @@ workflow مرخصی ساعتی:
 = start:
 = approval their manager
 = task role
-= task as s2
+= task role
 = doubted
 
 ## a list: looked at and approved by nobody named
@@ -10928,7 +10927,7 @@ workflow مرخصی ساعتی:
 = task role
 = approval role مدیر مالی
 = task role
-= task as s4
+= task role
 = doubted
 
 ## a list: «به ترتیب زیر است» with «و» before the last
@@ -10943,9 +10942,9 @@ workflow مرخصی ساعتی:
 = start:
 = approval unit اداره منابع انسانی
 = task role
-= task as s2
-= task as s2
-= task as s2
+= task role
+= task role
+= task role
 = doubted
 
 ## a list: dashes, half of them of nobody
@@ -10957,7 +10956,7 @@ workflow مرخصی ساعتی:
 - اطلاع به مشتری
 = start:
 = task role
-= task as s1
+= task role
 = approval role رئیس شعبه
 = task role
 = notify to initiator
@@ -11056,7 +11055,7 @@ workflow مرخصی ساعتی:
 = task role
 = approval role رئیس شعبه
 = task role
-= task as s3
+= task role
 = doubted
 
 ## a list: a pledge by nobody named
@@ -11067,7 +11066,7 @@ workflow مرخصی ساعتی:
 = start:
 = approval role رئیس شعبه
 = task role
-= task as s2
+= task role
 = doubted
 
 ## a contract closed, a pledge and a choice by nobody named
@@ -11117,7 +11116,7 @@ workflow مرخصی ساعتی:
 ۴- تأیید نهایی
 = start:
 = task role
-= task as s1
+= task role
 = approval role
 = doubted
 
@@ -12224,7 +12223,7 @@ workflow مرخصی ساعتی:
 تحویل: انباردار
 = start: عنوان، مبلغ
 = approval role مدیر مالی
-= task group کارپردازان
+= task group کارپردازان {شماره فاکتور}
 = task role انباردار
 
 ## whose: a list with arrows
@@ -14360,7 +14359,7 @@ step 4: کارمند تحویل گرفتن مهر را تأیید کند
 ## the deadline of a letter is on the form: reminded two days before, and late
 مسئول دبیرخانه نامه را با شماره نامه و مهلت پاسخ ثبت می‌کند. کارشناس مربوط باید تا مهلت پاسخ جواب نامه را بنویسد. دو روز قبل از مهلت پاسخ به او یادآوری شود و اگر مهلت گذشت به رئیس دبیرخانه اطلاع داده شود.
 = start: شماره نامه، مهلت پاسخ
-= task role کارشناس مربوط {جواب نامه} due [مهلت پاسخ] late  notify role رئیس دبیرخانه remind [مهلت پاسخ] - P2D
+= task role کارشناس مربوط {جواب نامه} due [مهلت پاسخ] late  notify role رئیس دبیرخانه remind [مهلت] - P2D
 
 ## a week, and three days more when it was not enough: somebody is told
 کارمند درخواست خرید را با شرح و مبلغ برآوردی ثبت می‌کند. مدیر واحد یک روز فرصت دارد تأیید کند. بعد کارپرداز سه پیش‌فاکتور می‌گیرد؛ برای این کار یک هفته وقت دارد. اگر نتوانست، سه روز دیگر هم مهلت دارد و مدیر تدارکات باخبر می‌شود.
@@ -16830,3 +16829,1252 @@ step 4: کارمند تحویل گرفتن مهر را تأیید کند
 = notify to initiator by sms
 = task initiator {تاریخ، نام تحویل گیرنده، رسید امضا شده}
 = noted
+
+## the manager of a unit called by its work, not of the requester's own
+کارمند درخواست خرید را ثبت می‌کند. مدیر واحد خرید تأیید می‌کند. سپس مدیر مالی تأیید می‌کند.
+= start:
+= approval manager of واحد خرید
+= approval role مدیر مالی
+
+## a list: the manager of a unit called by its work
+۱- ثبت درخواست خرید توسط کارمند
+۲- تأیید مدیر واحد خرید
+۳- تأیید مدیر مالی
+= start:
+= approval manager of واحد خرید
+= approval role مدیر مالی
+
+## the manager of the unit approves the purchase itself
+کارمند درخواست خرید را ثبت می‌کند. مدیر واحد خرید را تأیید می‌کند. سپس مدیر مالی پرداخت می‌کند.
+= start:
+= approval manager of their unit
+= task role مدیر مالی
+
+## the head of a section and of an office called by their work
+کارمند درخواست را ثبت می‌کند. مدیر بخش خرید تأیید می‌کند. رئیس اداره خرید باید ظرف دو روز نظر بدهد.
+= start:
+= approval manager of بخش خرید
+= task manager of اداره خرید {نظر} due P2D
+
+## a list: a paper asked only for one kind, with no brackets of its own
+۱- ثبت درخواست مرخصی توسط کارمند (نوع مرخصی، تاریخ شروع، گواهی پزشک فقط برای مرخصی استعلاجی)
+۲- تأیید مدیر مستقیم
+۳- ثبت در سیستم توسط کارگزینی
+= start: نوع مرخصی، تاریخ شروع، گواهی پزشک?
+= approval their manager
+= task unit کارگزینی
+= noted
+
+## a paper for one kind among what is entered
+کارمند نوع مرخصی (استحقاقی، استعلاجی)، تاریخ شروع و گواهی پزشک برای مرخصی استعلاجی را ثبت می‌کند. مدیر مستقیم تأیید می‌کند.
+= start: نوع مرخصی[استحقاقی/استعلاجی]، تاریخ شروع، گواهی پزشک when [نوع مرخصی] = استعلاجی
+= approval their manager
+
+## a paper only above an amount, among what is entered
+کارمند مبلغ خرید، شرح کالا و پیش‌فاکتور فقط برای خریدهای بالای ۵۰ میلیون تومان را ثبت می‌کند. مدیر مالی تأیید می‌کند.
+= start: مبلغ خرید، شرح کالا، پیش‌فاکتور when [مبلغ خرید] > ۵۰ میلیون تومان
+= approval role مدیر مالی
+
+## a number asked only where it is one of the kinds, in one breath
+درخواست مأموریت: کارمند مقصد، نوع مأموریت (داخلی، خارجی)، شماره گذرنامه فقط در صورت خارجی بودن و تاریخ رفت را ثبت می‌کند. مدیر مستقیم تأیید می‌کند.
+= start: مقصد، نوع مأموریت[داخلی/خارجی]، شماره گذرنامه when [نوع مأموریت] = خارجی، تاریخ رفت
+= approval their manager
+
+## a number asked where it is one of the kinds, in brackets
+کارمند مقصد، نوع مأموریت (داخلی، خارجی) و شماره گذرنامه (در صورتی که خارجی باشد) را ثبت می‌کند. مدیر مستقیم تأیید می‌کند.
+= start: مقصد، نوع مأموریت[داخلی/خارجی]، شماره گذرنامه when [نوع مأموریت] = خارجی
+= approval their manager
+
+## an office of the country is asked, no unit of the organisation
+متقاضی نام شرکت و کد اقتصادی را ثبت می‌کند. از اداره مالیات استعلام می‌شود. رئیس شعبه تأیید می‌کند.
+= start: نام شرکت، کد اقتصادی
+= operation
+= approval role رئیس شعبه
+
+## an office outside with a name of one word
+متقاضی نام شرکت را ثبت می‌کند. از اداره گذرنامه استعلام می‌شود. رئیس شعبه تأیید می‌کند.
+= start: نام شرکت
+= operation
+= approval role رئیس شعبه
+
+## an office of the organisation is asked, and answers
+متقاضی نام شرکت را ثبت می‌کند. از اداره حقوقی استعلام می‌شود. رئیس شعبه تأیید می‌کند.
+= start: نام شرکت
+= task unit اداره حقوقی {پاسخ استعلام}
+= approval role رئیس شعبه
+
+## the tax office is no finance office
+متقاضی نام شرکت را ثبت می‌کند. اداره مالیات نامه را بررسی می‌کند. رئیس شعبه تأیید می‌کند.
+= start: نام شرکت
+= task unit اداره مالیات
+= approval role رئیس شعبه
+
+## a title of the head office
+مشتری درخواست ضمانت‌نامه را با مبلغ ضمانت‌نامه ثبت می‌کند. کارشناس حقوقی ستاد متن ضمانت‌نامه را بررسی می‌کند. کارشناس اعتبارات ستاد تأیید می‌کند.
+= start: مبلغ ضمانت‌نامه
+= task role کارشناس حقوقی in ستاد مرکزی
+= approval role کارشناس اعتبارات in ستاد مرکزی
+
+## a guarantor over an amount, as spoken
+درخواست وام: کارمند مبلغ وام و علت رو ثبت میکنه بعد میره پیش مدیرم تایید کنه بعد مدیر مالی تایید میکنه. اگر مبلغ وام بیشتر از ۱۰۰ میلیون تومان بود معرفی ضامن هم لازمه.
+= start: مبلغ وام، علت، ضامن when [مبلغ وام] > ۱۰۰ میلیون تومان
+= approval their manager
+= approval role مدیر مالی
+
+## two guarantors over an amount are the requester's to bring
+کارمند مبلغ وام و علت را ثبت می‌کند. مدیر مالی تأیید می‌کند. اگر مبلغ وام بیشتر از ۱۰۰ میلیون تومان باشد دو ضامن لازم است.
+= start: مبلغ وام، علت، ضامن اول when [مبلغ وام] > ۱۰۰ میلیون تومان، ضامن دوم when [مبلغ وام] > ۱۰۰ میلیون تومان
+= approval role مدیر مالی
+
+## a deed to be given over an amount
+کارمند مبلغ وام و علت را ثبت می‌کند. مدیر مالی تأیید می‌کند. برای مبالغ بالای ۱۰۰ میلیون تومان ارائه سند ملکی الزامی است.
+= start: مبلغ وام، علت، سند ملکی when [مبلغ وام] > ۱۰۰ میلیون تومان
+= approval role مدیر مالی
+
+## otherwise, written apart
+کارمند شعبه شرح خرید و مبلغ خرید را ثبت می‌کند. اگر مبلغ خرید بیشتر از ۱۰ میلیون تومان باشد مدیر مالی تأیید می‌کند و گرنه رئیس شعبه.
+= start: شرح خرید، مبلغ خرید
+= decision
+=   - if [مبلغ خرید gt ۱۰ میلیون تومان]
+=     approval role مدیر مالی
+=   - else
+=     approval role رئیس شعبه
+
+## or else, written apart
+کارمند مبلغ وام را ثبت می‌کند. اگر مبلغ وام بیشتر از ۲۰۰ میلیون تومان بود مدیر مالی تأیید می‌کند و الا رئیس شعبه تأیید کند.
+= start: مبلغ وام
+= decision
+=   - if [مبلغ وام gt ۲۰۰ میلیون تومان]
+=     approval role مدیر مالی
+=   - else
+=     approval role رئیس شعبه
+
+## with whom the approval is, and how long he has, in one sentence
+کارمند درخواست مأموریت را با مقصد و تاریخ شروع مأموریت ثبت می‌کند. تأیید با مدیر مستقیم اوست و مهلتش دو روز است. کارشناس منابع انسانی حکم را صادر می‌کند.
+= start: مقصد، تاریخ شروع مأموریت
+= approval their manager due P2D
+= task role کارشناس منابع انسانی
+
+## with whom the approval is, and with whom the next work
+کارمند درخواست مأموریت را با مقصد و تاریخ شروع مأموریت ثبت می‌کند. تأیید با مدیر مستقیم اوست و صدور حکم با کارشناس منابع انسانی است.
+= start: مقصد، تاریخ شروع مأموریت
+= approval their manager
+= task role کارشناس منابع انسانی
+
+## a condition told as which of them
+کارمند درخواست مرخصی را با تاریخ شروع ثبت می‌کند. مدیر مستقیم تأیید می‌کند. مرخصی‌هایی که در ایام تعطیلات نوروز گرفته می‌شود نیاز به تأیید معاون شعبه هم دارد.
+= start: تاریخ شروع
+= approval their manager {مرخصی در ایام تعطیلات نوروز است}
+= approval role معاون شعبه if [مرخصی در ایام تعطیلات نوروز است isTrue]
+= noted
+
+## a condition told as for which of them, with a number of days in it
+کارمند درخواست مرخصی را با تاریخ شروع ثبت می‌کند. مدیر مستقیم تأیید می‌کند. برای مرخصی‌هایی که در سه روز تعطیلات نوروز گرفته می‌شود معاون شعبه هم تأیید می‌کند.
+= start: تاریخ شروع
+= approval their manager {مرخصی در سه روز تعطیلات نوروز است}
+= approval role معاون شعبه if [مرخصی در سه روز تعطیلات نوروز است isTrue]
+= doubted
+= noted
+
+## those bought abroad have to reach another approval
+کارمند درخواست خرید را با شرح کالا ثبت می‌کند. مدیر مستقیم تأیید می‌کند. خریدهایی که از خارج از کشور انجام می‌شود باید به تأیید مدیر مالی هم برسد.
+= start: شرح کالا
+= approval their manager {خرید از خارج از کشور است}
+= approval role مدیر مالی if [خرید از خارج از کشور است isTrue]
+= noted
+
+## whoever had a loan before needs one more approval
+کارمند درخواست وام را ثبت می‌کند. رئیس شعبه تأیید می‌کند. کارکنانی که قبلاً وام گرفته‌اند نیاز به تأیید مدیر منابع انسانی هم دارند.
+= start:
+= approval role رئیس شعبه
+= task initiator {کارمند قبلاً وام گرفته است}
+= approval role مدیر منابع انسانی if [کارمند قبلاً وام گرفته است isTrue]
+= noted
+
+## asked once more only where the first ten days passed unpaid
+کارمند درخواست وام را با مبلغ وام ثبت می‌کند. اگر مشتری تا ۱۰ روز قسط را پرداخت نکرد، کارمند با او تماس می‌گیرد و اگر ۱۰ روز بعد هم پرداخت نکرد پرونده بسته می‌شود. رئیس شعبه پرونده را تأیید می‌کند.
+= start: مبلغ وام
+= wait P10D
+= task initiator {مشتری قسط را پرداخت کرد}
+= task initiator if [مشتری قسط را پرداخت کرد isFalse]
+= wait P10D if [مشتری قسط را پرداخت کرد isFalse]
+= task initiator {این بار پرداخت کرد} if [مشتری قسط را پرداخت کرد isFalse]
+= decision if [مشتری قسط را پرداخت کرد isFalse]
+=   - if [این بار پرداخت کرد isFalse]
+=     end
+=   - else
+= approval role رئیس شعبه
+= noted
+
+## a reminder two days before the meeting of work due one day before it
+کارمند درخواست رزرو سالن را با موضوع جلسه و تاریخ جلسه ثبت می‌کند. مسئول تدارکات تا یک روز قبل از تاریخ جلسه سالن را آماده می‌کند. دو روز قبل از تاریخ جلسه به او یادآوری شود.
+= start: موضوع جلسه، تاریخ جلسه
+= task role مسئول تدارکات due [تاریخ جلسه] - P1D remind [مهلت] - P1D
+
+## a reminder two days before the day that is the deadline itself
+کارمند درخواست رزرو سالن را با موضوع جلسه و تاریخ جلسه ثبت می‌کند. مسئول تدارکات تا تاریخ جلسه سالن را آماده می‌کند. دو روز قبل از تاریخ جلسه به او یادآوری شود.
+= start: موضوع جلسه، تاریخ جلسه
+= task role مسئول تدارکات due [تاریخ جلسه] remind [مهلت] - P2D
+
+## by seventy days before a day entered
+کارشناس قراردادها قرارداد را با طرف قرارداد و تاریخ پایان ثبت می‌کند. مدیر حقوقی باید تا هفتاد روز قبل از تاریخ پایان درباره تمدید تصمیم بگیرد.
+= start: طرف قرارداد، تاریخ پایان
+= approval manager of اداره حقوقی due [تاریخ پایان] - P70D
+
+## by eighty days before a day entered
+کارشناس قراردادها قرارداد را با طرف قرارداد و تاریخ پایان ثبت می‌کند. مدیر حقوقی باید تا هشتاد روز قبل از تاریخ پایان درباره تمدید تصمیم بگیرد.
+= start: طرف قرارداد، تاریخ پایان
+= approval manager of اداره حقوقی due [تاریخ پایان] - P80D
+
+## by a hundred days before a day entered
+کارشناس قراردادها قرارداد را با طرف قرارداد و تاریخ پایان ثبت می‌کند. مدیر حقوقی باید تا صد روز قبل از تاریخ پایان درباره تمدید تصمیم بگیرد.
+= start: طرف قرارداد، تاریخ پایان
+= approval manager of اداره حقوقی due [تاریخ پایان] - P100D
+
+## a day after the delivery that is a step, where its day is entered too
+کارپرداز سفارش خرید را با نام تأمین‌کننده و تاریخ تحویل ثبت می‌کند. مدیر مالی تأیید می‌کند. انباردار کالا را تحویل می‌گیرد. یک روز بعد از تحویل، حسابدار مبلغ را پرداخت می‌کند.
+= start: نام تأمین‌کننده، تاریخ تحویل
+= approval role مدیر مالی
+= task role انباردار
+= wait P1D
+= task role حسابدار
+
+## «فردای تحویل» of the delivery that is a step
+کارپرداز سفارش خرید را با نام تأمین‌کننده و تاریخ تحویل ثبت می‌کند. مدیر مالی تأیید می‌کند. انباردار کالا را تحویل می‌گیرد. فردای تحویل، حسابدار مبلغ را پرداخت می‌کند.
+= start: نام تأمین‌کننده، تاریخ تحویل
+= approval role مدیر مالی
+= task role انباردار
+= wait P1D
+= task role حسابدار
+
+## a reminder before the deadline of whichever way the case took
+اپراتور شکایت را با نوع شکایت ثبت می‌کند. اگر نوع شکایت کارت باشد، اداره بانکداری الکترونیک ظرف سه روز بررسی می‌کند. اگر نوع شکایت تسهیلات باشد، اداره اعتبارات ظرف سه روز بررسی می‌کند. یک روز قبل از پایان مهلت به او یادآوری شود.
+= start: نوع شکایت[کارت/تسهیلات]
+= decision
+=   - if [نوع شکایت eq کارت]
+=     task unit اداره بانکداری الکترونیک due P3D remind [مهلت] - P1D
+=   - if [نوع شکایت eq تسهیلات]
+=     task unit اداره اعتبارات due P3D remind [مهلت] - P1D
+= noted
+
+## late on whichever way the case took
+اپراتور شکایت را با نوع شکایت ثبت می‌کند. اگر نوع شکایت کارت باشد، اداره بانکداری الکترونیک ظرف سه روز بررسی می‌کند. اگر نوع شکایت تسهیلات باشد، اداره اعتبارات ظرف سه روز بررسی می‌کند. اگر بررسی دیر شد به مدیر امور شعب اطلاع داده شود.
+= start: نوع شکایت[کارت/تسهیلات]
+= decision
+=   - if [نوع شکایت eq کارت]
+=     task unit اداره بانکداری الکترونیک due P3D late  notify role مدیر امور شعب
+=   - if [نوع شکایت eq تسهیلات]
+=     task unit اداره اعتبارات due P3D late  notify role مدیر امور شعب
+= noted
+
+## ten working days for an answer from outside
+کارشناس اعتبارات نامه استعلام را به بانک مرکزی می‌فرستد. اگر تا ۱۰ روز کاری پاسخ نرسید رئیس شعبه پرونده را بررسی می‌کند. پس از دریافت پاسخ، رئیس شعبه تصمیم می‌گیرد.
+= start:
+= task role کارشناس اعتبارات
+= wait P10D working
+= task as s1 {پاسخ رسید}
+= task role رئیس شعبه if [پاسخ رسید isFalse]
+= approval role رئیس شعبه
+= noted
+
+## a reminder one day after the deadline is over
+کارمند درخواست را ثبت می‌کند. کارشناس اعتبارات ظرف سه روز بررسی می‌کند. یک روز بعد از پایان مهلت به او یادآوری شود.
+= start:
+= task role کارشناس اعتبارات due P3D late P1D remind
+
+## their manager told two days after the deadline is over
+کارمند درخواست را ثبت می‌کند. کارشناس اعتبارات ظرف سه روز بررسی می‌کند. دو روز بعد از پایان مهلت به مدیرش اطلاع داده شود.
+= start:
+= task role کارشناس اعتبارات due P3D late P2D notify
+
+## the deadline of the approval told after a later step
+کارمند درخواست مرخصی را با تاریخ شروع و تاریخ پایان ثبت می‌کند. مدیر مستقیم تأیید می‌کند و کارشناس منابع انسانی مرخصی را ثبت می‌کند. تأیید مدیر مستقیم باید ظرف دو روز انجام شود.
+= start: تاریخ شروع، تاریخ پایان
+= approval their manager due P2D
+= task role کارشناس منابع انسانی
+
+## the same, until three days before the leave begins
+کارمند درخواست مرخصی را با تاریخ شروع و تاریخ پایان ثبت می‌کند. مدیر مستقیم تأیید می‌کند و کارشناس منابع انسانی مرخصی را ثبت می‌کند. تأیید مدیر مستقیم باید تا سه روز قبل از تاریخ شروع انجام شود.
+= start: تاریخ شروع، تاریخ پایان
+= approval their manager due [تاریخ شروع] - P3D
+= task role کارشناس منابع انسانی
+
+## the same, said of who approves
+کارمند درخواست مرخصی را با تاریخ شروع و تاریخ پایان ثبت می‌کند. مدیر مستقیم تأیید می‌کند و کارشناس منابع انسانی مرخصی را ثبت می‌کند. مدیر مستقیم باید تا سه روز قبل از تاریخ شروع تأیید کند.
+= start: تاریخ شروع، تاریخ پایان
+= approval their manager due [تاریخ شروع] - P3D
+= task role کارشناس منابع انسانی
+
+## who approves has two days, said after a later step
+کارمند درخواست مرخصی را با تاریخ شروع و تاریخ پایان ثبت می‌کند. مدیر مستقیم تأیید می‌کند و کارشناس منابع انسانی مرخصی را ثبت می‌کند. مدیر مستقیم باید ظرف دو روز تأیید کند.
+= start: تاریخ شروع، تاریخ پایان
+= approval their manager due P2D
+= task role کارشناس منابع انسانی
+
+## «مهلتش تا دو روز قبل از» a day of the case
+کارمند درخواست مأموریت را با مقصد و تاریخ شروع مأموریت ثبت می‌کند. مدیر مستقیم او تأیید می‌کند و مهلتش تا دو روز قبل از تاریخ شروع مأموریت است. کارشناس منابع انسانی حکم را صادر می‌کند.
+= start: مقصد، تاریخ شروع مأموریت
+= approval their manager due [تاریخ شروع مأموریت] - P2D
+= task role کارشناس منابع انسانی
+
+## «مهلت تأیید تا دو روز قبل از» a day of the case
+کارمند درخواست مأموریت را با مقصد و تاریخ شروع مأموریت ثبت می‌کند. مدیر مستقیم او درخواست را تأیید می‌کند. مهلت تأیید تا دو روز قبل از تاریخ شروع مأموریت است. کارشناس منابع انسانی حکم را صادر می‌کند.
+= start: مقصد، تاریخ شروع مأموریت
+= approval their manager due [تاریخ شروع مأموریت] - P2D
+= task role کارشناس منابع انسانی
+
+## «تا شروع مرخصی»: a day entered, called by what begins on it
+کارمند درخواست مرخصی را با تاریخ شروع مرخصی و تاریخ پایان مرخصی ثبت می‌کند. مدیر مستقیم باید تا شروع مرخصی تأیید کند. کارشناس منابع انسانی مرخصی را ثبت می‌کند.
+= start: تاریخ شروع مرخصی، تاریخ پایان مرخصی
+= approval their manager due [تاریخ شروع مرخصی]
+= task role کارشناس منابع انسانی
+
+## by a day somebody entered in the same sentence
+حسابدار فاکتور را با مبلغ و تاریخ سررسید ثبت می‌کند و خزانه‌دار تا تاریخ سررسید پرداخت می‌کند.
+= start: فاکتور، مبلغ، تاریخ سررسید
+= task role خزانه‌دار due [تاریخ سررسید]
+
+## «تا پایان مأموریت»: a day entered, called by what ends on it
+کارمند درخواست مأموریت را با مقصد و تاریخ پایان مأموریت ثبت می‌کند. مدیر مستقیم تأیید می‌کند. کارمند تا پایان مأموریت گزارش روزانه را ثبت می‌کند.
+= start: مقصد، تاریخ پایان مأموریت
+= approval their manager
+= task initiator {گزارش روزانه} due [تاریخ پایان مأموریت]
+
+## each of the kinds' offices has three days
+مشتری شکایت می‌کند و اپراتور شکایت را ثبت می‌کند. شکایت یا مربوط به کارت است یا تسهیلات. شکایت کارت را اداره بانکداری الکترونیک بررسی می‌کند و شکایت تسهیلات را اداره اعتبارات. هر کدام باید ظرف سه روز پاسخ بدهند.
+= start:
+= task role اپراتور {نوع شکایت}
+= decision
+=   - if [نوع شکایت eq کارت]
+=     task unit اداره بانکداری الکترونیک due P3D
+=   - if [نوع شکایت eq تسهیلات]
+=     task unit اداره اعتبارات due P3D
+= noted
+
+## all of the kinds' offices have three days
+مشتری شکایت می‌کند و اپراتور شکایت را ثبت می‌کند. شکایت یا مربوط به کارت است یا تسهیلات. شکایت کارت را اداره بانکداری الکترونیک بررسی می‌کند و شکایت تسهیلات را اداره اعتبارات. همه باید ظرف سه روز پاسخ بدهند.
+= start:
+= task role اپراتور {نوع شکایت}
+= decision
+=   - if [نوع شکایت eq کارت]
+=     task unit اداره بانکداری الکترونیک due P3D
+=   - if [نوع شکایت eq تسهیلات]
+=     task unit اداره اعتبارات due P3D
+= noted
+
+## «به واحد مربوط یادآوری شود»: whoever has the step
+کارمند درخواست را ثبت می‌کند. کارشناس اعتبارات ظرف سه روز بررسی می‌کند. یک روز قبل از پایان مهلت به واحد مربوط یادآوری شود.
+= start:
+= task role کارشناس اعتبارات due P3D remind [مهلت] - P1D
+
+## «به کارشناس مربوط یادآوری شود»: whoever has the step
+کارمند درخواست را ثبت می‌کند. کارشناس اعتبارات ظرف سه روز بررسی می‌کند. یک روز قبل از پایان مهلت به کارشناس مربوط یادآوری شود.
+= start:
+= task role کارشناس اعتبارات due P3D remind [مهلت] - P1D
+
+## two more days past the deadline, then the deputy has it
+کارمند درخواست مرخصی را با تاریخ شروع ثبت می‌کند. مدیر مستقیم باید ظرف سه روز تأیید کند. اگر دو روز دیگر هم تأیید نکرد به معاون شعبه برود. سپس کارشناس منابع انسانی مرخصی را ثبت می‌کند.
+= start: تاریخ شروع
+= approval their manager due P3D late P2D reassign role معاون شعبه
+= task role کارشناس منابع انسانی
+
+## the same of a deadline three days before the leave begins
+کارمند درخواست مرخصی را با تاریخ شروع ثبت می‌کند. مدیر مستقیم باید تا سه روز قبل از تاریخ شروع تأیید کند. اگر دو روز دیگر هم تأیید نکرد به معاون شعبه برود. سپس کارشناس منابع انسانی مرخصی را ثبت می‌کند.
+= start: تاریخ شروع
+= approval their manager due [تاریخ شروع] - P3D late P2D reassign role معاون شعبه
+= task role کارشناس منابع انسانی
+
+## silence taken for a yes where a yes and a no each lead to something
+کارمند درخواست خرید را ثبت می‌کند. مدیر مالی ظرف ۲ روز تأیید می‌کند. اگر تا ۲ روز پاسخ نداد خودکار تأیید شود. اگر تأیید کرد کارپرداز خرید می‌کند وگرنه به کارمند اطلاع داده می‌شود.
+= start:
+= approval role مدیر مالی due P2D reject continue late  continue
+= task group کارپردازان if s1 approve
+= notify to initiator if s1 reject
+
+## refused by itself at the deadline, somebody told two days past it
+کارمند درخواست خرید را با شرح و مبلغ ثبت می‌کند. مدیر مالی ظرف ۵ روز تأیید می‌کند. اگر تا ۵ روز تأیید نکرد درخواست خودکار رد شود. اگر ۲ روز از مهلت گذشت به بازرس اطلاع داده شود.
+= start: شرح، مبلغ
+= approval role مدیر مالی due P5D late  end remind [مهلت] + P2D to role بازرس
+
+## a list: one more approval above an amount, said after a numbered line
+کارمند مبلغ وام و علت را ثبت می‌کند. مراحل بعد: ۱- تأیید مدیر مستقیم ۲- بررسی سوابق توسط کارشناس منابع انسانی ۳- تأیید مدیر منابع انسانی. اگر مبلغ وام بیشتر از ۱۰۰ میلیون تومان بود مدیر مالی هم تأیید می‌کند. در آخر اداره مالی وام را واریز می‌کند و به کارمند پیامک می‌شود.
+= start: مبلغ وام، علت
+= approval their manager
+= task role کارشناس منابع انسانی
+= approval role مدیر منابع انسانی
+= approval role مدیر مالی if [مبلغ وام gt ۱۰۰ میلیون تومان]
+= task unit اداره مالی
+= notify to initiator by sms
+
+## a list: a refusal said after the last of a numbered line, a review before it
+کارمند مبلغ وام و علت را ثبت می‌کند. مراحل بعد: ۱- تأیید مدیر مستقیم ۲- بررسی سوابق توسط کارشناس منابع انسانی ۳- تأیید مدیر منابع انسانی. اگر رد کرد به کارمند اطلاع داده می‌شود.
+= start: مبلغ وام، علت
+= approval their manager
+= task role کارشناس منابع انسانی
+= approval role مدیر منابع انسانی reject continue
+= notify to initiator if s3 reject
+
+## a list: the payment last, then what is approved besides above an amount
+فرایند وام: کارمند مبلغ وام و تعداد اقساط را ثبت می‌کند. مراحل: ۱- تأیید مدیر مستقیم ۲- تأیید رئیس شعبه ۳- پرداخت توسط اداره مالی. اگر مبلغ وام بیشتر از ۵۰ میلیون تومان بود مدیر امور شعب هم تأیید می‌کند.
+= start: مبلغ وام، تعداد اقساط
+= approval their manager
+= approval role رئیس شعبه
+= approval role مدیر امور شعب if [مبلغ وام gt ۵۰ میلیون تومان]
+= task unit اداره مالی
+= noted
+
+## a list: a refusal said in the line of one of its stages
+گردش کار خرید: ۱. ثبت درخواست توسط کارمند ۲. تأیید مدیر مالی. اگر رد کرد به کارمند برگردد. ۳. خرید توسط مسئول تدارکات
+= start:
+= approval role مدیر مالی reject initiator
+= task role مسئول تدارکات
+
+## a list: what the requester enters, told after arrows
+ثبت درخواست تنخواه (کارمند) ← تأیید (مدیر مستقیم) ← پرداخت (مسئول تدارکات). کارمند مبلغ و شرح هزینه را وارد می‌کند.
+= start: مبلغ، شرح هزینه
+= approval their manager
+= task role مسئول تدارکات
+
+## a list: what the requester chooses, told after one sentence
+مراحل: ثبت درخواست توسط کارمند، تأیید مدیر بخش ظرف دو روز، صدور کارت توسط کارشناس فناوری اطلاعات. کارمند نوع کارت را انتخاب می‌کند.
+= start: نوع کارت
+= approval role مدیر بخش due P2D
+= task role کارشناس فناوری اطلاعات
+
+## a list: what the requester enters after a numbered line, and what only one kind needs
+فرایند درخواست مرخصی: ۱- ثبت درخواست توسط کارمند ۲- تأیید مدیر بخش ۳- ثبت در سیستم توسط کارشناس منابع انسانی. کارمند نوع مرخصی (استحقاقی، استعلاجی) و تاریخ شروع و تاریخ پایان را وارد می‌کند. اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست می‌کند.
+= start: نوع مرخصی[استحقاقی/استعلاجی]، تاریخ شروع، تاریخ پایان، گواهی پزشک when [نوع مرخصی] = استعلاجی
+= approval role مدیر بخش
+= task role کارشناس منابع انسانی
+
+## a list: what each of two enters, told after lines of their own
+- ثبت درخواست توسط کارمند
+- تأیید مدیر مستقیم
+- پرداخت توسط اداره مالی
+کارمند مبلغ و علت را وارد می‌کند. اداره مالی شماره سند را ثبت می‌کند.
+= start: مبلغ، علت
+= approval their manager
+= task unit اداره مالی {شماره سند}
+
+## a list: how long an approval may take, told after the list
+ثبت درخواست مأموریت (کارمند) ← تأیید (مدیر مستقیم) ← صدور حکم (کارشناس منابع انسانی). کارمند مقصد، تاریخ رفت و تاریخ برگشت را ثبت می‌کند. مدیر مستقیم ظرف یک روز تأیید می‌کند.
+= start: مقصد، تاریخ رفت، تاریخ برگشت
+= approval their manager due P1D
+= task role کارشناس منابع انسانی
+
+## a list: what the requester says of it at the end stays at the end
+ثبت درخواست کالا (کارمند) ← تأیید (مدیر مستقیم) ← تحویل کالا (انباردار). در پایان کارمند رضایت خود را ثبت می‌کند.
+= start:
+= approval their manager
+= task role انباردار
+= task initiator {رضایت}
+
+## a list: no stage of the requester, and what they enter told after it
+فرایند تنخواه: ۱- تأیید مدیر مستقیم ۲- پرداخت توسط اداره مالی ۳- بایگانی توسط دبیرخانه. کارمند مبلغ و شرح هزینه را وارد می‌کند.
+= start: مبلغ، شرح هزینه
+= approval their manager
+= task unit اداره مالی
+= task unit دبیرخانه
+
+## hands between arrows, and what the first enters with what only one kind needs
+کارمند → مدیر مستقیم → کارگزینی. کارمند نوع مرخصی (استحقاقی، استعلاجی) و تاریخ را وارد می‌کند. اگر استعلاجی بود گواهی پزشک را هم پیوست می‌کند. مدیر مستقیم ظرف دو روز تأیید می‌کند.
+= start: نوع مرخصی[استحقاقی/استعلاجی]، تاریخ، گواهی پزشک when [نوع مرخصی] = استعلاجی
+= approval their manager due P2D
+= task unit کارگزینی
+= noted
+
+## a list: a title before a numbered line
+فرایند پرداخت خسارت: ۱- بررسی مدارک توسط کارشناس حقوقی ۲- تأیید رئیس شعبه ۳- پرداخت توسط اداره مالی
+= start:
+= task role کارشناس حقوقی
+= approval role رئیس شعبه
+= task unit اداره مالی
+
+## a list: parted by semicolons
+مراحل فرایند به این صورت است: ثبت درخواست توسط کارمند؛ تایید مدیر مستقیم؛ بررسی کارشناس منابع انسانی؛ تایید نهایی مدیرعامل.
+= start:
+= approval their manager
+= task role کارشناس منابع انسانی
+= approval role مدیرعامل
+
+## a list: parted by semicolons, a sentence after the last of them
+مراحل: ثبت درخواست؛ بررسی مدارک؛ تأیید رئیس شعبه؛ پرداخت وام؛ کارمند مبلغ وام را وارد می‌کند.
+= start: مبلغ وام
+= task role
+= approval role رئیس شعبه
+= task role
+= doubted
+
+## a list: the last two bare works joined by «و»
+ثبت درخواست، بررسی، تأیید و پرداخت
+= start:
+= task role
+= approval role
+= task role
+= doubted
+
+## a list: works done to what is the customer's
+۱- ثبت درخواست توسط مشتری
+۲- تأیید رئیس شعبه
+۳- صدور کارت مشتری
+۴- ارسال پیامک به مشتری
+= start:
+= approval role رئیس شعبه
+= task role
+= notify to initiator by sms
+= doubted
+
+## a list: paid into the customer's account
+۱- ثبت درخواست وام توسط متقاضی
+۲- بررسی مدارک توسط کارشناس اعتبارات
+۳- تأیید رئیس شعبه
+۴- واریز مبلغ وام به حساب مشتری
+= start:
+= task role کارشناس اعتبارات
+= approval role رئیس شعبه
+= task role
+= doubted
+
+## a list: an approval after its condition, no comma between them
+۱- ثبت درخواست وام توسط متقاضی (مبلغ وام، مدت وام)
+۲- بررسی مدارک توسط کارشناس اعتبارات
+۳- اگر مبلغ وام بیش از ۵۰۰ میلیون ریال بود تأیید کمیته اعتباری
+۴- پرداخت وام
+= start: مبلغ وام، مدت وام
+= task role کارشناس اعتبارات
+= approval group کمیته اعتباری if [مبلغ وام gt ۵۰۰ میلیون ریال]
+= task role
+= doubted
+
+## a list: whoever registers, and what in brackets
+درخواست مساعده
+ثبت: کارمند (مبلغ، علت)
+تأیید: مدیر مستقیم
+پرداخت: اداره مالی
+= start: مبلغ، علت
+= approval their manager
+= task unit اداره مالی
+
+## the same marks by a second person with a long title
+ارزیابی عملکرد: کارمند نام و دوره ارزیابی را ثبت می‌کند. مدیر مستقیم به نظم، کیفیت کار و همکاری امتیاز ۱ تا ۵ می‌دهد. مدیر منابع انسانی هم به همان موارد امتیاز می‌دهد. میانگین امتیازها حساب شود.
+= start: نام، دوره ارزیابی
+= task their manager {امتیاز نظم <1..5>، امتیاز کیفیت کار <1..5>، امتیاز همکاری <1..5>}
+= task role مدیر منابع انسانی {امتیاز نظم از نظر مدیر منابع انسانی <1..5>، امتیاز کیفیت کار از نظر مدیر منابع انسانی <1..5>، امتیاز همکاری از نظر مدیر منابع انسانی <1..5>، میانگین امتیازها = ([امتیاز نظم] + [امتیاز کیفیت کار] + [امتیاز همکاری] + [امتیاز نظم از نظر مدیر منابع انسانی] + [امتیاز کیفیت کار از نظر مدیر منابع انسانی] + [امتیاز همکاری از نظر مدیر منابع انسانی]) / 6}
+
+## a remark on every field before the process
+توجه: همه فیلدها اجباری است. کارمند مبلغ و شرح را وارد می‌کند. مدیر مالی تأیید می‌کند.
+= start: مبلغ، شرح
+= approval role مدیر مالی
+
+## until a day of the calendar
+کارمند مبلغ را ثبت می‌کند. مدیر مستقیم تا تاریخ ۱۴۰۵/۰۲/۰۱ تأیید می‌کند.
+= start: مبلغ
+= approval their manager
+= noted
+
+## a list: stages told without a verb after the first sentence
+کارمند درخواست را ثبت می‌کند؛ تأیید مدیر مستقیم؛ استعلام قیمت؛ تأیید مدیر مالی؛ خرید.
+= start:
+= approval their manager
+= task role
+= approval role مدیر مالی
+= task role
+= doubted
+
+## a refusal told last of all, a review between two approvals
+کارمند مبلغ را ثبت می‌کند. مدیر مستقیم تأیید می‌کند. کارشناس منابع انسانی سوابق را بررسی می‌کند. مدیر منابع انسانی تأیید می‌کند. اداره مالی مبلغ را واریز می‌کند. در صورت رد به کارمند پیامک می‌شود.
+= start: مبلغ
+= approval their manager reject continue
+= decision
+=   - if s1 reject
+=     notify to initiator by sms
+=     end
+=   - else
+= task role کارشناس منابع انسانی
+= approval role مدیر منابع انسانی reject continue
+= decision
+=   - if s6 reject
+=     notify to initiator by sms
+=     end
+=   - else
+= task unit اداره مالی
+
+## a list: arrows, then kinds of what the requester enters and what one of them needs
+ثبت درخواست (مشتری) → بررسی (کارشناس اعتبارات) → تأیید (رئیس شعبه) → پرداخت (اداره مالی). مشتری نوع وام (مسکن، خودرو) و مبلغ را وارد می‌کند. اگر نوع وام مسکن بود، مشتری سند ملک را هم پیوست می‌کند. اگر مبلغ بیشتر از ۵۰۰ میلیون تومان بود مدیر امور شعب هم تأیید می‌کند.
+= start: نوع وام[مسکن/خودرو]، مبلغ، سند ملک when [نوع وام] = مسکن
+= task role کارشناس اعتبارات
+= approval role رئیس شعبه
+= approval role مدیر امور شعب if [مبلغ gt ۵۰۰ میلیون تومان]
+= task unit اداره مالی
+= noted
+
+## a purchase is small or large by its amount, the thing named between the amount and the kind
+کارمند درخواست خرید را با مبلغ و شرح ثبت می‌کند. تا ۵۰ میلیون تومان خرید جزئی است و بالاتر از آن عمده. خرید جزئی را مسئول تدارکات تأیید می‌کند و خرید عمده را مدیر مالی.
+= start: مبلغ، شرح
+= decision
+=   - if [مبلغ lte ۵۰ میلیون تومان]
+=     approval role مسئول تدارکات
+=   - if [مبلغ gt ۵۰ میلیون تومان]
+=     approval role مدیر مالی
+
+## what a small and a large purchase mean, the kind told before its amount
+کارمند درخواست خرید را با مبلغ و شرح ثبت می‌کند. خرید جزئی یعنی تا ۵۰ میلیون تومان و خرید عمده یعنی بالاتر از آن. خرید جزئی را مسئول تدارکات تأیید می‌کند و خرید عمده را مدیر مالی.
+= start: مبلغ، شرح
+= decision
+=   - if [مبلغ lte ۵۰ میلیون تومان]
+=     approval role مسئول تدارکات
+=   - if [مبلغ gt ۵۰ میلیون تومان]
+=     approval role مدیر مالی
+
+## kinds listed first, and which of them it is by its amount
+کارمند درخواست خرید را با مبلغ و شرح ثبت می‌کند. خرید دو نوع است: جزئی و عمده. اگر مبلغ تا ۵۰ میلیون تومان باشد خرید جزئی است و اگر بیشتر باشد عمده. خرید جزئی را مسئول تدارکات تأیید می‌کند و خرید عمده را مدیر مالی.
+= start: مبلغ، شرح
+= decision
+=   - if [مبلغ lte ۵۰ میلیون تومان]
+=     approval role مسئول تدارکات
+=   - if [مبلغ gt ۵۰ میلیون تومان]
+=     approval role مدیر مالی
+
+## a short and a long journey by its length, though a number of people is entered before it
+کارمند درخواست سفر را با تعداد همراهان و مدت سفر ثبت می‌کند. سفر کوتاه (تا ۳ روز) را مدیر مستقیم و سفر بلند (بیش از ۳ روز) را معاون شعبه تأیید می‌کند.
+= start: تعداد همراهان، مدت سفر
+= decision
+=   - if [مدت سفر lte ۳ روز]
+=     approval their manager
+=   - if [مدت سفر gt ۳ روز]
+=     approval role معاون شعبه
+
+## a card for some months, though its limit is entered first
+کارمند درخواست کارت اعتباری را با سقف اعتبار و مدت اعتبار ثبت می‌کند. کارت کوتاه‌مدت (تا ۶ ماه) را رئیس شعبه و کارت بلندمدت (بیش از ۶ ماه) را کارشناس اعتبارات تأیید می‌کند.
+= start: سقف اعتبار، مدت اعتبار
+= decision
+=   - if [مدت اعتبار lte ۶ ماه]
+=     approval role رئیس شعبه
+=   - if [مدت اعتبار gt ۶ ماه]
+=     approval role کارشناس اعتبارات
+
+## a short and a long journey, and nobody enters how long it is
+کارمند درخواست سفر را با تعداد همراهان ثبت می‌کند. سفر کوتاه (تا ۳ روز) را مدیر مستقیم و سفر بلند (بیش از ۳ روز) را معاون شعبه تأیید می‌کند.
+= start: تعداد همراهان
+= approval their manager due P3D
+= approval role معاون شعبه if [تعداد روز سفر بلند gt ۳ روز]
+= doubted
+
+## the applicant told last, with the fields they enter between who and the verb
+مدیر مستقیم درخواست مأموریت را تأیید می‌کند. سپس کارشناس منابع انسانی حکم مأموریت را صادر می‌کند. درخواست را خود کارمند با مقصد و تاریخ شروع مأموریت ثبت می‌کند.
+= start: مقصد، تاریخ شروع مأموریت
+= approval their manager
+= task role کارشناس منابع انسانی
+
+## the applicant told last with a field, and an approval due some days before the day they enter
+مدیر مستقیم درخواست مأموریت را تا دو روز قبل از تاریخ شروع مأموریت تأیید می‌کند. سپس کارشناس منابع انسانی حکم مأموریت را صادر می‌کند. درخواست را خود کارمند با مقصد و تاریخ شروع مأموریت ثبت می‌کند.
+= start: مقصد، تاریخ شروع مأموریت
+= approval their manager due [تاریخ شروع مأموریت] - P2D
+= task role کارشناس منابع انسانی
+
+## the start told last, after somebody else registers the request
+مدیر مستقیم درخواست مرخصی را تأیید می‌کند و کارشناس منابع انسانی آن را ثبت می‌کند. کارمند درخواست مرخصی را با تاریخ شروع و تاریخ پایان ثبت می‌کند.
+= start: تاریخ شروع، تاریخ پایان
+= approval their manager
+= task role کارشناس منابع انسانی
+
+## the start told last as what the process begins with
+مدیر مستقیم درخواست مرخصی را تأیید می‌کند و کارشناس منابع انسانی آن را ثبت می‌کند. این فرایند با ثبت درخواست مرخصی توسط کارمند با تاریخ شروع و تاریخ پایان شروع می‌شود.
+= start: تاریخ شروع، تاریخ پایان
+= approval their manager
+= task role کارشناس منابع انسانی
+
+## the first of all told last
+مدیر مستقیم درخواست خرید را تأیید می‌کند. سپس مسئول تدارکات کالا را می‌خرد. البته اول از همه کارمند شرح کالا و مبلغ را وارد می‌کند.
+= start: شرح کالا، مبلغ
+= approval their manager
+= task role مسئول تدارکات
+
+## a report of the employee at the end, where nobody says how it begins, stays the end
+مدیر مستقیم مأموریت را تأیید می‌کند و کارشناس منابع انسانی حکم را صادر می‌کند. کارمند گزارش مأموریت را ثبت می‌کند.
+= start:
+= approval their manager
+= task role کارشناس منابع انسانی
+= task initiator {گزارش مأموریت}
+
+## amount bands told in a list before the applicant, who goes on with what comes after the approval
+خرید بر اساس مبلغ دو دسته دارد:
+- خرد: تا ۱۰ میلیون تومان، تأیید با رئیس شعبه
+- کلان: بیش از ۱۰ میلیون تومان، تأیید با مدیر مالی
+کارمند شعبه شرح خرید و مبلغ را ثبت می‌کند و پس از تأیید، مسئول تدارکات خرید را انجام می‌دهد.
+= start: شرح خرید، مبلغ
+= decision
+=   - if [مبلغ lte ۱۰ میلیون تومان]
+=     approval role رئیس شعبه
+=   - else
+=     approval role مدیر مالی
+= task role مسئول تدارکات
+
+## a decision told before the one who enters what it is made on
+اگر مبلغ خرید بیشتر از ۱۰ میلیون تومان باشد مدیر مالی تأیید می‌کند وگرنه رئیس شعبه. متصدی باجه شرح خرید و مبلغ خرید را ثبت می‌کند.
+= start: شرح خرید، مبلغ خرید
+= decision
+=   - if [مبلغ خرید gt ۱۰ میلیون تومان]
+=     approval role مدیر مالی
+=   - else
+=     approval role رئیس شعبه
+
+## registered by somebody with its fields, without a verb
+ثبت درخواست تنخواه توسط کارمند با مبلغ و شرح هزینه است. مدیر مستقیم او تأیید می‌کند. مدیر مالی مبلغ را پرداخت می‌کند.
+= start: مبلغ، شرح هزینه
+= approval their manager
+= task role مدیر مالی
+
+## the first stage is registering by somebody with its fields, without a verb
+روال درخواست تنخواه سه مرحله دارد. مرحله اول ثبت درخواست تنخواه توسط کارمند با مبلغ و شرح هزینه است. مرحله دوم تأیید مدیر مستقیم است. مرحله سوم پرداخت توسط مدیر مالی است.
+= start: مبلغ، شرح هزینه
+= approval their manager
+= task role مدیر مالی
+
+## kinds of a loan told a line each after a colon
+کارمند درخواست وام را با نوع وام ثبت می‌کند.
+وام ضروری: رئیس شعبه تأیید می‌کند.
+وام مسکن: کمیته اعتباری تأیید می‌کند.
+سپس کارشناس اعتبارات وام را پرداخت می‌کند.
+= start: نوع وام[ضروری/مسکن]
+= decision
+=   - if [نوع وام eq ضروری]
+=     approval role رئیس شعبه
+=   - if [نوع وام eq مسکن]
+=     approval group کمیته اعتباری
+= task role کارشناس اعتبارات
+
+## levels numbered under a heading, one of them called as somebody might be
+کارمند درخواست دسترسی را با نام سامانه و سطح دسترسی ثبت می‌کند. سطوح دسترسی:
+۱- عادی: مدیر مستقیم تأیید می‌کند.
+۲- ویژه: مدیر مستقیم و کارشناس امنیت تأیید می‌کنند.
+۳- مدیر سیستم: مدیر فناوری اطلاعات تأیید می‌کند.
+= start: نام سامانه، سطح دسترسی[عادی/ویژه/مدیر سیستم]
+= decision
+=   - if [سطح دسترسی eq عادی]
+=     approval their manager
+=   - if [سطح دسترسی eq ویژه]
+=     approval their manager
+=     approval role کارشناس امنیت
+=   - if [سطح دسترسی eq مدیر سیستم]
+=     approval manager of اداره فناوری اطلاعات
+
+## kinds a line each: two works for one, one more above an amount for the other, no verb for the rest
+کارمند درخواست وام را با نوع وام و مبلغ ثبت می‌کند.
+- برای وام ضروری: رئیس شعبه تأیید می‌کند. صندوق مبلغ را پرداخت می‌کند.
+- برای وام مسکن: کمیته اعتباری تأیید می‌کند و اگر مبلغ بیشتر از ۵۰۰ میلیون تومان باشد مدیر مالی هم تأیید می‌کند.
+- سایر وام‌ها: تأیید مدیر مالی
+= start: نوع وام[ضروری/مسکن/سایر]، مبلغ
+= decision
+=   - if [نوع وام eq ضروری]
+=     approval role رئیس شعبه
+=     task unit صندوق
+=   - if [نوع وام eq مسکن]
+=     approval group کمیته اعتباری
+= decision
+=   - if ([نوع وام eq مسکن] and [مبلغ gt ۵۰۰ میلیون تومان])
+=     approval role مدیر مالی
+=   - if [نوع وام eq سایر]
+=     approval role مدیر مالی
+
+## kinds in one paragraph, each after its colon, and what comes after all of them
+کارمند درخواست وام را با نوع وام و مبلغ ثبت می‌کند. وام ضروری: رئیس شعبه تأیید می‌کند. وام مسکن: کمیته اعتباری تأیید می‌کند. سپس کارشناس اعتبارات وام را پرداخت می‌کند.
+= start: نوع وام[ضروری/مسکن]، مبلغ
+= decision
+=   - if [نوع وام eq ضروری]
+=     approval role رئیس شعبه
+=   - if [نوع وام eq مسکن]
+=     approval group کمیته اعتباری
+= task role کارشناس اعتبارات
+
+## offices a line each after a colon are no kinds, though a kind is entered
+کارمند درخواست را با نوع قرارداد ثبت می‌کند.
+اداره حقوقی: قرارداد را بررسی می‌کند.
+اداره مالی: مبلغ را پرداخت می‌کند.
+= start: نوع قرارداد
+= task unit اداره حقوقی
+= task unit اداره مالی
+
+## no approval of the unit head needed below a sum, told after a larger sum
+کارمند درخواست خرید را با مبلغ ثبت می‌کند. رئیس واحد تأیید می‌کند. اگر مبلغ بیشتر از ۵۰۰ میلیون تومان باشد مدیرعامل تأیید می‌کند. خرید کمتر از ۱۰ میلیون تومان نیازی به تأیید رئیس واحد ندارد.
+= start: مبلغ
+= approval manager of their unit if [مبلغ gte ۱۰ میلیون تومان]
+= approval role مدیرعامل if [مبلغ gt ۵۰۰ میلیون تومان]
+
+## a short leave needs no approval, whoever it is, told after a longer one
+کارمند درخواست مرخصی را با تعداد روز ثبت می‌کند. مدیر مستقیم تأیید می‌کند. اگر تعداد روز بیشتر از ۵ روز باشد مدیر منابع انسانی هم تأیید می‌کند. مرخصی کمتر از یک روز نیازی به تأیید ندارد.
+= start: تعداد روز
+= approval their manager if [تعداد روز gte یک روز]
+= approval role مدیر منابع انسانی if [تعداد روز gt ۵ روز]
+
+## the approval that is not needed is of somebody nobody asks
+کارمند درخواست خرید را با مبلغ ثبت می‌کند. مدیر مستقیم تأیید می‌کند. اگر مبلغ بیشتر از ۵۰ میلیون تومان باشد مدیر مالی هم تأیید می‌کند. خرید کمتر از ۵ میلیون تومان نیازی به تأیید رئیس شعبه ندارد.
+= start: مبلغ
+= approval their manager
+= approval role مدیر مالی if [مبلغ gt ۵۰ میلیون تومان]
+= doubted
+
+## nothing to approve below an amount, told after who approves how much
+کارمند درخواست خرید را با مبلغ ثبت می‌کند. تا ۵۰ میلیون تومان را رئیس شعبه و بیشتر از آن را مدیر مالی تأیید می‌کند. خرید کمتر از ۵ میلیون تومان نیازی به تأیید ندارد. صندوق پرداخت می‌کند.
+= start: مبلغ
+= decision
+=   - if ([مبلغ gte ۵ میلیون تومان] and [مبلغ lte ۵۰ میلیون تومان])
+=     approval role رئیس شعبه
+=   - if [مبلغ gt ۵۰ میلیون تومان]
+=     approval role مدیر مالی
+= task unit صندوق
+
+## whose each stage is, said once for all of them
+خرید کالا چهار مرحله دارد: ثبت درخواست، استعلام قیمت، تأیید و تحویل کالا. مسئول مرحله اول کارمند، مرحله دوم مسئول تدارکات، مرحله سوم مدیر مالی و مرحله چهارم کارپردازان است.
+= start:
+= task role مسئول تدارکات
+= approval role مدیر مالی
+= task group کارپردازان
+
+## whose each work is, said once for all of them, and then what is done
+مسئول تأیید رئیس شعبه، بررسی کارشناس حقوقی و پرداخت مدیر مالی است. کارمند درخواست را با مبلغ ثبت می‌کند. درخواست بررسی می‌شود، بعد تأیید می‌شود و در پایان مبلغ پرداخت می‌شود.
+= start: مبلغ
+= task role کارشناس حقوقی
+= approval role رئیس شعبه
+= task role مدیر مالی
+
+## whose told first, then what is done in the two halves of one sentence
+مسئول تأیید، رئیس شعبه است و مسئول پرداخت، مدیر مالی. کارمند درخواست را با مبلغ و شرح ثبت می‌کند. ابتدا درخواست بررسی و تأیید می‌شود و سپس مبلغ پرداخت می‌شود.
+= start: مبلغ، شرح
+= approval role رئیس شعبه
+= task role مدیر مالی
+
+## kinds of a leave that is asked for
+کارمند برای مرخصی درخواست می‌دهد: استحقاقی، استعلاجی یا بدون حقوق. درخواست استحقاقی را مدیر مستقیم تأیید می‌کند، استعلاجی را کارشناس منابع انسانی و بدون حقوق را مدیر منابع انسانی.
+= start: نوع مرخصی[استحقاقی/استعلاجی/بدون حقوق]
+= decision
+=   - if [نوع مرخصی eq استحقاقی]
+=     approval their manager
+=   - if [نوع مرخصی eq استعلاجی]
+=     approval role کارشناس منابع انسانی
+=   - if [نوع مرخصی eq بدون حقوق]
+=     approval role مدیر منابع انسانی
+
+## what is left of an amount is the other kind
+کارمند درخواست خرید را با مبلغ ثبت می‌کند. در صورتی که مبلغ تا ۲۰ میلیون تومان باشد خرید جزئی و در غیر این صورت عمده محسوب می‌شود. خرید جزئی را رئیس شعبه و خرید عمده را مدیر مالی تأیید می‌کند.
+= start: مبلغ
+= decision
+=   - if [مبلغ lte ۲۰ میلیون تومان]
+=     approval role رئیس شعبه
+=   - if [مبلغ gt ۲۰ میلیون تومان]
+=     approval role مدیر مالی
+
+## how much each kind of loan may be is no kind by the amount
+کارمند درخواست وام را با نوع وام (ضروری، مسکن) و مبلغ ثبت می‌کند. وام ضروری تا ۵۰ میلیون تومان است و وام مسکن تا ۵۰۰ میلیون تومان. وام ضروری را رئیس شعبه و وام مسکن را کمیته اعتباری تأیید می‌کند.
+= start: نوع وام[ضروری/مسکن]، مبلغ
+= decision
+=   - if [نوع وام eq ضروری]
+=     approval role رئیس شعبه
+=   - if [نوع وام eq مسکن]
+=     approval group کمیته اعتباری
+= doubted
+
+## a payment asked for by a teller, told after its approval
+مدیر مالی پرداخت را تأیید می‌کند و صندوق مبلغ را واریز می‌کند. متصدی درخواست پرداخت را با مبلغ و شماره شبا ثبت می‌کند.
+= start: مبلغ، شماره شبا
+= approval role مدیر مالی
+= task unit صندوق
+
+## a high and an ordinary priority told a line each, by the same one within another time
+مشتری شرح مشکل و اولویت را ثبت می‌کند.
+اولویت بالا: تکنسین ظرف ۲ ساعت رسیدگی می‌کند.
+اولویت عادی: تکنسین ظرف ۲ روز رسیدگی می‌کند.
+= start: شرح مشکل، اولویت[بالا/عادی]
+= decision
+=   - if [اولویت eq بالا]
+=     task role تکنسین due PT2H
+=   - if [اولویت eq عادی]
+=     task role تکنسین due P2D
+
+## approval by the kind of leave, a line each with only who
+تأیید بر اساس نوع مرخصی:
+استحقاقی: مدیر مستقیم
+استعلاجی: کارشناس منابع انسانی
+کارمند درخواست مرخصی را با نوع مرخصی و تاریخ شروع ثبت می‌کند.
+= start: نوع مرخصی[استحقاقی/استعلاجی]، تاریخ شروع
+= decision
+=   - if [نوع مرخصی eq استحقاقی]
+=     approval their manager
+=   - if [نوع مرخصی eq استعلاجی]
+=     approval role کارشناس منابع انسانی
+
+## a list on one line with its fields, then how long one approval may take
+مراحل درخواست خرید: ۱- ثبت درخواست توسط کارمند (نام کالا، تعداد، مبلغ) ۲- تأیید مدیر مستقیم ۳- تأیید مدیر مالی ۴- خرید توسط کارپرداز. مدیر مالی باید ظرف دو روز تأیید کند.
+= start: نام کالا، تعداد، مبلغ
+= approval their manager
+= approval role مدیر مالی due P2D
+= task group کارپردازان
+
+## what one kind alone needs, said with «فقط برای … لازم است»
+کارمند درخواست مرخصی را با نوع مرخصی (استحقاقی، استعلاجی)، تاریخ شروع و تاریخ پایان ثبت می‌کند. گواهی پزشک فقط برای مرخصی استعلاجی لازم است. مدیر مستقیم تأیید می‌کند. اگر تا دو روز جواب نداد به معاون شعبه ارجاع شود.
+= start: نوع مرخصی[استحقاقی/استعلاجی]، تاریخ شروع، تاریخ پایان، گواهی پزشک when [نوع مرخصی] = استعلاجی
+= approval their manager late P2D reassign role معاون شعبه
+
+## who approves how much told first, then who asks
+درخواست‌های خرید تا ۵۰ میلیون تومان را رئیس شعبه و بالای ۵۰ میلیون تومان را مدیر مالی تأیید می‌کند. متقاضی مبلغ و شرح خرید را ثبت می‌کند. بعد از تأیید، کارپرداز خرید را انجام می‌دهد و شماره فاکتور را ثبت می‌کند.
+= start: مبلغ، شرح خرید
+= decision
+=   - if [مبلغ lte ۵۰ میلیون تومان]
+=     approval role رئیس شعبه
+=   - else
+=     approval role مدیر مالی
+= task group کارپردازان {شماره فاکتور}
+
+## the start told last, its fields between who and the verb
+مدیر مستقیم درخواست را تأیید می‌کند و سپس کارشناس منابع انسانی حکم را صادر می‌کند. درخواست را کارمند با مقصد و تاریخ سفر ثبت می‌کند.
+= start: مقصد، تاریخ سفر
+= approval their manager
+= task role کارشناس منابع انسانی
+
+## works with their doers a line each, one thing alone in brackets
+ثبت درخواست وام: متصدی باجه (نام مشتری، کد ملی، مبلغ وام)
+اعتبارسنجی: کارشناس اعتبارات (نتیجه اعتبارسنجی)
+تأیید: رئیس شعبه
+پرداخت: اداره مالی
+= start: نام مشتری، کد ملی، مبلغ وام
+= task role کارشناس اعتبارات {نتیجه اعتبارسنجی}
+= approval role رئیس شعبه
+= task unit اداره مالی
+
+## «تأیید با … اوست و مهلتش دو روز است», then whose the order is
+کارمند درخواست مأموریت را ثبت می‌کند. تأیید با مدیر مستقیم اوست و مهلتش دو روز است. صدور حکم با کارشناس منابع انسانی است.
+= start:
+= approval their manager due P2D
+= task role کارشناس منابع انسانی
+
+## an exemption told before anything is done
+خرید زیر ۱۰۰ میلیون تومان نیاز به تأیید مدیر مالی ندارد. کارمند درخواست خرید را با مبلغ ثبت می‌کند، مدیر مستقیم تأیید می‌کند، بعد مدیر مالی تأیید می‌کند و کارپرداز می‌خرد.
+= start: مبلغ
+= approval their manager
+= approval role مدیر مالی if [مبلغ gte ۱۰۰ میلیون تومان]
+= task group کارپردازان
+
+## a ladder told before whoever enters its amount
+بر اساس مبلغ وام: تا ۲۰۰ میلیون تومان رئیس شعبه، از ۲۰۰ تا ۵۰۰ میلیون تومان مدیر اعتبارات و بیشتر از آن کمیته اعتباری تأیید می‌کند. متصدی باجه درخواست را با نام مشتری و مبلغ وام ثبت می‌کند.
+= start: نام مشتری، مبلغ وام
+= decision
+=   - if [مبلغ وام lte ۲۰۰ میلیون تومان]
+=     approval role رئیس شعبه
+=   - if ([مبلغ وام gt ۲۰۰ میلیون تومان] and [مبلغ وام lte ۵۰۰ میلیون تومان])
+=     approval manager of اداره اعتبارات
+=   - else
+=     approval group کمیته اعتباری
+
+## told to the supplier, then a wait said after its verb, the office again
+انبار رسید کالا را ثبت می‌کند. اگر کالا ناقص بود به تأمین‌کننده ایمیل زده شود و منتظر می‌مانیم تا ۱۰ روز کاری. بعد انبار دوباره کنترل می‌کند.
+= start: رسید کالا، کالا ناقص است
+= notify to initiator by email if [کالا ناقص است isTrue]
+= wait P10D working if [کالا ناقص است isTrue]
+= task unit انبار
+= noted
+
+## «درخواست را هر کارمندی می‌تواند ثبت کند: …» after its approval
+مدیر واحد خرید درخواست را تأیید می‌کند. درخواست را هر کارمندی می‌تواند ثبت کند: شرح کالا، تعداد، فوریت (عادی، فوری). اگر فوری بود تأیید مدیر مالی هم لازم است.
+= start: شرح کالا، تعداد، فوریت[عادی/فوری]
+= approval manager of واحد خرید
+= approval role مدیر مالی if [فوریت eq فوری]
+
+## a request given with its amount and why, a guarantor above an amount
+کارمند درخواست مساعده را با مبلغ و علت می‌دهد. اگر مبلغ بیش از ۲۰ میلیون تومان بود معرفی ضامن هم لازمه. مدیر منابع انسانی تایید میکنه بعد حسابداری واریز میکنه و شماره پیگیری رو ثبت میکنه.
+= start: مبلغ، علت، ضامن when [مبلغ] > ۲۰ میلیون تومان
+= approval role مدیر منابع انسانی
+= task unit حسابداری {شماره پیگیری}
+
+## refused by itself at the deadline, and what comes of a refusal
+کارمند درخواست خرید را ثبت می‌کند. مدیر مالی ظرف ۵ روز تأیید می‌کند. اگر تا ۵ روز تأیید نکرد خودکار رد شود. در صورت رد به کارمند پیامک برود.
+= start:
+= approval role مدیر مالی due P5D reject continue late  end
+= notify to initiator by sms if s1 reject
+
+## an office by its one word does it once more
+کارمند درخواست را ثبت می‌کند. بعد انبار دوباره کنترل می‌کند.
+= start:
+= task unit انبار
+
+## a supplier is nobody of the system: whoever started tells them
+انباردار رسید کالا را ثبت می‌کند. اگر کالا ناقص بود به تأمین‌کننده ایمیل زده شود. مدیر مالی تأیید می‌کند.
+= start: رسید کالا، کالا ناقص است
+= notify to initiator by email if [کالا ناقص است isTrue]
+= approval role مدیر مالی
+= noted
+
+## in speech: a loan asked for with its amount and instalments
+کارمند درخواست وام رو با مبلغ و تعداد اقساط میده. مدیر مالی تایید میکنه.
+= start: مبلغ، تعداد اقساط
+= approval role مدیر مالی
+
+## what one kind alone needs, said with «برای … الزامی است»
+کارمند درخواست مرخصی را با نوع مرخصی (استحقاقی، استعلاجی) ثبت می‌کند. گواهی پزشک برای مرخصی استعلاجی الزامی است. مدیر مستقیم تأیید می‌کند.
+= start: نوع مرخصی[استحقاقی/استعلاجی]، گواهی پزشک when [نوع مرخصی] = استعلاجی
+= approval their manager
+
+## what a kind of journey needs, its condition inside the clause
+کارمند درخواست سفر را با نوع سفر (داخلی، خارجی) و مقصد ثبت می‌کند. شماره گذرنامه در صورت خارجی بودن سفر لازم است. مدیر مستقیم تأیید می‌کند.
+= start: نوع سفر[داخلی/خارجی]، مقصد، شماره گذرنامه when [نوع سفر] = خارجی
+= approval their manager
+
+## three quotations above an amount, the amount said after them
+کارمند درخواست خرید را با مبلغ ثبت می‌کند. سه پیش‌فاکتور برای مبالغ بالای ۵۰ میلیون تومان لازم است. مدیر مالی تأیید می‌کند.
+= start: مبلغ، پیش‌فاکتور <3..> when [مبلغ] > ۵۰ میلیون تومان
+= approval role مدیر مالی
+
+## an approval needed above an amount only
+کارمند درخواست خرید را با مبلغ ثبت می‌کند. تأیید مدیر عامل فقط برای مبالغ بالای ۵۰ میلیون تومان لازم است. مدیر مالی تأیید می‌کند.
+= start: مبلغ
+= approval role مدیر عامل if [مبلغ gt ۵۰ میلیون تومان]
+= approval role مدیر مالی
+
+## one thing alone in brackets after the last of the works
+ثبت درخواست وام: متصدی باجه (نام مشتری، مبلغ وام)
+بررسی: کارشناس اعتبارات (نتیجه بررسی، توضیحات)
+تأیید: رئیس شعبه
+پرداخت: اداره مالی (شماره سند)
+= start: نام مشتری، مبلغ وام
+= task role کارشناس اعتبارات {نتیجه بررسی، توضیحات}
+= approval role رئیس شعبه
+= task unit اداره مالی {شماره سند}
+
+## a wait said after its verb, in working days
+انباردار رسید کالا را ثبت می‌کند. منتظر می‌مانیم تا ۱۰ روز کاری. بعد مدیر انبار کنترل می‌کند.
+= start: رسید کالا
+= wait P10D working
+= task role مدیر انبار
+
+## a wait said after its verb, in one case only
+کارمند درخواست را ثبت می‌کند. اگر مدرک ناقص بود به متقاضی خبر بدهید و منتظر بمانید تا ۵ روز. بعد مدیر مالی تأیید می‌کند.
+= start: مدرک ناقص است
+= notify to initiator if [مدرک ناقص است isTrue]
+= wait P5D if [مدرک ناقص است isTrue]
+= approval role مدیر مالی
+= noted
+
+## what the requester enters, one thing alone, in a sentence after the request
+کارمند درخواست را ثبت می‌کند. کارمند مبلغ را وارد می‌کند. مدیر مالی تأیید می‌کند.
+= start: مبلغ
+= approval role مدیر مالی
+
+## a paper added after the request is a step after it
+کارمند درخواست خرید را ثبت می‌کند. سپس کارمند فاکتور را پیوست می‌کند. مدیر مالی تأیید می‌کند.
+= start:
+= task initiator {فاکتور}
+= approval role مدیر مالی
+
+## a process told as «شامل … است», parted by semicolons
+فرایند خرید شامل ثبت درخواست توسط کارمند؛ تأیید مدیر مستقیم؛ استعلام قیمت توسط کارشناس خرید؛ تأیید مدیر مالی و خرید است.
+= start:
+= approval their manager
+= task role کارشناس خرید
+= approval role مدیر مالی
+= task role
+= doubted
+
+## a process told as «شامل … است», parted by commas
+فرایند خرید شامل ثبت درخواست توسط کارمند، تأیید مدیر مستقیم، استعلام قیمت توسط کارشناس خرید و تأیید مدیر مالی است.
+= start:
+= approval their manager
+= task role کارشناس خرید
+= approval role مدیر مالی
+
+## a process told as «شامل … می‌باشد», the last of its works after «و»
+روند مرخصی شامل ثبت درخواست توسط کارمند، تأیید مدیر مستقیم و ثبت در سیستم توسط کارگزینی می‌باشد.
+= start:
+= approval their manager
+= task unit کارگزینی
+
+## a long name of information among others
+کارمند درخواست را با تاریخ، شرح کامل دلایل درخواست تمدید قرارداد نیروی پیمانی واحد مربوط و مبلغ ثبت می‌کند. مدیر مالی تأیید می‌کند.
+= start: تاریخ، شرح کامل دلایل درخواست تمدید قرارداد نیروی پیمانی واحد، مبلغ
+= approval role مدیر مالی
+
+## «در صورتی که وام مسکن باشد الزامی است» after what it is said of
+کارمند درخواست وام را با مبلغ و نوع وام (مسکن، خودرو) ثبت می‌کند. سند ملک در صورتی که وام مسکن باشد الزامی است. رئیس شعبه تأیید می‌کند.
+= start: مبلغ، نوع وام[مسکن/خودرو]، سند ملک when [نوع وام] = مسکن
+= approval role رئیس شعبه
+
+## «در صورت خارجی بودن سفر» before what it asks for, no comma
+کارمند درخواست سفر را با نوع سفر (داخلی، خارجی) و مقصد ثبت می‌کند. در صورت خارجی بودن سفر شماره گذرنامه لازم است. مدیر مستقیم تأیید می‌کند.
+= start: نوع سفر[داخلی/خارجی]، مقصد، شماره گذرنامه when [نوع سفر] = خارجی
+= approval their manager
+
+## particulars in brackets, by a clerk of the credit office
+متصدی اعتبارات مشخصات (نام مشتری، مبلغ ضمانت‌نامه، تاریخ سررسید) را ثبت می‌کند. رئیس شعبه تأیید می‌کند.
+= start: نام مشتری، مبلغ ضمانت‌نامه، تاریخ سررسید
+= approval role رئیس شعبه
+
+## «اطلاعات وام (…)» by a clerk of the credit office
+متصدی اعتبارات اطلاعات وام (مبلغ، مدت، نرخ سود) را وارد می‌کند. رئیس شعبه تأیید می‌کند.
+= start: مبلغ، مدت، نرخ سود
+= approval role رئیس شعبه
+
+## three quotations are attached, then an amount nobody entered
+کارمند درخواست خرید را ثبت می‌کند. کارشناس خرید سه استعلام قیمت پیوست می‌کند. اگر مبلغ بالای ۲۰۰ میلیون تومان بود کمیسیون معاملات تأیید می‌کند.
+= start:
+= task role کارشناس خرید {استعلام قیمت <3..>، مبلغ}
+= approval group کمیسیون معاملات if [مبلغ gt ۲۰۰ میلیون تومان]
+= noted
+
+## «اطلاعات (نام، مبلغ) را وارد می‌کند»
+کارمند اطلاعات (نام، مبلغ) را وارد می‌کند. رئیس شعبه تأیید می‌کند.
+= start: نام، مبلغ
+= approval role رئیس شعبه
+
+## a repair told as «شامل این مراحل است: …»
+فرایند تعمیر تجهیزات شامل این مراحل است: ثبت خرابی توسط کارمند (نام دستگاه، شرح خرابی)، بررسی توسط تکنسین (علت خرابی)، تأیید هزینه توسط مدیر مالی و تعمیر توسط پیمانکار.
+= start: نام دستگاه، شرح خرابی
+= task role تکنسین {علت خرابی}
+= approval role مدیر مالی
+= task role پیمانکار
+
+## hourly leave: a refusal with its reason, an approval on to the guard
+همکار درخواست مرخصی ساعتی می‌دهد: تاریخ، ساعت شروع، ساعت پایان. مدیر مستقیم ظرف یک روز کاری تأیید یا رد می‌کند. اگر رد شد دلیل را بنویسد و به همکار اطلاع داده شود. اگر تأیید شد نگهبانی ساعت خروج را ثبت کند.
+= start: تاریخ، ساعت شروع، ساعت پایان
+= approval their manager due P1D reject continue
+= notify to initiator if s1 reject
+= task role نگهبانی {ساعت خروج} if s1 approve
+= noted
+
+## a purchase in numbered sentences, an amount nobody entered
+۱. کارشناس خرید سه استعلام قیمت می‌گیرد و پیوست می‌کند.
+۲. مدیر خرید کمترین قیمت را تأیید می‌کند.
+۳. اگر مبلغ بالای ۲۰۰ میلیون تومان بود کمیسیون معاملات هم تأیید می‌کند.
+۴. حسابداری پیش‌پرداخت را واریز می‌کند.
+۵. انبار کالا را تحویل می‌گیرد و رسید صادر می‌کند.
+= start: استعلام قیمت
+= approval role مدیر خرید
+= approval group کمیسیون معاملات if [مبلغ gt ۲۰۰ میلیون تومان]
+= task unit حسابداری
+= task unit انبار
+
+## overtime by the head of each unit, one more approval over four hours
+درخواست اضافه‌کاری را سرپرست هر واحد ثبت می‌کند (نام کارمند، تاریخ، تعداد ساعت، علت). اگر تعداد ساعت بیشتر از ۴ بود مدیر منابع انسانی هم باید تأیید کند. مدیر واحد تأیید می‌کند و کارگزینی در سیستم حضور و غیاب ثبت می‌کند.
+= start: نام کارمند، تاریخ، تعداد ساعت، علت
+= approval role مدیر منابع انسانی if [تعداد ساعت gt ۴]
+= approval manager of their unit
+= task unit کارگزینی
+
+## a guarantee: particulars in brackets, a reminder a week before it falls due
+مشتری درخواست ضمانت‌نامه می‌دهد. متصدی اعتبارات مشخصات (نام مشتری، مبلغ ضمانت‌نامه، ذی‌نفع، تاریخ سررسید) را ثبت می‌کند. کارشناس حقوقی مدارک را بررسی می‌کند. رئیس شعبه تأیید می‌کند. یک هفته قبل از تاریخ سررسید به متصدی اعتبارات یادآوری شود.
+= start:
+= task role متصدی اعتبارات {نام مشتری، مبلغ ضمانت‌نامه، ذی‌نفع، تاریخ سررسید}
+= task role کارشناس حقوقی
+= approval role رئیس شعبه
+= wait [تاریخ سررسید] - P1W
+= notify to role متصدی اعتبارات
+
+## what a mission cost in a table, whose sum decides who approves
+کارمند هزینه‌های مأموریت را در جدولی شامل شرح، تاریخ و مبلغ وارد می‌کند. جمع کل خودکار حساب شود. اگر جمع کل بیشتر از ۱۰ میلیون تومان بود مدیر مالی تأیید کند وگرنه رئیس حسابداری. بعد صندوق پرداخت کند.
+= start: جدول هزینه‌های مأموریت (شرح | تاریخ | مبلغ)، جمع کل = [جدول هزینه‌های مأموریت › مبلغ]
+= decision
+=   - if [جمع کل gt ۱۰ میلیون تومان]
+=     approval role مدیر مالی
+=   - else
+=     approval role رئیس حسابداری
+= task unit صندوق
+
+## goods out: two approve at once, a refusal goes back to the storekeeper
+خروج کالا: انباردار نام کالا، تعداد و گیرنده را ثبت می‌کند. مدیر انبار و حراست هم‌زمان تأیید می‌کنند. اگر یکی از آن‌ها رد کرد به انباردار برگردد. در آخر نگهبان ساعت خروج را ثبت می‌کند.
+= start: نام کالا، تعداد، گیرنده
+= parallel
+=   - and
+=     approval role مدیر انبار reject initiator
+=   - and
+=     approval unit حراست reject initiator
+= task role نگهبان {ساعت خروج}
+
+## a mission: a flight needs one more approval, a report afterwards
+کارمند فرم درخواست مأموریت را پر می‌کند: مقصد، تاریخ رفت، تاریخ برگشت، وسیله سفر (قطار، هواپیما، خودرو). مدیر مستقیم تأیید می‌کند. اگر وسیله سفر هواپیما بود معاون اداری هم تأیید می‌کند. مسئول امور اداری بلیت می‌گیرد و شماره بلیت را وارد می‌کند. بعد از بازگشت کارمند گزارش مأموریت را ثبت می‌کند.
+= start: مقصد، تاریخ رفت، تاریخ برگشت، وسیله سفر[قطار/هواپیما/خودرو]
+= approval their manager
+= approval role معاون اداری if [وسیله سفر eq هواپیما]
+= task role مسئول امور اداری {شماره بلیت}
+= task initiator {گزارش مأموریت}
+= form start «درخواست مأموریت»
+
+## a fault told by telephone, taken down by an operator
+مشتری تلفنی خرابی دستگاه پوز را اعلام می‌کند. اپراتور پشتیبانی نام پذیرنده، شماره پایانه و شرح خرابی را ثبت می‌کند. تکنسین ظرف ۲۴ ساعت مراجعه می‌کند و نتیجه را ثبت می‌کند. اگر تعمیر نشد دستگاه تعویض شود. به پذیرنده پیامک شود.
+= start: خرابی دستگاه پوز
+= task role اپراتور پشتیبانی {نام پذیرنده، شماره پایانه، شرح خرابی}
+= task role تکنسین {نتیجه، تعمیر شد} due PT24H
+= task role  if [تعمیر شد isFalse]
+= notify to initiator by sms
+= doubted
+= noted
+
+## a purchase as «who: what» lines, an approval for amounts above a limit
+درخواست خرید کالا
+۱. کارمند: نام کالا، تعداد، علت نیاز
+۲. مدیر مستقیم: تأیید
+۳. کارشناس خرید: استعلام قیمت از سه فروشنده
+۴. مدیر مالی: تأیید برای مبالغ بیشتر از ۵۰ میلیون تومان
+۵. کارشناس خرید: خرید و ثبت شماره فاکتور
+۶. انباردار: تحویل
+= start: نام کالا، تعداد، علت نیاز
+= approval their manager
+= task role کارشناس خرید {مبلغ}
+= approval role مدیر مالی if [مبلغ gt ۵۰ میلیون تومان]
+= task role کارشناس خرید {شماره فاکتور}
+= task role انباردار
+= noted
+
+## leaving: three offices at once, each of them has two days
+تسویه حساب کارمند: کارمند درخواست می‌دهد. هم‌زمان انبار، حسابداری و فناوری اطلاعات تأیید می‌کنند. بعد مدیر منابع انسانی حکم تسویه را صادر می‌کند. هر کدام دو روز وقت دارند.
+= start:
+= parallel
+=   - and
+=     approval unit واحد انبار due P2D
+=   - and
+=     approval unit حسابداری due P2D
+=   - and
+=     approval unit اداره فناوری اطلاعات due P2D
+= task role مدیر منابع انسانی due P2D
+
+## a contract: back to its writer where it needs mending, then signed
+کارشناس حقوقی پیش‌نویس قرارداد را بارگذاری می‌کند. مدیر حقوقی بررسی می‌کند. اگر اصلاح لازم بود به کارشناس برمی‌گردد. بعد مدیرعامل امضا می‌کند و دبیرخانه شماره قرارداد را ثبت می‌کند.
+= start: پیش‌نویس قرارداد
+= approval manager of اداره حقوقی reject initiator
+= task role مدیرعامل
+= task unit دبیرخانه {شماره قرارداد}
+
+## a complaint of a card: what it turns out to be, in brackets after «را»
+ورکفلو رسیدگی به اعتراض کارت: مشتری در شعبه اعتراض می‌دهد، متصدی شماره کارت، تاریخ تراکنش، مبلغ و علت اعتراض را ثبت می‌کند، کارشناس کارت بررسی می‌کند و نتیجه را (وارد، ناوارد) مشخص می‌کند. اگر وارد بود حسابداری مبلغ را به حساب مشتری برمی‌گرداند. اگر ناوارد بود به مشتری پیامک می‌شود.
+= start:
+= task role متصدی {شماره کارت، تاریخ تراکنش، مبلغ، علت اعتراض}
+= task role کارشناس کارت {نتیجه}
+= decision
+=   - if [نتیجه eq وارد]
+=     task unit حسابداری
+=   - if [نتیجه eq ناوارد]
+=     notify to initiator by sms
+
+## a suggestion: its mark decides whether the committee sees it
+هر کارمندی می‌تواند پیشنهاد بدهد. عنوان، شرح و فایل پیوست را وارد می‌کند. دبیر کمیته پیشنهادها آن را به یکی از کارشناسان ارجاع می‌دهد. کارشناس ظرف یک هفته امتیاز (۱ تا ۱۰) و نظر خود را می‌نویسد. اگر امتیاز بیشتر از ۷ بود کمیته تأیید می‌کند وگرنه پیشنهاد رد می‌شود و به کارمند خبر داده می‌شود.
+= start: عنوان، شرح، فایل پیوست
+= task role دبیر کمیته پیشنهادها
+= task role کارشناس {امتیاز <1..10>، نظر} due P1W
+= decision
+=   - if [امتیاز gt ۷]
+=     approval group کمیته پیشنهادها
+=   - else
+=     notify to initiator
+=     end
+
+## everybody has two days, after two more approvals in one case
+کارمند فرم را پر می‌کند: عنوان پروژه، شماره حساب و تعداد روز. مدیر مالی تاریخ تحویل را می‌نویسد. اگر تعداد روز بیش از ۵ روز بود اداره حقوقی هم تأیید می‌کند. برای تعداد روز بیش از ۵ روز کارشناس حقوقی هم تأیید می‌کند. هر کس ۲ روز وقت دارد.
+= start: عنوان پروژه، شماره حساب، تعداد روز
+= task role مدیر مالی {تاریخ تحویل} due P2D
+= approval unit اداره حقوقی due P2D if [تعداد روز gt ۵ روز]
+= approval role کارشناس حقوقی due P2D if [تعداد روز gt ۵ روز]
+
+## everybody has three working days, whatever was told in between
+مشتری درخواست را ثبت می‌کند. اطلاعات لازم: علت درخواست، عنوان پروژه و مبلغ درخواست. اگه مبلغ درخواست بالای ۲ میلیارد ریال بود مدیر منابع انسانی تأیید می‌کند. مدیر مستقیم بعد از انجام کار شماره سند را وارد می‌کند. اگر مبلغ درخواست بیش از ۲ میلیارد ریال بود رئیس شعبه هم تأیید می‌کند. بیش از ۲ میلیارد ریال، مدیر مالی هم تأیید می‌کند. هر کس سه روز کاری وقت دارد. به خانم رضایی هم اطلاع داده شود.
+= start: علت درخواست، عنوان پروژه، مبلغ درخواست
+= approval role مدیر منابع انسانی due P3D if [مبلغ درخواست gt ۲ میلیارد ریال]
+= task their manager {شماره سند} due P3D
+= approval role رئیس شعبه due P3D if [مبلغ درخواست gt ۲ میلیارد ریال]
+= approval role مدیر مالی due P3D if [مبلغ درخواست gt ۲ میلیارد ریال]
+= notify to person رضایی

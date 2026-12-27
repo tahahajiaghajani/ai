@@ -80,6 +80,9 @@ public sealed class PlanStep
     public PlanNotice? Notice { get; set; }
     /// <summary>wait: ISO 8601 duration, or the day it waits for (<see cref="PlanMoment"/>).</summary>
     public string? Wait { get; set; }
+    /// <summary>wait: a length of time that is counted in working time («۱۰ روز کاری»), not by the clock.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool WaitWorking { get; set; }
     /// <summary>operation: what to do.</summary>
     public PlanOperation? Operation { get; set; }
     /// <summary>decision/parallel: the branches (their steps hold no branches of their own).</summary>
@@ -113,6 +116,25 @@ public sealed partial record PlanMoment(string Label, string? Shift = null, bool
             ? m.Groups["d"].Success ? new PlanMoment(m.Groups["l"].Value, m.Groups["d"].Value.ToUpperInvariant(), m.Groups["s"].Value != "+") : new PlanMoment(m.Groups["l"].Value) : null;
 
     public override string ToString() => Shift is null ? $"[{Label}]" : $"[{Label}] {(Before ? '-' : '+')} {Shift}";
+
+    /// <summary>
+    /// The same moment counted from a deadline that is a time of the same day of the case: where the deadline is «[تاریخ جلسه] - P1D», «[تاریخ جلسه] - P2D» is «[مهلت] - P1D», and
+    /// «[تاریخ جلسه]» a day after it. Null where a shift is no length of time.
+    /// </summary>
+    public PlanMoment? FromDeadline(PlanMoment due) => Moved(Deadline, due, back: true);
+
+    /// <summary>The other way: «[مهلت] - P1D» of a step that is due by «[تاریخ جلسه] - P1D» is «[تاریخ جلسه] - P2D».</summary>
+    public PlanMoment? OfDay(PlanMoment due) => Moved(due.Label, due, back: false);
+
+    private PlanMoment? Moved(string label, PlanMoment by, bool back)
+    {
+        if (by.Shift is null) return this with { Label = label };
+        if (Shift is null) return new(label, by.Shift, back != by.Before);
+        if (!Bpm.Calendar.IsoDuration.TryParse(Shift, out var a) || !Bpm.Calendar.IsoDuration.TryParse(by.Shift, out var b)) return null;
+        var gap = a.Approximate * (Before ? -1 : 1) + b.Approximate * (by.Before == back ? 1 : -1);
+        var whole = gap.Duration();
+        return gap == TimeSpan.Zero ? new(label) : new(label, whole.TotalDays == Math.Floor(whole.TotalDays) ? $"P{whole.TotalDays:0}D" : $"PT{Math.Ceiling(whole.TotalHours):0}H", gap < TimeSpan.Zero);
+    }
 }
 
 public sealed class PlanBranch
@@ -286,7 +308,7 @@ public sealed class PlanSection
     public List<PlanField> Fields { get; set; } = [];
 }
 
-public sealed class PlanField
+public sealed partial class PlanField
 {
     /// <summary>Persian label.</summary>
     public string Label { get; set; } = "";
@@ -323,6 +345,11 @@ public sealed class PlanField
     /// <summary>Asked only when this holds of others of its form: «[نوع مرخصی] = استعلاجی», «[مبلغ] &gt; ۵۰ میلیون تومان», several values with «یا», several of them with
     /// «و»: shown then, and required then if it is; null: always.</summary>
     public string? When { get; set; }
+
+    /// <summary>One comparison of <see cref="When"/>, each where the one before it ended: what is compared, how, and with what («[نوع مرخصی] = استعلاجی یا زایمان»).</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>\[[^\[\]]{1,200}\]|[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)", System.Text.RegularExpressions.RegexOptions.None, ReadingTime.PatternMs)]
+    internal static partial System.Text.RegularExpressions.Regex WhenPart();
+
     /// <summary>grid: what each of its rows holds («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»). A column's own <see cref="Formula"/> is over the others of its row; the form's
     /// formulas name all of a column together («[جدول هزینه‌ها › مبلغ]»: their sum).</summary>
     public List<PlanField> Columns { get; set; } = [];

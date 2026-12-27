@@ -5,6 +5,7 @@ using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 using Raval.Modules.Composer.Reading;
+using Raval.Tests.Core;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Composer.Pipeline;
@@ -276,6 +277,32 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         Assert.Equal("P3D", Assert.Single(Plan.Steps).Due);
     }
 
+    /// <summary>A case a model writes for a field («when»: asked only then) hides it from everybody else: it stands where a sentence of the text says it beside the field, and is left out and
+    /// told where none does — here the rules read nothing of the text, so that all of it is the model's.</summary>
+    [DbFact]
+    public async Task A_case_a_model_writes_for_a_field_is_held_to_the_text()
+    {
+        Start();
+        app.Rules = false;
+        app.Ai.Responder = (r, c) => Answers.IsStructure(r) ? """{"name":"درخواست مرخصی","steps":[{"id":"s1","name":"تأیید مدیر مستقیم","kind":"approval","actor":{"text":"مدیر مستقیم","kind":"initiatorManager"}}]}"""
+            : Answers.IsForms(r) ? """
+              {"forms":[{"ref":"case","title":"فرم مرخصی","role":"case","sections":[{"fields":[
+                {"label":"نوع مرخصی","type":"select","required":true,"step":"start","options":["استحقاقی","استعلاجی"]},
+                {"label":"شماره حساب","type":"text","required":true,"step":"start","when":"[نوع مرخصی] = استحقاقی"},
+                {"label":"گواهی پزشک","type":"file","required":true,"step":"start","when":"[نوع مرخصی] = استعلاجی"}]}]}]}
+              """ : Answers.Default(r, c);
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, "کارمند نوع مرخصی (استحقاقی، استعلاجی) و شماره حساب را وارد می‌کند. اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست می‌کند. مدیر مستقیم تأیید می‌کند.");
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        var fields = Plan.Forms.SelectMany(f => f.Sections).SelectMany(x => x.Fields).ToDictionary(f => f.Label);
+        Assert.Equal((null, true), (fields["شماره حساب"].When, fields["شماره حساب"].Required));
+        Assert.Equal("[نوع مرخصی] = استعلاجی", fields["گواهی پزشک"].When);
+        var notes = (await d.Client.Read(id)).Notes();
+        Assert.Contains(notes, n => n.Contains("شرط پرسیدن «شماره حساب»", StringComparison.Ordinal));
+        Assert.DoesNotContain(notes, n => n.Contains("شرط پرسیدن «گواهی پزشک»", StringComparison.Ordinal));
+    }
+
     [DbFact]
     public async Task What_the_person_did_not_say_is_taken_out_of_a_models_plan()
     {
@@ -350,6 +377,73 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         await d.Client.Answer(alone, new { instruction = "فیلد شماره حساب را هم به فرم آغاز اضافه کن" });
         await app.Drive(alone);
         Assert.Equal(["شرح درخواست", "شماره حساب"], Labels(Plan));
+    }
+
+    /// <summary>«اگر دیر شد به مدیرش اطلاع داده شود»: the engine finds the manager of whoever is late, so the plan names nobody and nothing of the text is left out: no model is asked for the structure,
+    /// and nobody is told that the sentence is not in the process.</summary>
+    [DbTheory]
+    [InlineData("اگر دیر شد به مدیرش اطلاع داده شود.")]
+    [InlineData("اگر تا ۷ روز انجام نداد به مدیر او خبر داده شود.")]
+    [InlineData("یک روز قبل از پایان مهلت به مدیرش یادآوری شود.")]
+    public async Task A_notice_to_the_manager_of_whoever_is_late_is_read_whole(string late)
+    {
+        app.Reset();
+        foreach (var n in Evaluation.ReadingEvaluationTests.Names) app.Directory.Named.Add((n.Kind, n.Name));
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, $"کارمند درخواست خرید را ثبت می‌کند. کارشناس مالی ظرف ۵ روز بررسی می‌کند. {late} بعد کارپرداز خرید می‌کند.");
+        await app.Drive(id);
+        Assert.DoesNotContain(Structure, app.Ai.Features);
+        Assert.DoesNotContain((await d.Client.Read(id)).Notes(), n => n.Contains("در فرایند نیامده است", StringComparison.Ordinal));
+        Assert.True(Plan.Steps[0].Escalation is { Action: "notify", To: null } || Plan.Steps[0].Reminders is [{ Manager: true, To: null }]);
+    }
+
+    /// <summary>The manager of whoever is late is no other manager the text names: one who approves is missed where the plan leaves them out.</summary>
+    [Fact]
+    public void A_manager_who_does_something_is_still_missed()
+    {
+        var reading = new ProcessReading("کارمند درخواست خرید را ثبت می‌کند. مدیر مستقیم تأیید می‌کند. کارشناس مالی ظرف ۵ روز بررسی می‌کند. اگر دیر شد به مدیرش اطلاع داده شود.", [], Evaluation.ReadingEvaluationTests.Names);
+        var plan = ReadingPlanner.Make(reading)!.Plan;
+        var evidence = new TextEvidence(reading);
+        Assert.Empty(evidence.Missing(plan, []));
+        plan.Steps.RemoveAt(0);
+        Assert.Contains("مدیر مستقیم", Assert.Single(evidence.Missing(plan, [])).Words);
+    }
+
+    /// <summary>
+    /// The start form asks for «شرح درخواست» alone. That the text does not say what is entered is told only where it does not: what whoever starts enters at a later step of theirs is named, and
+    /// where, and so is a start that names something no field was read from.
+    /// </summary>
+    [DbTheory]
+    [InlineData("مدیر مستقیم درخواست مأموریت را تأیید می‌کند. سپس کارشناس منابع انسانی حکم مأموریت را صادر می‌کند. در پایان کارمند شماره بلیت و تاریخ بازگشت را ثبت می‌کند.", "«شماره بلیت» و «تاریخ بازگشت» را آغازکننده بعدتر")]
+    [InlineData("کارمند با مراجعه به دبیرخانه درخواست خود را تحویل می‌دهد. مدیر مالی تأیید می‌کند.", "از «کارمند با مراجعه به دبیرخانه درخواست خود را تحویل می‌دهد» فیلدی برای آغاز خوانده نشد")]
+    [InlineData("کارمند درخواست خود را ثبت می‌کند. مدیر مستقیم تأیید می‌کند.", null)]
+    public async Task That_the_text_says_nothing_of_the_start_is_told_only_where_it_does_not(string text, string? told)
+    {
+        Start();
+        app.Ai.Available = false;
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, text);
+        await app.Drive(id);
+        Assert.Contains("شرح درخواست", Labels(Plan));
+        var notes = (await d.Client.Read(id)).Notes();
+        Assert.Equal(told is null, notes.Contains(ComposerPipeline.NoStartNote));
+        var note = Assert.Single(notes, n => n.Contains("«شرح درخواست» گذاشته شد", StringComparison.Ordinal));
+        if (told is not null) Assert.Contains(told, note);
+    }
+
+    /// <summary>What the applicant enters is named, first or last, with a verb or without: whatever is read of it, the text is not said to be silent.</summary>
+    [DbTheory]
+    [InlineData("مدیر مستقیم درخواست مأموریت را تأیید می‌کند. سپس کارشناس منابع انسانی حکم مأموریت را صادر می‌کند. درخواست را خود کارمند با مقصد و تاریخ شروع مأموریت ثبت می‌کند.")]
+    [InlineData("ثبت درخواست تنخواه توسط کارمند با مبلغ و شرح هزینه است. مدیر مستقیم او تأیید می‌کند. مدیر مالی مبلغ را پرداخت می‌کند.")]
+    [InlineData("اگر مبلغ خرید بیشتر از ۱۰ میلیون تومان باشد مدیر مالی تأیید می‌کند وگرنه رئیس شعبه. کارمند شعبه شرح خرید و مبلغ خرید را ثبت می‌کند.")]
+    public async Task A_text_that_names_what_the_applicant_enters_is_not_said_to_be_silent(string text)
+    {
+        Start();
+        app.Ai.Available = false;
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, text);
+        await app.Drive(id);
+        Assert.DoesNotContain((await d.Client.Read(id)).Notes(), n => n.StartsWith("شرح نمی‌گوید در آغاز", StringComparison.Ordinal));
     }
 
     // ------------------------------------------------------------------------------------------ whatever is written

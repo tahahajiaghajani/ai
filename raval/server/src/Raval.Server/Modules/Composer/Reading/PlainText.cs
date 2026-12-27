@@ -205,8 +205,13 @@ internal static partial class PlainText
             }
         var now = LeftOver().Replace(UpToDate().Replace(Compound().Replace(Too().Replace(Joined().Replace(Fold(sb.ToString()), "${m}\u200c"), "${w}ش هم"), "${a}\u200c${b}"), "به\u200cروز"), "مانده");
         now = TakesUp().Replace(now, m => "بردار" + (m.Groups["e"].Success ? m.Groups["e"].Value : m.Groups["s"].Value == "ه" ? "د" : "ند"));
+        now = IsTheirs().Replace(Otherwise().Replace(now, "وگرنه"), "او است");
+        now = Behind().Replace(now, " ${o} ${r} ");
         return TheirUnit().Replace(now, m => $"{m.Groups["h"].Value} {(m.Groups["u"].Success ? m.Groups["u"].Value : m.Groups["s"].Value[..^1] + "ه")} خودش");
     }
+
+    /// <summary>«نتیجه را (وارد، ناوارد) مشخص می‌کند»: what its brackets say belongs to the name before «را».</summary>
+    [GeneratedRegex(@"(?<=[\p{L}\u200c])[ \t]{1,3}(?<r>را|رو)[ \t]{1,3}(?<o>\([^()\n]{2,200}\))[ \t]{1,3}(?=(?:مشخص|تعیین|انتخاب|ثبت|وارد|اعلام|درج|تکمیل|ذکر|می[ \u200c]?نویس|بنویس|می[ \u200c]?کن))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Behind();
 
     /// <summary>«مدیر واحدش»، «رئیس اداره‌اش»، «مدیر بخششان»: the head of their own unit, as «مدیر واحد خودش».</summary>
     [GeneratedRegex(@"(?<![\p{L}\u200c])(?<h>مدیر|رئیس|رییس|سرپرست|معاون|مسئول|مسوول)[ \u00A0]+(?:(?<u>واحد|بخش|اداره|شعبه|دایره|قسمت|دفتر)(?:[\s\u200c]?(?:اش|شان|شون)|ش)|(?<s>ادارش|شعبش))(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex TheirUnit();
@@ -222,6 +227,12 @@ internal static partial class PlainText
 
     /// <summary>«سیستم را به روز می‌کند»: brought up to date.</summary>
     [GeneratedRegex(@"(?<!\p{L})به\s+روز(?=\s*(?:\u200c?رسانی|می[\s\u200c]|کن(?:د|ند|یم)|شود|بشود|بشه|نمای|شد))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex UpToDate();
+
+    /// <summary>«… تأیید می‌کند و گرنه رئیس شعبه»، «و الا …» written apart: the one word that opens the other way.</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])و[ \t\u200c]{1,3}(?:گر[ \t\u200c]{0,2}نه|[اإ]لّ?ا)(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Otherwise();
+
+    /// <summary>«تأیید با مدیر مستقیم اوست و …»: «او است», the verb that ends what is said there.</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])اوست(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex IsTheirs();
 
     /// <summary>«بعدشم»، «آخرشم»، «خودشم» of speech: «بعدش هم».</summary>
     [GeneratedRegex(@"(?<![\p{L}\u200c])(?<w>بعد|آخر|اخر|اول|خود)شم(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Too();
@@ -253,7 +264,7 @@ internal static partial class PlainText
         var words = ComposerText.Words(title).Select(Lexicon.Read).ToList();
         if (words.Count is < 2 or > 9 || words.Any(w => Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "که" or "اگر" or "را" or "باید" or "مرحله" or "گام" or "مراحل")) return null;
         static bool Is(IReadOnlyList<string> w, string[][] phrases) => phrases.Any(p => p.SequenceEqual(w));
-        if (Is(words, Lexicon.Heading) || Is(words, Lexicon.Aside) || Lexicon.Keys.Any(k => Is(words, k.Words)) || words[0] is "نام" or "عنوان" or "موضوع") return null;
+        if (Is(words, Lexicon.Heading) || Is(words, Lexicon.Aside) || ProcessName.Notice(words) || Lexicon.Keys.Any(k => Is(words, k.Words)) || words[0] is "نام" or "عنوان" or "موضوع") return null;
         var read = new ProcessText(text);
         // («HR» is written out in it: the mark stands elsewhere)
         (text, colon) = (read.Source, read.Source.IndexOf(':', StringComparison.Ordinal));
@@ -341,7 +352,7 @@ internal static partial class PlainText
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)
     {
-        var plain = FieldRule.Beside(Staged(Listed(TableText.Rewrite(OnlyRepeated().Replace(text, "${w}")))));
+        var plain = FieldRule.Beside(Staged(Listed(TableText.Rewrite(OnlyRepeated().Replace(AllNeeded().Replace(text, ""), "${w}")))));
         var guessed = false;
         var back = Withdraw(Longer().Replace(plain, m => m.Groups["b"].Value + m.Groups["mid"].Value));
         if (back != plain) { plain = back; guessed = true; }
@@ -378,6 +389,9 @@ internal static partial class PlainText
         plain = IsInHandsOf().Replace(plain, "${n} ");
         return plain == text ? null : (plain, guessed);
     }
+
+    /// <summary>«توجه: همه فیلدها اجباری است.»: as every piece of information is that is not said to be optional.</summary>
+    [GeneratedRegex(@"(?<=^|[.؛!\n])(?>\s*)(?:(?:توجه|تذکر|نکته(?:\s{1,3}مهم)?)\s{0,3}:\s{0,3})?(?:(?:تکمیل|پر\s{1,3}کردن|وارد\s{1,3}کردن)\s{1,3})?(?:همه(?:ٔ|[\s\u200c]?ی)?|تمامی?|کلیه(?:ٔ|[\s\u200c]?ی)?)\s{1,3}(?:فیلد[\s\u200c]?ها(?:ی\s{1,3}فرم)?|اطلاعات(?:\s{1,3}فرم)?|موارد)\s{1,3}(?:اجباری|الزامی|ضروری)\s{0,3}\u200c?(?:است|هست|هستند|اند|می[\s\u200c]?باش(?:د|ند))\s{0,3}(?:[.؛!]|(?=\n)|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex AllNeeded();
 
     private static bool Verb(string word) => ComposerText.Words(word) is { Length: > 0 } w && (Lexicon.Finite.Contains(w[^1]) || Lexicon.JoinedVerb(string.Concat(w)));
 

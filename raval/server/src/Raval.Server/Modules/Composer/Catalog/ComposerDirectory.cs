@@ -17,7 +17,7 @@ namespace Raval.Modules.Composer.Catalog;
 /// - people, groups and units only for someone who may browse the directory (ViewDirectory, as every picker; never an API token); roles, unit
 ///   kinds and skills are the designers' catalogue (the properties panel offers them to anyone designing);
 /// - an answer to actor:&lt;step&gt; (<c>user:&lt;id&gt;</c>, <c>group:</c>, <c>role:</c>, <c>unit:</c>, <c>skill:</c>,
-///   <c>unitManager[:&lt;unit&gt;]</c>, <c>initiator</c>, <c>initiatorManager</c>, <c>previousManager</c>,
+///   <c>unitManager[:&lt;unit or kind of unit&gt;]</c>, <c>initiator</c>, <c>initiatorManager</c>, <c>previousManager</c>,
 ///   <c>managerChain:&lt;n&gt;</c>, or the person's own text) wins once its id exists and is visible to them.
 /// </summary>
 public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDirectory
@@ -30,6 +30,9 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
     public const int MaxOptions = 8;
 
     private const string InitiatorText = "آغازکنندهٔ درخواست";
+
+    /// <summary>The issue code of units without a head: about the organisation, so it is told once however many steps are their heads'.</summary>
+    public const string NoHead = "no_head";
 
     /// <summary>Persian names of the unit kinds the org chart page offers (web admin/shared.tsx UNIT_KINDS).</summary>
     public static readonly IReadOnlyDictionary<string, string[]> KindLabels = new Dictionary<string, string[]>
@@ -59,11 +62,19 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
     public async Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default)
     {
-        var run = new Run(db, who, actor, context, ct);
+        var run = new Run(db, who, actor, context, _headless, ct);
         return await run.Go();
     }
 
-    private sealed class Run(Db db, UserContext me, PlanActor actor, ResolveContext context, CancellationToken ct)
+    /// <summary>What was found of the units without a head, by the kind asked for: every step of a composition finds its people through one directory, and the units are gone through
+    /// once for all of them.</summary>
+    private readonly Dictionary<string, Headless> _headless = new(StringComparer.Ordinal);
+
+    /// <summary>The units whose people have no head of «their own unit»: units with people and no unit of the kind at or above them, and units that are people's own (or their nearest of
+    /// the kind) and have no head. A few names of each, and how many there are.</summary>
+    private sealed record Headless(string[] Without, int WithoutCount, string[] Empty, int EmptyCount);
+
+    private sealed class Run(Db db, UserContext me, PlanActor actor, ResolveContext context, Dictionary<string, Headless> headless, CancellationToken ct)
     {
         private CatalogSnapshot Catalog => context.Catalog;
         private bool Directory => Catalog.CanViewDirectory;
@@ -113,9 +124,11 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
                 case "managerChain" when int.TryParse(tail, out var n):
                     return Chain(n);
                 case "unitManager" when tail.Length == 0:
-                    return Fixed(new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "initiator" }, "مدیر واحد آغازکننده");
+                    return await OwnHead(null);
                 case "unitManager" when id is { } unitId:
                     return Directory && await Unit(unitId) is { } um ? UnitManagerOf(um) : Refused(answer);
+                case "unitManager":
+                    return KindOf(tail) is { } ofKind ? await OwnHead(ofKind) : Refused(answer);
                 case "user" when id is { } userId:
                     return Directory && await User(userId) is { } u ? Person(u) : Refused(answer);
                 case "group" when id is { } groupId:
@@ -363,11 +376,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             var text = !string.IsNullOrWhiteSpace(unit) ? unit! : name;
             var n = Strip(ComposerText.Name(text), Chiefs);
             n = Strip(n, OfNoKind);
-            if (n.Length == 0 || InitiatorWords.Contains(n) || n.Split(' ').All(InitiatorWords.Contains))
-                return Fixed(new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "initiator" }, "مدیر واحد آغازکننده");
-            if (KindOf(n) is { } kind)
-                return Fixed(new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "initiator", ["unitKind"] = kind },
-                    $"مدیر نزدیک‌ترین «{KindLabel(kind)}» بالای آغازکننده");
+            if (n.Length == 0 || InitiatorWords.Contains(n) || n.Split(' ').All(InitiatorWords.Contains)) return await OwnHead(null);
+            if (KindOf(n) is { } kind) return await OwnHead(kind);
             if (!Directory) return NoDirectory("واحد");
             var units = await Units();
             var top = Top(Rank(units, u => u.Name, n), u => u.Name);
@@ -386,6 +396,58 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             if (u.ManagerId is null)
                 _issues.Add(new ComposerIssue(ComposerIssue.Warning, $"برای «{u.Name}» مدیری در نمودار سازمانی تعریف نشده است.", context.StepId));
             return r;
+        }
+
+        /// <summary>
+        /// Whoever heads the unit whoever starts works in, or the nearest unit of a kind at or above it. Where some units have nobody there, the requests of their people stop at the
+        /// step: those units are named, to whoever may browse the directory.
+        /// </summary>
+        private async Task<ActorResolution> OwnHead(string? kind)
+        {
+            if (Directory && await WithoutHead(kind) is var lacking)
+            {
+                void Tell(int count, string lack)
+                {
+                    if (count > 0) _issues.Add(new ComposerIssue(ComposerIssue.Warning, $"{lack}؛ {Stops(count > 1 ? "آن‌ها" : "آن")}.", context.StepId, NoHead));
+                }
+                Tell(lacking.WithoutCount, InNone(lacking, kind));
+                Tell(lacking.EmptyCount, $"برای {Some(lacking.Empty, lacking.EmptyCount)} مدیری در نمودار سازمانی تعریف نشده است");
+            }
+            var rule = new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "initiator" };
+            if (kind is not null) rule["unitKind"] = kind;
+            return Fixed(rule, OwnHeadText(kind));
+        }
+
+        private static string OwnHeadText(string? kind) => kind is null ? "مدیر واحد آغازکننده" : $"مدیر نزدیک‌ترین «{KindLabel(kind)}» بالای آغازکننده";
+
+        /// <summary>What becomes of the requests of these units' people («s3.escalation»: whom the step's being late is told to).</summary>
+        private string Stops(string units) => context.StepId.Contains('.') ? $"اگر کارِ درخواست کارکنان {units} دیر شود کسی باخبر نمی‌شود" : $"درخواست کارکنان {units} در این مرحله می‌ماند";
+
+        /// <summary>«شعبه ونک» در هیچ «اداره»ای نیست.</summary>
+        private static string InNone(Headless lacking, string? kind) => $"{Some(lacking.Without, lacking.WithoutCount)} در هیچ «{KindLabel(kind)}»ای {(lacking.WithoutCount > 1 ? "نیستند" : "نیست")}";
+
+        /// <summary>A few names and how many more: «شعبه بازار»، «شعبه ونک» و ۳ واحد دیگر.</summary>
+        private static string Some(string[] names, int count) => count <= names.Length ? Compile.CompileText.Quoted(names)
+            : $"{string.Join("، ", names.Select(n => $"«{n}»"))} و {Fa(count - names.Length)} واحد دیگر";
+
+        /// <summary>Looks for the heads as the engine does (<c>AssignmentResolver</c>): the nearest unit of the kind on a unit's path, itself first, and its head an active person.</summary>
+        private async Task<Headless> WithoutHead(string? kind)
+        {
+            if (headless.TryGetValue(kind ?? "", out var known)) return known;
+            var rows = (await db.Query<HeadlessRow>("""
+                with lacking as (
+                  select distinct h.id is null as without, coalesce(h.id, me.id) as id, coalesce(h.name, me.name) as name
+                  from iam.org_units me
+                  left join lateral (
+                    select ou.id, ou.name, ou.manager_id, ou.deleted_at from unnest(me.path) with ordinality as p(id, ord) join iam.org_units ou on ou.id = p.id
+                    where case when @kind::text is null then ou.id = me.id else ou.kind = @kind end order by p.ord desc limit 1) h on true
+                  where me.deleted_at is null
+                    and exists (select 1 from iam.users u where u.org_unit_id = me.id and u.status = 'active' and u.deleted_at is null)
+                    and not exists (select 1 from iam.users m where m.id = h.manager_id and h.deleted_at is null and m.status = 'active' and m.deleted_at is null))
+                select without, count(*)::int as count, (array_agg(name order by name, id))[1:4] as names from lacking group by without
+                """, new { kind }, ct)).ToList();
+            var (without, empty) = (rows.Find(r => r.Without), rows.Find(r => !r.Without));
+            return headless[kind ?? ""] = new Headless(without?.Names ?? [], without?.Count ?? 0, empty?.Names ?? [], empty?.Count ?? 0);
         }
 
         private async Task<List<UnitRow>> Units() => [.. await db.Query<UnitRow>(
@@ -421,15 +483,24 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             if (roles.Count > 1)
                 return Ask($"منظور از «{Words}» کدام سمت است؟", roles.Take(MaxOptions).Select(RoleOption).ToList(), allowText: true);
             if (await Other(n, unit, skip: ActorKinds.Role) is { } other) return other;
+            var near = Nearest(Catalog.Roles, r => r.Name, n).Select(RoleOption).ToList();
             // «مدیر بخش»، «رئیس اداره» where no job is called so: whoever heads the unit the one who started works in
-            if (string.IsNullOrWhiteSpace(unit) && n.Split(' ') is [var chief, var place] && Strip(chief, Chiefs).Length == 0 && (Strip(place, OfNoKind).Length == 0 || KindOf(place) is not null))
+            if (string.IsNullOrWhiteSpace(unit) && n.Split(' ') is [var chief, var place] && Strip(chief, Chiefs).Length == 0 && (Strip(place, OfNoKind).Length == 0 ? "" : KindOf(place)) is { } kind)
             {
+                // («رئیس اداره» where some work in no «اداره», as in a branch: who does it for them is asked, not taken to be nobody)
+                if (kind.Length > 0 && (Directory ? await WithoutHead(kind) : null) is not { WithoutCount: 0 } and var lacking)
+                {
+                    return Ask($"سمتی به نام «{Words}» پیدا نشد{(lacking is null ? "" : " و " + InNone(lacking, kind))}؛ منظور کیست؟",
+                    [
+                        .. near.Take(MaxOptions - 2), new QuestionOption("unitManager", OwnHeadText(null), "واحد او از هر نوعی که باشد"),
+                        new QuestionOption("unitManager:" + kind, OwnHeadText(kind), lacking is null ? null : Stops(Some(lacking.Without, lacking.WithoutCount))),
+                    ], allowText: true);
+                }
                 var head = await UnitManagerByName(n, null);
                 _issues.Add(new ComposerIssue(ComposerIssue.Info, $"سمتی به نام «{Words}» تعریف نشده است؛ «{head.Display}» گرفته شد.", context.StepId));
                 return head;
             }
-            return Ask($"سمتی به نام «{Words}» پیدا نشد؛ منظور کدام سمت است؟",
-                Nearest(Catalog.Roles, r => r.Name, n).Select(RoleOption).ToList(), allowText: true);
+            return Ask($"سمتی به نام «{Words}» پیدا نشد؛ منظور کدام سمت است؟", near, allowText: true);
         }
 
         /// <summary>
@@ -747,8 +818,9 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         if (!directory) return found;
         // a group or a unit is worth reading by when the text holds a word that tells it from the others («ونک», not «شعبه»)
         var words = ComposerText.Words(text).ToHashSet(StringComparer.Ordinal);
+        // («کارشناس حقوقی ستاد»: «ستاد مرکزی», whose words tell it from none, is called by its first)
         bool Said(string name) => ComposerText.Words(name) is { Length: > 0 } parts
-            && (parts.All(p => Common.Contains(p)) ? parts.All(words.Contains) : parts.Any(p => p.Length > 1 && !Common.Contains(p) && (words.Contains(p) || words.Any(w => w.Length > 3 && p.Length > 3 && (w.StartsWith(p, StringComparison.Ordinal) || Near1(w, p))))));
+            && (parts.All(p => Common.Contains(p)) ? parts.All(words.Contains) || parts[0] == "ستاد" && words.Contains(parts[0]) : parts.Any(p => p.Length > 1 && !Common.Contains(p) && (words.Contains(p) || words.Any(w => w.Length > 3 && p.Length > 3 && (w.StartsWith(p, StringComparison.Ordinal) || Near1(w, p))))));
         foreach (var name in await db.Query<string>("select name from iam.groups where deleted_at is null order by name, id limit 2000", ct: ct))
             if (Said(name)) found.Add(new DirectoryHint("group", name));
         foreach (var name in await db.Query<string>("select name from iam.org_units where deleted_at is null order by name, id limit 5000", ct: ct))
@@ -916,6 +988,13 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         public Guid Id { get; set; }
         public string Name { get; set; } = "";
         public string? Detail { get; set; }
+    }
+
+    private sealed class HeadlessRow
+    {
+        public bool Without { get; set; }
+        public int Count { get; set; }
+        public string[] Names { get; set; } = [];
     }
 
     private sealed class UnitRow

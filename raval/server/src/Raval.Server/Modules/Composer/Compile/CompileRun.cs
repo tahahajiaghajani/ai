@@ -62,6 +62,7 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
         await ResolveEscalations();
         Timeouts();
         await Reminders();
+        NotTheirOwn();
         CompileConditions();
         ComputeStates();
         var model = BuildModel(name);
@@ -71,9 +72,10 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
     }
 
     // ------------------------------------------------------------------------------------------ issues and questions
+    /// <summary>An issue once; what is only a note is told once however many steps it is about («سمتی به نام «مدیر بخش» تعریف نشده است …»).</summary>
     private void Add(ComposerIssue issue)
     {
-        if (_issueKeys.Add((issue.Severity, issue.Message, issue.Ref, issue.Code))) _issues.Add(issue);
+        if (_issueKeys.Add((issue.Severity, issue.Message, issue.Severity == ComposerIssue.Info ? null : issue.Ref, issue.Code))) _issues.Add(issue);
     }
 
     private void Error(string code, string message, string? reference = null) => Add(new ComposerIssue(ComposerIssue.Error, message, reference, code));
@@ -263,7 +265,7 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
             if (PlanMoment.Of(s.Plan.Due) is { } moment)
             {
                 if (!s.Person) Info($"مهلت «{s.Name}» نادیده گرفته شد: مهلت برای مرحله‌ای است که کسی انجام می‌دهد.", s.Id);
-                else if (Moment(moment, s, $"مهلت «{s.Name}»", wait: false) is { } day) (s.DueBy, s.DueText) = (day.Expr, day.Text);
+                else if (Moment(moment, s, $"مهلت «{s.Name}»", wait: false) is { } day) (s.DueBy, s.DueText, s.DueIn) = (day.Expr, day.Text, day.Length);
                 continue;
             }
             var due = Duration(s.Plan.Due, $"مهلت «{s.Name}»", s.Id);

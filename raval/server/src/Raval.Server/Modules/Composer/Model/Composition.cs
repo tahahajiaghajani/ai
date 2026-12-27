@@ -133,7 +133,7 @@ public sealed record ComposerIssue(string Severity, string Message, string? Ref 
 }
 
 /// <summary>A question the composer cannot settle alone («کدام احمدی؟»). Ids are stable across compilations of the same
-/// plan (actor:&lt;stepId&gt;, form:&lt;ref&gt;, lookup:&lt;label&gt;, operation:&lt;stepId&gt;, process:similar …) so answers keep.</summary>
+/// plan (actor:&lt;stepId&gt;, form:&lt;ref&gt;, lookup:&lt;label&gt;, entered:&lt;label&gt;, operation:&lt;stepId&gt;, process:similar …) so answers keep.</summary>
 public sealed class ComposerQuestion
 {
     public string Id { get; set; } = "";

@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 
@@ -31,6 +32,8 @@ internal sealed partial class ReadingPlanner
     /// condition on something nobody was said to find out, words that changed nothing in the plan. Such a plan is shown, and a
     /// model is asked too where there is one.</summary>
     public List<string> Doubts { get; } = [];
+    /// <summary>Clauses that change nothing because the plan has what they say already.</summary>
+    public HashSet<int> Settled { get; } = [];
     private void Doubt(string? about) { if (about is { Length: > 0 } && !Doubts.Contains(about)) Doubts.Add(about); }
 
     private readonly List<Passage> _skipped = [];
@@ -74,6 +77,7 @@ internal sealed partial class ReadingPlanner
         Renumber();
         Notes.AddRange(reading.Remarks);
         if (reading.Told) Doubt(reading.Text.Raw(0, Math.Min(reading.Text.Tokens.Count, 12) - 1));
+        foreach (var said in reading.Unsure) Doubt(said);
         foreach (var c in reading.Silent().Where(c => !_sayers.Contains(c.Index))) Doubt(reading.Text.Raw(c.At));
         foreach (var words in SecondLook.Doubts(reading, this)) Doubt(words);
         foreach (var told in reading.Untold)
@@ -92,7 +96,7 @@ internal sealed partial class ReadingPlanner
         if (reading.Idle() is { Count: > 0 } idle) Notes.Add($"این جمله‌های شرح در طرح اثری نداشتند: {string.Join("؛ ", idle.Take(3).Select(s => $"«{PlanParser.Short(s, 160)}»"))}. اگر کاری از آن‌ها انتظار دارید، بگویید.");
         // (a length nobody says is the day it was written for)
         reading.Moments.Restore(Plan);
-        foreach (var said in new[] { Notes, Doubts }) for (var i = 0; i < said.Count; i++) said[i] = reading.Moments.Words(said[i]);
+        foreach (var said in new[] { Notes, Doubts }) for (var i = 0; i < said.Count; i++) said[i] = reading.AsWritten(said[i]);
     }
 
     /// <summary>«می‌بیند کتاب موجود است یا نه و امانت را تأیید می‌کند»: the approval says it; a question of its own only where the text goes on about
@@ -739,7 +743,7 @@ internal sealed partial class ReadingPlanner
             // («… را بررسی می‌کند. گواهی باید مهر داشته باشد. اگر مشتری قسط معوق داشته باشد …»: only something nobody does between them)
             || clause.Sentence - last.Passage.Clauses[^1].Sentence == 2 && _reading.Text.Clauses.Where(c => c.Sentence == clause.Sentence - 1).All(_reading.SaysNothing)));
         // («این بار …»: known only later)
-        var waited = placed.LastOrDefault(s => s.Step != before)?.Step.Kind == StepKinds.Wait || fact.StartsWith("این بار ", StringComparison.Ordinal);
+        var waited = placed.LastOrDefault(s => s.Step != before)?.Step.Kind == StepKinds.Wait || fact.StartsWith(AskedAgain, StringComparison.Ordinal);
         // «معاون شعبه مدارک را کنترل می‌کند و اگر مدارک کامل نبود …»: whoever did that work says it there
         if (!about && !waited && last is not null)
         {
@@ -767,8 +771,9 @@ internal sealed partial class ReadingPlanner
             return _facts[key] = when.Condition;
         }
         // (what was waited for is seen by whoever has the case in hand: whoever last worked on it, one of the organisation who opened it, else whoever approved it)
-        var hand = !waited ? null : placed.LastOrDefault(s => s.Step != before && s.Step is { Kind: StepKinds.Task, OnlyIf: null, Actor: { Kind: not ActorKinds.Initiator, Text.Length: > 0 } })
-            ?? (_reading.Passages.Any(p => p.Act == Act.Start && p.Who.Any(w => w.Actor.Kind != ActorKinds.Initiator)) ? null : last);
+        // (not whoever has it on one way of a decision: in the other cases that is nobody)
+        var hand = !waited ? null : placed.LastOrDefault(s => s.Step != before && Plan.Steps.Contains(s.Step) && s.Step is { Kind: StepKinds.Task, OnlyIf: null, Actor: { Kind: not ActorKinds.Initiator, Text.Length: > 0 } })
+            ?? (_reading.Passages.Any(p => p.Act == Act.Start && p.Who.Any(w => w.Actor.Kind != ActorKinds.Initiator)) || last is not null && !Plan.Steps.Contains(last.Step) ? null : last);
         var check = new PlanStep
         {
             Id = NextId(), Kind = StepKinds.Task, Name = PlanParser.Short("بررسی: " + fact, 100)!, Fills = [fact],
@@ -822,8 +827,12 @@ internal sealed partial class ReadingPlanner
         // اگر مراجعه نکرده بود»)
         var step = new PlanStep { Kind = StepKinds.Decision };
         var known = branches.FirstOrDefault(b => b.Condition is { Fact: null, OnOutcome: false })?.Condition?.Condition;
+        // («اگر ۱۰ روز بعد هم پرداخت نکرد … . اگر پرداخت کرد …»: of what is asked again, not of what was known before)
+        var anew = known is not { Field: { } first, Op: ConditionOps.IsTrue } ? null : branches.FirstOrDefault(b => b.Condition is { Fact: { } f, OnOutcome: false, Condition.Op: ConditionOps.IsFalse } && f.StartsWith(AskedAgain, StringComparison.Ordinal) && OneFact(first, f[AskedAgain.Length..]))?.Condition;
         var whens = branches.Select(b => b.Condition is null ? null
             : b.Condition.OnOutcome ? Resolve(b.Condition, step)
+            : anew is not null && b.Condition == anew ? Entered(anew, step)
+            : anew is not null && b.Condition.Condition == known ? PlanParser.Opposite(Entered(anew, step))
             : b.Condition.Fact is not null && known is not null && PlanParser.Opposite(known) is { } turned ? turned : Entered(b.Condition, step)).ToList();
         // «اگر … نه» against a fact already asked: its opposite
         for (var i = 1; i < whens.Count; i++)
@@ -899,7 +908,8 @@ internal sealed partial class ReadingPlanner
                 // («به شرکت ایمیل می‌فرستد»: nor is the company it is for)
                 if (to is { Kind: ActorKinds.Role or ActorKinds.Unit, Name: { } name0 } && (ComposerText.Words(name0) is [var alone0] && Lexicon.Outside.Contains(alone0) || ComposerText.Words(name0) is ["تامین", "کننده"]) && StartedBy() is not null) to = new PlanActor { Text = to.Text, Kind = ActorKinds.Initiator };
                 // «کارمند شعبه درخواست مشتری را ثبت می‌کند. … به مشتری پیامک می‌شود»: the customer is nobody of the system
-                if (to is { Kind: ActorKinds.Initiator } && (Lexicon.Outside.Contains(ComposerText.Words(to.Text).FirstOrDefault() ?? "") || Lexicon.Supplier(to.Text)) && StartedBy() is { } by && !ComposerText.Words(by).Any(Lexicon.Outside.Contains) && ComposerText.Words(by).Any(w => Lexicon.Jobs.Contains(w) || w is "همکار"))
+                if (to is { Kind: ActorKinds.Initiator } && (Lexicon.Outside.Contains(ComposerText.Words(to.Text).FirstOrDefault() ?? "") || Lexicon.Supplier(to.Text)) && StartedBy() is { } by && !ComposerText.Words(by).Any(Lexicon.Outside.Contains) && (Lexicon.Supplier(to.Text) || ComposerText.Words(by).Any(w => Lexicon.Jobs.Contains(w) || w is "همکار")
+                    || _reading.Passages.First(p => p.Act == Act.Start).Who[0].Actor.Kind is ActorKinds.Role or ActorKinds.Unit or ActorKinds.Group or ActorKinds.Person))
                 {
                     // («مسئول رستوران سفارش‌ها را جمع می‌زند و به پیمانکار اعلام می‌کند»: no customer of whoever started, so whoever works with them tells them)
                     if (Lexicon.Supplier(to.Text) && p.Clauses.Count > 0 && _steps.LastOrDefault(s => s.Passage.Person && s.Passage.Index < p.Index && s.Passage.Clauses.Count > 0) is { Step: { Kind: StepKinds.Task or StepKinds.Approval, Actor.Kind: not (ActorKinds.Initiator or ActorKinds.SameAs) } } doer && doer.Passage.Clauses[^1].Sentence == p.Clauses[0].Sentence)
@@ -912,7 +922,7 @@ internal sealed partial class ReadingPlanner
                 return [new PlanStep { Id = NextId(), Kind = StepKinds.Notify, Name = NoticeName(p), Notice = new PlanNotice { To = to, Channel = p.Channel ?? "inbox", Message = Message(p) } }];
             }
             case Act.Wait:
-                return [new PlanStep { Id = NextId(), Kind = StepKinds.Wait, Name = "انتظار " + (p.Pause is null ? "" : DurationWords(p.Pause)), Wait = p.Pause }];
+                return [new PlanStep { Id = NextId(), Kind = StepKinds.Wait, Name = "انتظار " + (p.Pause is null ? "" : DurationWords(p.Pause) + (_reading.InWorkingTime(p) ? " کاری" : "")), Wait = p.Pause, WaitWorking = _reading.InWorkingTime(p) }];
             case Act.End:
                 return [new PlanStep { Id = NextId(), Kind = StepKinds.End, Name = "پایان" }];
             case Act.System:
@@ -939,8 +949,8 @@ internal sealed partial class ReadingPlanner
         var made = new List<PlanStep>();
         if (p.Who.Count == 0)
         {
-            // nobody is named: the same as the one before nobody was named for either, else to be asked
-            var unknown = _steps.LastOrDefault(s => s.Step.Kind is StepKinds.Task or StepKinds.Approval) is { Passage.Who.Count: 0 } before && (before.Step.Kind == StepKinds.Approval) == (p.Act == Act.Approve) && (before.Passage.When == p.When && before.Passage.Otherwise == p.Otherwise || before.Passage is { When: null, Otherwise: false }) ? before.Step : null;
+            // nobody is named: the same as the one before nobody was named for either, else to be asked — so is each stage of a list
+            var unknown = p.Clauses.Any(c => _reading.AsWritten(c) is not null) ? null : _steps.LastOrDefault(s => s.Step.Kind is StepKinds.Task or StepKinds.Approval) is { Passage.Who.Count: 0 } before && (before.Step.Kind == StepKinds.Approval) == (p.Act == Act.Approve) && (before.Passage.When == p.When && before.Passage.Otherwise == p.Otherwise || before.Passage is { When: null, Otherwise: false }) ? before.Step : null;
             while (unknown is { Actor.Step: { } of } && _steps.FirstOrDefault(s => s.Step.Id == of)?.Step is { } first) unknown = first;
             var step = new PlanStep
             {
@@ -950,7 +960,7 @@ internal sealed partial class ReadingPlanner
             step.Name = StepName(p, step.Actor, false);
             made.Add(step);
             Track(step, p, null);
-            if (p.Labels.Count == 0) Doubt(p.Clauses.Count > 0 ? _reading.Text.Raw(p.Clauses[0].At) : step.Name);
+            if (p.Labels.Count == 0) Doubt(p.Clauses.Count > 0 ? _reading.AsWritten(p.Clauses[0]) ?? _reading.Text.Raw(p.Clauses[0].At) : step.Name);
             return made;
         }
         foreach (var who in p.Who)
@@ -1086,6 +1096,8 @@ internal sealed partial class ReadingPlanner
         }
         var text = _reading.Text;
         var by = Called(who) is { Length: > 0 } called ? " " + called : "";
+        // («اخذ ۲۰ درصد پیش‌پرداخت»، «پاسخ به مشتری» of a list: called so, not by the sentence it was written out in)
+        if (!several && p.Clauses.Select(_reading.AsWritten).FirstOrDefault(x => x is not null) is { } listed) return Named(listed, by);
         // «تطبیق امضای نامه با کارشناس حقوقی است»: the work is what is with them
         // (but «وام با امور مالی تسویه می‌شود» has a work of its own)
         if (!several && p.Who is [{ Part: SaidActor.With } with] && p.Clauses.FirstOrDefault(c => c.At.Contains(with.From)) is { } theirs && (!theirs.HasVerb || text.Word(theirs.At[^1]) is not ("شود" or "میشود" or "شوند" or "گردد" or "بشود" or "میشه" or "بشه")))
@@ -1164,6 +1176,7 @@ internal sealed partial class ReadingPlanner
         // («درصد و مدت کسر را ثبت می‌کند»: one word alone tells little)
         if (p.Labels is [{ } one0, { } two0] && ComposerText.Words(one0.Label).Length == 1 && one0.Label.Length + two0.Label.Length <= 40) return PlanParser.Short($"ثبت {one0.Label} و {two0.Label}", 80)!;
         if (p.Labels is [{ YesNo: true } mark]) return PlanParser.Short(ComposerText.Norm(mark.Label) == "کار انجام شد" ? "انجام کار" + (by.Length > 0 ? " توسط" + by : "") : "بررسی: " + mark.Label, 80)!;
+        if (Marks(p.Labels) is { } marks) return PlanParser.Short("ثبت " + marks, 80)!;
         if (p.Labels.Count > 0) return PlanParser.Short("ثبت " + p.Labels[0].Label, 80)!;
         // («آن را به مشتری تحویل دهد و امضای مشتری را بگیرد»: the first of them)
         if (p.Clauses.FirstOrDefault(c => c.HasVerb && _reading.VerbNoun(c) == "تحویل") is { } hands) return Named("تحویل" + (Object(p, hands) is { } o1 ? " " + o1 : ""), by);
@@ -1208,6 +1221,16 @@ internal sealed partial class ReadingPlanner
         }
 
         static string Named(string name, string by) => PlanParser.Short(name.Trim().Split(' ').Length != 1 || by.Length == 0 ? name : Theirs.Contains(ComposerText.Norm(name).Replace(" ", "", StringComparison.Ordinal)) ? (name.EndsWith("ضا", StringComparison.Ordinal) ? name + "ی" : name) + by : name + " توسط" + by, 80)!;
+    }
+
+    /// <summary>«امتیاز نظم، امتیاز کیفیت کار و امتیاز همکاری»: all of them («امتیازها»), and whose they are where each says so («از نظر مدیر منابع انسانی»: «امتیازهای مدیر منابع انسانی»); null for other information.</summary>
+    private static string? Marks(IReadOnlyList<SaidLabel> labels)
+    {
+        var marks = labels.Where(l => l.Formula is null).Select(l => l.Label).ToList();
+        if (marks.Count < 2 || (marks.All(l => l.StartsWith("امتیاز ", StringComparison.Ordinal)) ? "امتیاز" : marks.All(l => l.StartsWith("نمره ", StringComparison.Ordinal)) ? "نمره\u200c" : null) is not { } mark) return null;
+        const string view = " از نظر ";
+        var whose = marks.Select(l => l.IndexOf(view, StringComparison.Ordinal) is > 0 and var at ? l[(at + view.Length)..] : "").Distinct().ToList();
+        return whose is [{ Length: > 0 } one] ? $"{mark}های {one}" : mark + "ها";
     }
 
     /// <summary>Present stems and their infinitives («گذار» → گذاشتن), spoken ones too.</summary>
@@ -1613,15 +1636,27 @@ internal sealed partial class ReadingPlanner
                     foreach (var s in _steps.Where(s => s.Passage == of && !Says(s.Step.OnlyIf, otherwise))) s.Step.OnlyIf = s.Step.OnlyIf is { } has ? new PlanCondition { All = [has, otherwise] } : otherwise;
                 continue;
             }
+            // («خرید زیر ۱۰۰ میلیون تومان نیاز به تأیید مدیر مالی ندارد. کارمند … ثبت می‌کند، … مدیر مالی تأیید می‌کند»: said before what it frees)
+            if (!steps.Any(s => s.Step.Kind == StepKinds.Approval)) steps = [.. _steps.Where(s => s.Passage.Person)];
+            bool Theirs(ReadStep s) => p.Who.Any(w => w.Actor.Kind == s.Step.Actor?.Kind && w.Actor.Name == s.Step.Actor?.Name);
             var target = p.Who.Count > 0
-                ? steps.LastOrDefault(s => p.Who.Any(w => w.Actor.Kind == s.Step.Actor?.Kind && w.Actor.Name == s.Step.Actor?.Name))
+                ? steps.LastOrDefault(Theirs) ?? _steps.FirstOrDefault(s => s.Passage.Person && s.Passage.Index > p.Index && s.Step.Kind == StepKinds.Approval && Theirs(s))
                 : steps.Select((s, i) => (s, i, score: _reading.Text.Covers(s.Step.Name + " " + s.Step.Actor?.Name, clause.At.SkipWhile(i => _reading.Text.Word(i) is not ("نیازی" or "نیاز"))))).Where(x => x.score > 0)
                     .OrderByDescending(x => x.score).ThenByDescending(x => x.i).Select(x => x.s).FirstOrDefault()
                   ?? steps.LastOrDefault(s => s.Step.Kind == StepKinds.Approval);
-            if (target is null) continue;
+            // (nobody of that name approves anything before it)
+            if (target is null) { Doubt(_reading.Text.Raw(clause.At)); continue; }
             var about = new Clause { At = [.. clause.At.TakeWhile(i => _reading.Text.Word(i) is not ("نیازی" or "نیاز"))] };
             var said = p.When is { } when ? ConditionReader.Read(_reading, when, _labels) : ConditionReader.Read(_reading, about, _labels);
-            if (said is { OnOutcome: false, Fact: null } && PlanParser.Opposite(said.Condition) is { } needed) target.Step.OnlyIf ??= needed;
+            if (said is not { OnOutcome: false, Fact: null } || PlanParser.Opposite(said.Condition) is not { } needed) continue;
+            // («… نیازی به تأیید ندارد», after «مدیر مستقیم تأیید می‌کند. اگر … بیشتر از ۵ روز باشد مدیر منابع انسانی هم …»: no approval at all, not only «بررسی حقوقی»; one that is asked for more than that anyway stays as it is)
+            var any = p.Who.Count == 0 && target.Step.Kind == StepKinds.Approval && clause.At.Select(_reading.Text.Word).SkipWhile(w => w is not ("نیازی" or "نیاز")).Skip(2).TakeWhile(w => !Lexicon.Negative.Contains(w)).All(Lexicon.Approve.Contains);
+            foreach (var free in any ? steps.Where(s => s.Step.Kind == StepKinds.Approval) : [target])
+                // (in a way of a decision that such a case never goes)
+                if (free != target && PlanParser.Flatten(Plan.Steps).SelectMany(s => s.Branches).FirstOrDefault(b => b.Steps.Contains(free.Step))?.When is { } way && ConditionRanges.Of(way, said.Condition) == ConditionRelation.Apart) continue;
+                else if (free.Step.OnlyIf is not { } has) free.Step.OnlyIf = needed;
+                else if (ConditionRanges.Of(has, said.Condition) is var lies && lies is not (ConditionRelation.Apart or ConditionRelation.Unknown)) free.Step.OnlyIf = new PlanCondition { All = [has, needed] };
+                else if (lies == ConditionRelation.Apart) Settled.Add(clause.Index);
         }
     }
 
@@ -1665,28 +1700,44 @@ internal sealed partial class ReadingPlanner
         return more.TotalDays == Math.Floor(more.TotalDays) ? $"P{more.TotalDays:0}D" : $"PT{Math.Ceiling(more.TotalHours):0}H";
     }
 
+    /// <summary>What begins the name of a fact that is asked a second time («این بار پرداخت کرد»).</summary>
+    private const string AskedAgain = "این بار ";
+
     /// <summary>«اگر ۱۰ روز بعد هم پرداخت نشد»: waited for and asked again only where it was not so the first time, and what comes of it comes of both.</summary>
     private void Again()
     {
-        const string again = "این بار ";
+        const string again = AskedAgain;
         var all = PlanParser.Flatten(Plan.Steps).ToList();
         foreach (var check in all.Where(s => s.OnlyIf is null && s.Fills.Any(f => f.StartsWith(again, StringComparison.Ordinal))))
         {
             var fact = check.Fills.First(f => f.StartsWith(again, StringComparison.Ordinal));
-            if (all.TakeWhile(s => s != check).Select(s => s.OnlyIf).OfType<PlanCondition>().LastOrDefault(c => c.Field is { } f && (PlanParser.SameLabel(f, fact[again.Length..]) || OneFact(f, fact[again.Length..]))) is not { } first) continue;
+            // (as a condition of a step, or as one way of a decision: «اگر تا ۱۰ روز پرداخت نکرد … تماس می‌گیرد، وگرنه رسید صادر می‌کند»)
+            if (all.TakeWhile(s => s != check).SelectMany(s => s.Branches.Select(b => b.When).Prepend(s.OnlyIf)).OfType<PlanCondition>().LastOrDefault(c => c is { Field: { } f, Op: ConditionOps.IsFalse } && (PlanParser.SameLabel(f, fact[again.Length..]) || OneFact(f, fact[again.Length..]))) is not { } first) continue;
             PlanCondition First() => new() { Text = first.Text, Field = first.Field, Op = first.Op, Value = first.Value };
+            PlanCondition Both(PlanCondition then) => new() { Text = then.Text, All = [First(), then] };
+            bool Reads(PlanCondition? c) => c?.Field is { } f && PlanParser.SameLabel(f, fact);
             var list = Plan.Steps.Contains(check) ? Plan.Steps : all.SelectMany(s => s.Branches).First(b => b.Steps.Contains(check)).Steps;
             if (list.IndexOf(check) is > 0 and var at && list[at - 1] is { Kind: StepKinds.Wait, OnlyIf: null } wait) wait.OnlyIf = First();
             check.OnlyIf = First();
-            foreach (var s in all.SkipWhile(s => s != check).Where(s => s.OnlyIf?.Field is { } f && PlanParser.SameLabel(f, fact)))
-                s.OnlyIf = new PlanCondition { Text = s.OnlyIf!.Text, All = [First(), s.OnlyIf] };
+            foreach (var s in all.SkipWhile(s => s != check).Skip(1))
+            {
+                if (Reads(s.OnlyIf)) s.OnlyIf = Both(s.OnlyIf!);
+                if (!s.Branches.Any(b => Reads(b.When))) continue;
+                // «… و اگر ۱۰ روز بعد هم پرداخت نکرد پرونده بسته می‌شود»: a case that was right the first time was not asked again, and that is no «no» — it goes past the
+                // decision, or the other way where something is done there
+                if (s.Branches.Where(b => !Reads(b.When)).All(b => b.Steps.Count == 0) && s.Branches.Count(b => Reads(b.When)) == 1) s.OnlyIf = s.OnlyIf is { } has ? Both(has) : First();
+                else foreach (var b in s.Branches.Where(b => Reads(b.When)))
+                    if (b.When!.Op == ConditionOps.IsFalse) b.When = Both(b.When);
+                    else if (s.Branches.Any(x => x.Otherwise)) b.When = new PlanCondition { Text = b.When.Text, Any = [new PlanCondition { Text = first.Text, Field = first.Field, Op = ConditionOps.IsTrue }, b.When] };
+                    else (b.When, b.Otherwise, b.Name) = (null, true, "در غیر این صورت");
+            }
         }
     }
 
-    /// <summary>The same thing, said with another verb or without what it is done on («پرداخت کرد» — «پرداخت شد»، «کتاب را پس داد» — «پس داد»).</summary>
+    /// <summary>The same thing, said with another verb or without what it is done on («پرداخت کرد» — «پرداخت شد»، «کتاب را پس داد» — «پس داد»، «کالا را فرستاد» — «فرستاده است»).</summary>
     private static bool OneFact(string first, string then)
     {
-        static List<string> Of(string s) => [.. ComposerText.Words(s).Where(w => w is not ("را" or "رو" or "هم" or "است" or "بود")).Select(w => w is "کرد" or "شد" or "شده" or "کرده" or "نمود" ? "کرد" : w)];
+        static List<string> Of(string s) => [.. ComposerText.Words(s).Where(w => w is not ("را" or "رو" or "هم" or "است" or "بود")).Select(w => w is "کرد" or "شد" or "شده" or "کرده" or "نمود" ? "کرد" : w.Length > 3 && w[^1] == 'ه' ? w[..^1] : w)];
         var (a, b) = (Of(first), Of(then));
         return b.Count > 0 && b.All(a.Contains) && b.Any(w => w != "کرد");
     }
@@ -1725,6 +1776,8 @@ internal sealed partial class ReadingPlanner
             if (!everywhere && !p.Before && p.Every is null)
                 of.AddRange(_steps.Where(s => s != target && s.Step is { Due: not null, Escalation: null } && s.Passage.Index < p.Index && s.Passage is { Person: true, Conditional: true } && target.Passage.Conditional && target.Step.Due is not null
                     && (s.Passage.Clauses.Any(c => c.HasVerb && target.Passage.Clauses.Contains(c) && _reading.Text.Durations.Any(d => c.At.Contains(d.From))) || s.Step.Actor is { } a && target.Step.Actor is { } b && Alike(a, b))));
+            // («کارت را اداره بانکداری … ظرف سه روز بررسی می‌کند. تسهیلات را اداره اعتبارات ظرف سه روز بررسی می‌کند. یک روز قبل از پایان مهلت به او یادآوری شود»: of each of them)
+            if (!everywhere && theirs is null && p.Of is null && p.Clauses.Count > 0 && target.Passage.Clauses.All(c => c.Sentence < p.Clauses[0].Sentence)) of.AddRange(OtherWays(target).Where(s => !of.Contains(s) && (p.Before || p.Every is not null || s.Step.Escalation is null)));
             foreach (var s in of)
             {
                 // (whom the engine tells where nobody is named; whoever asked has the manager the text means)
@@ -1732,6 +1785,16 @@ internal sealed partial class ReadingPlanner
                 Level(s.Step, p, late || to is null || boss ? null : Clone(to), boss, late ? "remind" : p.Channel ?? "remind");
             }
         }
+    }
+
+    /// <summary>The same work on the other ways of the decision a step is one way of, each with a deadline as it has.</summary>
+    private IEnumerable<ReadStep> OtherWays(ReadStep of)
+    {
+        var all = PlanParser.Flatten(Plan.Steps).ToList();
+        var ways = all.FirstOrDefault(d => d.Kind == StepKinds.Decision && d.Branches.Any(b => b.Steps.Contains(of.Step)))?.Branches.Where(b => !b.Steps.Contains(of.Step)).SelectMany(b => b.Steps)
+            // (still steps one after another, each for another choice of the same information)
+            ?? (of.Step.OnlyIf is { } own ? all.TakeWhile(s => s != of.Step).Reverse().TakeWhile(s => s.OnlyIf is { } other && Exclusive(own, other)) : []);
+        return _steps.Where(s => ways.Contains(s.Step) && s.Step.Kind == of.Step.Kind && (s.Step.Due is null) == (of.Step.Due is null) && _reading.SameVerb(s.Passage, of.Passage));
     }
 
     /// <summary>The steps «هر کدام» of a sentence about being late speaks of: those with the deadlines the sentence before (or itself) told; none where it says no such word.</summary>
@@ -1759,26 +1822,40 @@ internal sealed partial class ReadingPlanner
         var early = p.FromStart && due is not null && p.Pause is not null && Sooner(p.Pause, due);
         if (p.Before || p.Every is not null || action is "remind" or "notify" && (early || p is { When: null, FromStart: true }))
         {
+            string? ofDay = null;
             // (a day the case knows, said of a step without a deadline of its own, is its deadline: «یک روز قبل از تاریخ سررسید به او یادآوری شود»)
             if (p.FromStart && _reading.Moments.Is(p.Pause) && PlanMoment.Of(_reading.Moments.Of(p.Pause)) is { } day)
             {
-                var by = new PlanMoment(day.Label).ToString();
-                if (step.Due is null) Notes.Add($"شرح برای «{step.Name}» مهلتی نگفته است؛ «{day.Label}» مهلت آن گذاشته شد تا یادآوری نسبت به آن فرستاده شود.");
-                step.Due ??= by;
-                step.Reminders.Add(new PlanReminder { At = step.Due != by ? day.ToString() : new PlanMoment(PlanMoment.Deadline, day.Shift, day.Before).ToString(), Every = p.Every, To = to, Manager = boss });
-                return;
+                var said = string.Join(' ', p.Clauses.Where(c => c.At.Count > 0).Select(c => _reading.Text.Raw(c.At)));
+                if (step.Due is null)
+                {
+                    Notes.Add($"شرح برای «{step.Name}» مهلتی نگفته است؛ «{day.Label}» مهلت آن گذاشته شد تا یادآوری نسبت به آن فرستاده شود.");
+                    step.Due = new PlanMoment(day.Label).ToString();
+                }
+                // «تا یک روز قبل از تاریخ جلسه سالن را آماده می‌کند. دو روز قبل از تاریخ جلسه به او یادآوری شود»: a day before that deadline
+                if (Since(step.Due, day) is not { } from)
+                {
+                    Notes.Add($"شرح می‌گوید «{PlanParser.Short(said, 100)}»، ولی مهلت «{step.Name}» به «{day.Label}» بسته نیست. یادآوری هر مرحله از رسیدن کار یا از پایان مهلت آن شمرده می‌شود، پس گذاشته نشد؛ بگویید چند روز پیش از پایان مهلت فرستاده شود.");
+                    Doubt(said);
+                    return;
+                }
+                // (after the deadline is over: is it that day they are reminded of, or something else?)
+                if (from is { Shift: not null, Before: false }) Doubt(said);
+                ofDay = from.ToString();
             }
             var reminder = new PlanReminder
             {
-                At = p.Before ? $"[{PlanMoment.Deadline}] - {p.Pause}" : p.FromStart ? due is not null && ProcessText.SameTime(due, p.Pause!) ? $"[{PlanMoment.Deadline}]" : p.Pause!
-                    : p.When is null ? p.Pause ?? "" : step.Due is null ? p.Pause ?? "" : p.Pause is null ? $"[{PlanMoment.Deadline}]" : $"[{PlanMoment.Deadline}] + {p.Pause}",
+                At = ofDay ?? (p.Before ? $"[{PlanMoment.Deadline}] - {p.Pause}" : p.FromStart ? due is not null && ProcessText.SameTime(due, p.Pause!) ? $"[{PlanMoment.Deadline}]" : p.Pause!
+                    : p.When is null ? p.Pause ?? "" : step.Due is null ? p.Pause ?? "" : p.Pause is null ? $"[{PlanMoment.Deadline}]" : $"[{PlanMoment.Deadline}] + {p.Pause}"),
                 Every = p.Every, To = to, Manager = boss,
             };
             if (p.Both) step.Reminders.Add(new PlanReminder { At = reminder.At, Every = reminder.Every });
             step.Reminders.Add(reminder);
             return;
         }
-        var level = new PlanEscalation { After = p.FromStart && step.Due is not null ? due is null ? "" : Past(due, p.Pause!) : p.Pause ?? "", Action = action, To = to };
+        // («تا سه روز قبل از تاریخ شروع تأیید کند. اگر تا تاریخ شروع تأیید نکرد …»: three days past the deadline)
+        var past = p.FromStart && _reading.Moments.Is(p.Pause) && PlanMoment.Of(_reading.Moments.Of(p.Pause)) is { } until && Since(step.Due, until) is { Shift: { } more, Before: false } ? more : "";
+        var level = new PlanEscalation { After = p.FromStart && step.Due is not null ? due is null ? past : Past(due, p.Pause!) : p.Pause ?? "", Action = action, To = to };
         if (step.Escalation is not { } was) { step.Escalation = level; return; }
         static bool Tells(PlanEscalation e) => e.Action is "remind" or "notify";
         // «اگر تا ۲ روز نظر نداد یادآوری شود و اگر تا ۴ روز نظر نداد به معاون ارجاع شود»
@@ -1791,6 +1868,9 @@ internal sealed partial class ReadingPlanner
     }
 
     private static bool Sooner(string a, string b) => IsoDuration.TryParse(a, out var x) && IsoDuration.TryParse(b, out var y) && x.Approximate < y.Approximate;
+
+    /// <summary>A day of the case counted from a step's deadline, where that is a time of the same day («[مهلت] - P1D»); null for any other deadline.</summary>
+    private PlanMoment? Since(string? due, PlanMoment day) => PlanMoment.Of(_reading.Moments.Of(due)) is { } by && PlanParser.SameLabel(by.Label, day.Label) ? day.FromDeadline(by) : null;
 
     // ================================================================== the process's name
 
@@ -1832,7 +1912,7 @@ internal sealed partial class ReadingPlanner
         // («هزینه‌هایش»: whose they are is no name)
         name = Patterns.Replace(name, @"(?<=\p{L}[\u200c]?ها)(?:ی?(?:ش|شان|شون))$", "");
         var said = ComposerText.Words(name).Select(Lexicon.Read).ToList();
-        if (said.Count(w => w is not ("ها" or "های" or "هایی" or "ی")) is < 2 or > 10) return null;
+        if (said.Count(w => w is not ("ها" or "های" or "هایی" or "ی")) is < 2 or > 10 || ProcessName.Notice(said) || ProcessName.Somebody(said[0])) return null;
         // («تأیید پوستر تبلیغاتی شعبه‌ها», but not «تأیید مدیر مالی»)
         if (said is ["تایید" or "بررسی", var of, _, ..] && !Lexicon.Jobs.Contains(of) && !Lexicon.Work.Contains(of) && of is not ("ان" or "این" or "درخواست" or "پرونده" or "نهایی" or "اولیه" or "مدارک") && !said.Any(w => Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "را" or "که" or "به" or "از" or "توسط")) return PlanParser.Short(name, 120);
         if (said[0] is "هر" or "شامل" or "دارای" or "همه" or "این" or "ان" or "من" or "ما" or "خود" or "کسی" or "بقیه" or "سایر" or "مرحله" or "تایید" or "بررسی" or "اطلاع" or "تک" or "وقتی" or "اگر" or "کار" or "کارها" or "چی" or "چه" or "چیست" or "همین" or "همان" or "مثال" or "اینکه" or "انکه" or "کارهای" or "از" or "به" or "در" or "با" or "تا" or "یک" or "برای" or "بین" or "نفر" or "زیر" or "ذیل" or "ان‌ها") return null;
@@ -1899,7 +1979,8 @@ internal sealed partial class ReadingPlanner
         // «کارمند قرارداد را ثبت می‌کند»، «کارمند کالا را سفارش می‌دهد»: what is done with it
         foreach (var c in start.Clauses.Where(c => c.HasVerb && start.Who is [_]))
             if (_reading.VerbNoun(c) is "ثبت" or "اعلام" or "گزارش" or "سفارش" or "معرفی" or "رزرو" or "ارسال" && _reading.VerbNoun(c) is { } does && c.At.FindIndex(i => text.Word(i) == "را") is > 0 and var past1
-                && c.At.Take(past1).Where(i => start.Who.All(w => i < w.From || i > w.To)).SkipWhile(i => text.Starts(i, Lexicon.Leads) > 0).ToList() is { Count: 1 or 2 } thing1 && text.Word(thing1[0]) is not ("درخواست" or "فرم" or "تقاضا" or "اطلاعات" or "پرونده" or "کار" or "موضوع" or "ان" or "این") && !thing1.Any(i => text.Tokens[i].Owned || text.Tokens[i].Comma))
+                // («۱۴۰۵/۰۲/۰۱: …»: when it was written)
+                && c.At.Take(past1).Where(i => start.Who.All(w => i < w.From || i > w.To)).SkipWhile(i => text.Starts(i, Lexicon.Leads) > 0 || text.Tokens[i].Number).ToList() is { Count: 1 or 2 } thing1 && text.Word(thing1[0]) is not ("درخواست" or "فرم" or "تقاضا" or "اطلاعات" or "پرونده" or "کار" or "موضوع" or "ان" or "این") && !thing1.Any(i => text.Tokens[i].Owned || text.Tokens[i].Comma))
                 return PlanParser.Short($"{does} {text.Raw(thing1)}", 120);
         return null;
     }
