@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Raval.Core.Ai;
 using Raval.Core.Persian;
 using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Services;
 using Raval.Modules.Forms.Validation;
@@ -430,7 +431,7 @@ internal sealed partial class CompileRun
             type = needed;
         }
         // (a formula is made of this form's own information)
-        if (string.IsNullOrWhiteSpace(pf.Formula) && Canonical(label, pf.Existing, EffectiveType(label, type), FormAi.InOtherMoney(label, help)) is { } known && Portable(known.Definition, known.Type) is { } def)
+        if (string.IsNullOrWhiteSpace(pf.Formula) && Canonical(label, pf.Existing, EffectiveType(label, type), FormAi.InOtherMoney(label, help), options.Count > 1 || Weighed(label)) is { } known && Portable(known.Definition, known.Type) is { } def)
         {
             // as sensitive as any form that has it, or as its name says («کد ملی»): a copy never loosens the mark
             if (known.Sensitive || FormAi.Suggest(label).Sensitive)
@@ -591,10 +592,12 @@ internal sealed partial class CompileRun
     /// specific as a national code, the known label within it («کد ملی متقاضی»). A near match is used once.
     /// </summary>
     /// <param name="otherMoney">It is an amount in another money: never a field of money, which is in rials.</param>
-    private KnownField? Canonical(string label, string? existingLabel, string type, bool otherMoney)
+    /// <param name="chosen">The text says what it is chosen from, or goes by what was chosen («نوع وام» of «وام ضروری … وام مسکن …»): never a row of another form's list, of which a
+    /// condition knows only whether it was filled in.</param>
+    private KnownField? Canonical(string label, string? existingLabel, string type, bool otherMoney, bool chosen)
     {
         var names = new[] { existingLabel, label }.Select(PersianText.Clean).Where(n => n.Length > 0).Distinct().ToList();
-        var fields = otherMoney ? catalog.Fields.Where(k => k.Type != "currency").ToList() : catalog.Fields;
+        var fields = otherMoney || chosen ? catalog.Fields.Where(k => !(otherMoney && k.Type == "currency" || chosen && k.Type == "lookup")).ToList() : catalog.Fields;
         foreach (var n in names)
         {
             var norm = ComposerText.Norm(n);
@@ -619,6 +622,9 @@ internal sealed partial class CompileRun
         if (best is not null) _nearUsed.Add(best);
         return best;
     }
+
+    /// <summary>A condition of the plan compares it with a value.</summary>
+    private bool Weighed(string label) => Reading.TextEvidence.Conditions(PlanParser.Flatten(plan.Steps)).Any(c => PlanParser.SameLabel(c.Field, label) && c.Op is not (ConditionOps.Empty or ConditionOps.NotEmpty) && (c.Value is not null || c.Values.Count > 0));
 
     /// <summary>The type a plan field ends up with before canonicalisation, as <c>FormAi</c> decides it from the label.</summary>
     private static string EffectiveType(string label, string? type)

@@ -317,6 +317,28 @@ public class FormCompileTests
         Assert.Equal(("lookup", "customers-b"), (J.Str(customer, "type"), J.Str((JsonObject)customer["optionsSource"]!, "formKey")));
     }
 
+    /// <summary>
+    /// «نوع وام» whose kinds the text tells («وام ضروری … وام مسکن …»), where the organisation takes it from a list of its own in another form: a condition cannot look into that list, so the
+    /// form asks for one of the kinds. Without them it is the organisation's list.
+    /// </summary>
+    [Fact]
+    public async Task WhatThePlanChoosesBetweenIsNoRowOfAnotherList()
+    {
+        var types = CatalogForm("loan-types", "انواع وام", "list", CatalogField("name", "نام"));
+        JsonObject Row() => new() { ["type"] = "lookup", ["key"] = "loanType", ["label"] = "نوع وام", ["optionsSource"] = new JsonObject { ["formKey"] = "loan-types", ["valueField"] = "$number", ["labelField"] = "$title" } };
+        var catalog = Catalog(forms: [types], fields: [Known("نوع وام", "loanType", "lookup", Row(), "پروندهٔ وام")]);
+        var decision = new PlanStep { Id = "d", Name = "نوع وام؟", Kind = StepKinds.Decision };
+        decision.Branches.Add(new PlanBranch { Name = "ضروری", When = When("نوع وام", "eq", "ضروری"), Steps = [Approval("s1", "تأیید رئیس", Person("احمدی"))] });
+        decision.Branches.Add(new PlanBranch { Otherwise = true, Name = "وگرنه", Steps = [Approval("s2", "تأیید مدیر", Person("احمدی"))] });
+        var c = await Compile(Plan("وام", [decision], Field("نوع وام", "select", true, null, "ضروری", "مسکن")), catalog);
+        Assert.False(c.HasErrors, Describe(c));
+        Assert.Equal("select", FieldOf(c, "نوع وام").Type);
+        Assert.Equal(["ضروری", "مسکن"], FieldOf(c, "نوع وام").Options);
+        // (nothing goes by it)
+        var plain = await Compile(Plan("وام", [Approval("s1", "تأیید", Person("احمدی"))], Field("نوع وام", "text", true)), catalog);
+        Assert.Equal("lookup", FieldOf(plain, "نوع وام").Type);
+    }
+
     [Fact]
     public async Task AStepFormHoldsTheDataOfItsStepOnly()
     {

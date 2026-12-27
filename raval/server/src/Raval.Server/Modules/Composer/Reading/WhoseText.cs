@@ -108,6 +108,9 @@ internal static partial class WhoseText
     [GeneratedRegex(@"(?<=^|[.\n؛]\s*(?:سپس\s+|بعد\s+)?)(?<p>[^\s.،؛:\n][^.،؛:\n]{1,50}?)\s+" + Time + @"\s*[،,]?\s+(?=[^.؛\n]{2,160}\s(?:را|رو)\s)")] private static partial Regex AtTime();
     /// <summary>«درخواست بررسی می‌شود»: something done, by nobody named.</summary>
     [GeneratedRegex(@"\s(?<v>\S+\s+(?:می[\s\u200c]?)?(?:شود|گردد|شه|شوند|گیرد))$")] private static partial Regex Passive();
+    /// <summary>The same anywhere in a sentence, what is done together with it too («بررسی و تأیید می‌شود»).</summary>
+    [GeneratedRegex(@"(?<!\s)(?>\s+)(?<v>(?:(?:بررسی|کنترل|ارزیابی|بازبینی|رسیدگی|تأیید|تایید)(?>\s+)و(?>\s+))?(?<n>[\p{L}\u200c]+)(?>\s+)(?:می[\s\u200c]?)?(?:شود|گردد|شه|شوند|گیرد))(?=(?>\s*)(?:$|[،,])|(?>\s+)و(?>\s))")] private static partial Regex PassiveIn();
+    [GeneratedRegex(@"[،,](?>\s*)(?:و(?>\s+))?|(?<!\s)(?>\s+)و(?>\s+)(?=(?:سپس|بعد|پس(?>\s+)از|در(?>\s+)نهایت|در(?>\s+)پایان)\s)")] private static partial Regex Parts();
     /// <summary>«فرایند چهار مرحله دارد: ثبت درخواست، بررسی مدارک، تأیید و پرداخت», «مراحل: …».</summary>
     [GeneratedRegex(@"^(?<i>[^:\n]{0,80}?(?:مراحل|مرحله|گام)[^:\n]{0,40})[:：][ \t]*(?<l>[^\n.]{8,600})(?<e>\.?)[ \t]*(?=$|\s)", RegexOptions.Multiline)] private static partial Regex Told();
     [GeneratedRegex(@"(?<=^|[\s:：.،؛])\(?(?<n>[0-9۰-۹]{1,2})\s*[)\-–.]\s*(?=\p{L})")] private static partial Regex Counted();
@@ -496,7 +499,16 @@ internal static partial class WhoseText
     {
         var s = said.Trim();
         if (s.Length is < 6 or > 700 || !Any().IsMatch(s) || When().IsMatch(s)) return null;
-        if (One(s, null, names) is { } one) return [one];
+        // («مسئول تأیید رئیس شعبه، بررسی کارشناس حقوقی و پرداخت مدیر مالی است»: whose it is, said once for all of them)
+        var once = Regex.Match(s, "^" + Head + @"(?>\s+)").Value;
+        if (once.Length > 0 && Each(s, once, names) is { } several) return several;
+        return One(s, null, names) is { } one ? [one] : Each(s, once, names);
+    }
+
+    /// <summary>Several of them in one sentence.</summary>
+    /// <param name="once">«مسئول», where it is said of the first alone.</param>
+    private static List<Given>? Each(string s, string once, IReadOnlyList<(string Kind, string Name)> names)
+    {
         // («مسئول مرحله اول کارمند، مسئول مرحله دوم کارشناس و … است»، «تأیید را به مدیر مالی بسپار و خرید را به کارپردازان»: the verb is said once)
         var cuts = Between().Matches(s).ToList();
         if (cuts.Count is 0 or > 24) return null;
@@ -506,7 +518,8 @@ internal static partial class WhoseText
         for (var i = 0; i <= cuts.Count; i++)
         {
             var part = s[from..(i < cuts.Count ? cuts[i].Index : s.Length)];
-            var given = One(part, verb, names);
+            // («… | مرحله دوم مسئول تدارکات، | … و مرحله چهارم کارپردازان است»)
+            var given = One(part, verb, names) ?? (found.Count > 0 && once.Length > 0 ? One(once + part.TrimStart(), verb, names) : null);
             if (given is null) continue;
             if (Regex.Match(part, @"\s(?<v>" + Gives + @")\s*$", RegexOptions.IgnoreCase) is { Success: true } gives) verb = gives.Groups["v"].Value;
             found.Add(given);
@@ -639,12 +652,16 @@ internal static partial class WhoseText
             var body = Mark().Match(p.Said) is { Success: true } mark ? p.Said[mark.Length..] : p.Said;
             // («۳- تأیید»)
             if (body.Length < p.Said.Length && ComposerText.Norm(body) == words) { p.Said = $"{p.Said.TrimEnd()} توسط {g.Who}{tail}"; return true; }
-            // («سپس درخواست تأیید می‌شود. مسئول تأیید مدیر مالی است»)
-            if (tail is null && StagesText.Work(work) is { } w && w.Words >= ComposerText.Words(work).Length && Passive().Match(p.Said) is { Success: true } passive && Lexicon.Read(ComposerText.Words(passive.Groups["v"].Value)[0]) == Lexicon.Read(w.Noun) && Doer(p.Said, names) is null)
-            {
-                p.Said = $"{p.Said[..passive.Index]} توسط {g.Who} {passive.Groups["v"].Value}";
-                return true;
-            }
+            // («سپس درخواست تأیید می‌شود. مسئول تأیید مدیر مالی است»، «ابتدا درخواست بررسی و تأیید می‌شود | و سپس مبلغ پرداخت می‌شود»: in the part of the sentence that says it)
+            if (tail is null && StagesText.Work(work) is { } w && w.Words >= ComposerText.Words(work).Length)
+                foreach (Match done in PassiveIn().Matches(p.Said))
+                {
+                    if (Lexicon.Read(ComposerText.Words(done.Groups["n"].Value)[0]) != Lexicon.Read(w.Noun)) continue;
+                    var part = Parts().Matches(p.Said[..done.Index]).LastOrDefault() is { } cut ? cut.Index + cut.Length : 0;
+                    if (Doer(p.Said[part..(done.Index + done.Length)], names) is not null) continue;
+                    p.Said = $"{p.Said[..done.Index]} توسط {g.Who} {p.Said[done.Groups["v"].Index..]}";
+                    return true;
+                }
         }
         return false;
     }

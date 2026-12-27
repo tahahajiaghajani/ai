@@ -91,10 +91,12 @@ internal sealed partial class LadderText
         for (var s = 0; s < sentences.Count; s++)
         {
             var rungs = Ranges(sentences[s]);
-            if (rungs.Count == 0) continue;
+            if (rungs.Count == 0 || Frees(sentences[s], true)) continue;
             // the lines, or the sentences, after it that go on with it
+            // («… نیازی به تأیید ندارد», told after them: it frees those who approve before them too, so it is no rung; one that names whose is never one)
             var last = s;
-            while (last + 1 < sentences.Count && _text.Starts(sentences[last + 1].From, Lexicon.Next) == 0 && Ranges(sentences[last + 1]) is { Count: > 0 } more && (Short(sentences[last + 1]) || more[0].Side is Side.OverThat or Side.BelowThat or Side.Rest)) { rungs.AddRange(more); last++; }
+            var approved = Enumerable.Range(0, sentences[s].From).Any(i => Lexicon.Approve.Contains(W(i)));
+            while (last + 1 < sentences.Count && !Frees(sentences[last + 1], !approved) && _text.Starts(sentences[last + 1].From, Lexicon.Next) == 0 && Ranges(sentences[last + 1]) is { Count: > 0 } more && (Short(sentences[last + 1]) || more[0].Side is Side.OverThat or Side.BelowThat or Side.Rest)) { rungs.AddRange(more); last++; }
             if (rungs.Count < 2 || !rungs.Any(r => r.A is not null) || Plain(sentences, s, last, rungs)) continue;
             var (from, to) = (sentences[s].From, sentences[last].To);
             // (the number of its line stays)
@@ -369,6 +371,15 @@ internal sealed partial class LadderText
 
     private static readonly string[][] Needless = Lexicon.Phrases("نیاز به تایید ندارد", "نیاز به تایید ندارند", "نیازی به تایید ندارد", "نیازی به تایید ندارند", "نیازی به تایید نیست", "احتیاج به تایید ندارد", "احتیاجی به تایید ندارد", "نیاز به تایید نداره", "نیازی به تایید نداره", "تایید لازم نیست", "تایید نمی خواهد", "تایید نمی خواهند", "تایید نمی خواد", "تایید لازم ندارد", "تایید لازم ندارند", "تایید نیاز ندارد", "بدون تایید", "بدون نیاز به تایید");
 
+    /// <summary>«… نیازی به تأیید (رئیس واحد) ندارد»: a sentence that only says whose approval is not needed.</summary>
+    /// <param name="named">Only where it names whose.</param>
+    private bool Frees((int From, int To) sentence, bool named)
+    {
+        var need = Enumerable.Range(sentence.From, sentence.To - sentence.From).FirstOrDefault(i => W(i) is "نیاز" or "نیازی" or "احتیاج" or "احتیاجی" && i + 2 < sentence.To && W(i + 1) == "به" && Lexicon.Approve.Contains(W(i + 2)), -1);
+        if (need < 0 || Enumerable.Range(need, sentence.To - need).FirstOrDefault(i => Lexicon.Negative.Contains(W(i)), -1) is not (>= 0 and var not) || not + 1 < sentence.To && W(not + 1) is "و" or "بلکه") return false;
+        return !named || not > need + 3;
+    }
+
     /// <summary>«کمتر از ۵۰۰ هزار تومان نیاز به تأیید ندارد (و مستقیم به حسابداری می‌رود)»: where the words that say only that end, else 0. Where it goes on to is
     /// said again of whoever works next, else the words stay.</summary>
     private int NoNeed(int from, int to, int end)
@@ -539,6 +550,9 @@ internal sealed partial class LadderText
             if (r.Low is { } from && r.High is { } to && from.Value >= to.Value) return false;
             before = r;
         }
+        // («تا ۵۰ میلیون رئیس شعبه … . کمتر از ۵ میلیون نیازی به تأیید ندارد»: the lowest of them begins where that ends)
+        foreach (var free in rungs.Where(r => r is { Free: true, Low: null, High: not null }))
+            foreach (var r in rungs.Where(r => r is { Free: false, Refused: false, Low: null, High: not null } && r.High.Value > free.High!.Value)) (r.Low, r.LowIn) = (free.High, !free.HighIn);
         return true;
 
         Amount Named(Amount a)

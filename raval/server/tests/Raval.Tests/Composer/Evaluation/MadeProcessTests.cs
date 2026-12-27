@@ -129,6 +129,57 @@ public partial class MadeProcessTests(BankTestApp app, ITestOutputHelper output)
         Assert.Equal(await Head("شعبه ونک"), Assert.Single(await p.Open(await p.Start(starter))).AssigneeId);
     }
 
+    /// <summary>«تا ۵۰ میلیون تومان خرید جزئی است و بالاتر از آن عمده»: the amount says which it is, and whoever asks cannot send a large purchase to whoever approves the small ones.</summary>
+    [DbFact]
+    public async Task Kinds_that_are_amounts_go_by_the_amount_and_nobody_chooses_them()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند درخواست خرید را با مبلغ و شرح ثبت می‌کند. تا ۵۰ میلیون تومان خرید جزئی است و بالاتر از آن عمده. خرید جزئی را مدیر منابع انسانی تأیید می‌کند و خرید عمده را مدیر مالی.");
+        async Task<List<Guid>> Run(long rials) => [.. (await p.Play(await p.Start(starter, MadeProcess.Labels(("مبلغ", rials))))).Select(d => d.By)];
+        Assert.DoesNotContain(app.Bank.People["حسین موسوی"], await Run(400_000_000));
+        Assert.Equal([app.Bank.People["حسین موسوی"]], await Run(5_000_000_000));
+    }
+
+    /// <summary>The start told after what follows it: the first form asks what whoever starts enters, and nobody approves or decides over what is not there yet.</summary>
+    [DbTheory]
+    [InlineData("مدیر مستقیم درخواست مأموریت را تأیید می‌کند. سپس کارشناس منابع انسانی حکم مأموریت را صادر می‌کند. درخواست را خود کارمند با مقصد و تاریخ شروع مأموریت ثبت می‌کند.", "مقصد", 2)]
+    [InlineData("مدیر مستقیم درخواست مرخصی را تأیید می‌کند و کارشناس منابع انسانی آن را ثبت می‌کند. کارمند درخواست مرخصی را با تاریخ شروع و تاریخ پایان ثبت می‌کند.", "تاریخ پایان", 2)]
+    [InlineData("ثبت درخواست تنخواه توسط کارمند با مبلغ و شرح هزینه است. مدیر مستقیم او تأیید می‌کند. مدیر مالی مبلغ را پرداخت می‌کند.", "مبلغ", 2)]
+    public async Task A_start_told_last_asks_first_what_it_enters(string description, string entered, int steps)
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, description);
+        var asked = false;
+        var id = await p.Start(starter, f => { asked |= f.Label == entered; return (false, null); });
+        Assert.True(asked, entered);
+        var done = await p.Play(id);
+        Assert.Equal("completed", await p.Status(id));
+        Assert.Equal(steps, done.Count);
+        Assert.DoesNotContain(starter, done.Select(d => d.By));
+    }
+
+    /// <summary>«اگر مبلغ خرید بیشتر از … باشد مدیر مالی تأیید می‌کند وگرنه رئیس شعبه. کارمند شعبه … مبلغ خرید را ثبت می‌کند»: what is decided first in the text is decided on what was entered.</summary>
+    [DbFact]
+    public async Task A_decision_told_before_whoever_enters_the_amount_is_made_on_it()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "اگر مبلغ خرید بیشتر از ۱۰ میلیون تومان باشد مدیر مالی تأیید می‌کند وگرنه رئیس شعبه. کارمند شعبه شرح خرید و مبلغ خرید را ثبت می‌کند.");
+        async Task<List<Guid>> Run(long rials) => [.. (await p.Play(await p.Start(starter, MadeProcess.Labels(("مبلغ خرید", rials))))).Select(d => d.By)];
+        Assert.Equal([app.Bank.People["حسین موسوی"]], await Run(500_000_000));
+        Assert.Equal([app.Bank.People["علی محمدی"]], await Run(50_000_000));
+    }
+
+    /// <summary>«وام ضروری: رئیس شعبه تأیید می‌کند. / وام مسکن: مدیر مالی تأیید می‌کند.»: one of them for each case, and not both one after the other.</summary>
+    [DbFact]
+    public async Task Kinds_told_a_line_each_are_the_ways_of_one_decision()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند درخواست وام را با نوع وام ثبت می‌کند.\nوام ضروری: رئیس شعبه تأیید می‌کند.\nوام مسکن: مدیر مالی تأیید می‌کند.\nسپس کارشناس حقوقی قرارداد را تنظیم می‌کند.");
+        async Task<List<Guid>> Run(string kind) => [.. (await p.Play(await p.Start(starter, f => f.Label == "نوع وام" ? (true, (JsonNode?)f.Options!.First(o => o.Label == kind).Value) : (false, null)))).Select(d => d.By)];
+        Assert.Equal([app.Bank.People["علی محمدی"], app.Bank.People["سارا کریمی"]], await Run("ضروری"));
+        Assert.Equal([app.Bank.People["حسین موسوی"], app.Bank.People["سارا کریمی"]], await Run("مسکن"));
+    }
+
     /// <summary>«مبلغ کل = تعداد × قیمت واحد»، «مجموع امتیاز»: nobody enters them, the form works them out where the last of their parts is entered, and the
     /// conditions of the process read them.</summary>
     [DbFact]

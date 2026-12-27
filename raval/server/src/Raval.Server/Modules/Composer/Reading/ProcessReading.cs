@@ -154,6 +154,8 @@ internal sealed partial class ProcessReading
 
     /// <summary>What the plain ways (<see cref="WaysText"/>) could not hold, for the person.</summary>
     public List<string> Remarks { get; } = [];
+    /// <summary>Sentences the rewrites left as they stand because they may be meant in more than one way (<see cref="Bands"/>): the reading is not sure.</summary>
+    public List<string> Unsure { get; } = [];
     /// <summary>A deadline said for every step.</summary>
     public string? EachDue { get; private set; }
     /// <summary>A deadline said for the whole case.</summary>
@@ -173,7 +175,8 @@ internal sealed partial class ProcessReading
         // (made ready once: every pass and every item of a list looks its words up in it)
         var known = new DirectoryNames(names);
         var bands = new Bands();
-        (description, var worked) = WorkedOut.Take(KindsText.Rewrite(bands.Take(StartText.Rewrite(TimeText.Rewrite(Bands.Between(CasesText.Rewrite(IfText.Rewrite(AskedText.Rewrite(TodayText.Rewrite(TalkText.Rewrite(MemoText.Rewrite(PlainText.Letters(description)), Remarks), known, Remarks), description, Remarks), known, Remarks), known)), Remarks))), Remarks, bands.Kinds));
+        (description, var worked) = WorkedOut.Take(KindsText.Rewrite(StartText.Rewrite(TimeText.Rewrite(bands.Take(Bands.Between(CasesText.Rewrite(IfText.Rewrite(AskedText.Rewrite(TodayText.Rewrite(TalkText.Rewrite(MemoText.Rewrite(PlainText.Letters(description)), Remarks), known, Remarks), description, Remarks), known, Remarks), known))), Remarks)), Remarks, bands.Kinds, bands.Held, Unsure));
+        Unsure.AddRange(bands.Unsure);
         instructions = instructions?.Select(x => { var (rest, more) = WorkedOut.Take(TimeText.Rewrite(Bands.Between(IfText.Rewrite(PlainText.Letters(x), known, Remarks)), Remarks)); worked.AddRange(more); return rest; }).ToList();
         // («تا تاریخ بازگشت»: read as a length of time, and the day itself in the plan)
         var entered0 = description;
@@ -197,6 +200,7 @@ internal sealed partial class ProcessReading
         said = bands.Restore(ChoiceText.Rewrite(said, known, bands.Kinds) ?? said);
         said = WaysText.Rewrite(said, known, Remarks) ?? said;
         said = bands.Restore(ChoiceText.Rewrite(said, known, bands.Kinds) ?? said);
+        if (bands.Lost(said) is { } lost) Unsure.Add(lost);
         said = LadderText.Rewrite(said, known) ?? said;
         var told = SpokenText.Rewrite(said, known);
         Told = told is not null || plain is { Guessed: true };
@@ -1303,8 +1307,8 @@ internal sealed partial class ProcessReading
             // («بعد تأیید بشود، بعد شست‌وشو انجام بشود و آخرش هم خود درخواست‌دهنده تحویل کار را تأیید کند»: another approval, of something else)
             var bare = p.Act == Act.Approve && telling.All(Lexicon.Approve.Contains);
             bool Another(Passage q, int i) => bare && (q.Who.All(w => w.Actor.Kind == ActorKinds.Initiator) || i > said + 1 && q.Clauses.Any(c => c.HasVerb && c.At.FindIndex(x => W(x) == "را") is > 0 and var ra && Telling(c.At.Take(ra).Where(x => !q.Who.Any(w => x >= w.From && x <= w.To))).Any(w => w is not ("درخواست" or "پرونده" or "فرم" or "مورد"))));
-            // («کارشناس خرید قیمت را استعلام می‌کند … خرید انجام می‌شود»: a word of who does it is no work of theirs)
-            bool Does(Passage q, string w) => q.Words.Any(x => Same(W(x), w) && !q.Who.Any(a => x >= a.From && x <= a.To));
+            // («کارشناس خرید قیمت را استعلام می‌کند … خرید انجام می‌شود»: a work in the name of who does something else is no work of theirs)
+            bool Does(Passage q, string w) => q.Words.Any(x => Same(W(x), w) && !((Lexicon.Work.Contains(w) || Lexicon.WorkToo.Contains(w)) && q.Who.Any(a => x >= a.From && x <= a.To)));
             var again = Passages.Where((q, i) => q != p && !Another(q, i) && q is { Person: true, Who.Count: > 0 } && (i == said + 1 && AboutThat(q) || telling.Count(w => Does(q, w)) >= Math.Max(1, telling.Count * 0.6)))
                 .OrderBy(q => Math.Abs(Passages.IndexOf(q) - said)).FirstOrDefault();
             if (again is null) continue;
