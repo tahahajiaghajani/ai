@@ -88,7 +88,12 @@ internal sealed partial class WaysText : IWayWords
     public static IEnumerable<string> Later(IReadOnlyList<string> instructions, string description, IReadOnlyList<(string Kind, string Name)> names, List<string> notes)
     {
         var of = new WaysText(description, names, notes, null);
-        foreach (var instruction in instructions) yield return Written(instruction, names, notes, of, LaterWays) ?? instruction;
+        foreach (var instruction in instructions)
+        {
+            // (a reading past its limit leaves the rest: ReadingTime)
+            ReadingTime.Check();
+            yield return Written(instruction, names, notes, of, LaterWays) ?? instruction;
+        }
     }
 
     private static string? Written(string text, IReadOnlyList<(string Kind, string Name)> names, List<string> notes, WaysText? of, Way[] ways)

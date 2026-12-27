@@ -201,6 +201,8 @@ internal sealed partial class ProcessReading
         said = Step("Notes", said, t => NotesText.Rewrite(t, known) is { } notes ? LadderText.Rewrite(notes, known) ?? notes : null);
         var later = instructions is { Count: > 0 } ? Try("Later", () => (IReadOnlyList<string>)[.. WaysText.Later(instructions, said, known, Remarks).Select(x => LadderText.Rewrite(x, known) ?? x)]) ?? instructions : instructions;
         Text = new ProcessText(said, later);
+        // (what a later instruction says again and again is read as said once: Fold)
+        foreach (var c in Text.Clauses.Where(c => c.Part > 0)) Fold(c);
         _who = new ActorReader(Text, known);
         Step(nameof(HowThingsAre), HowThingsAre);
         Step(nameof(Occasion), Occasion);

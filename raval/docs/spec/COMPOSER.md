@@ -365,7 +365,10 @@ exception is logged, never the text.
 
 **What a reading costs** is bounded by the length of the text, whatever it is made of. Before any rule reads it, what carries no meaning is
 folded (`PlainText.Fold`: three or more blanks, half-spaces or invisible marks in a row are one, more than two line breaks are two) — in
-the reading's copy only: the person's own words beside each step are taken from the text as they wrote it. Every pattern has a limit of
+the reading's copy only: the person's own words beside each step are taken from the text as they wrote it. Later instructions are bounded
+the same way, by their length: in a clause of one, a run of more than three words that only join («و»، «یا»، «که»، «هم»، «سپس»، «نیز»،
+«اول») or of one word again and again is read as its first three (`ProcessReading.Fold`; the clause is still quoted whole), and their
+reading looks at the reading's limit before each instruction, sentence and clause (`WaysText.Later`, `Instruct`, `Edit`). Every pattern has a limit of
 time per match (`ReadingTime.PatternMs`) and a reading one of its own (`ReadingTime.Whole`); a step past either is not taken, the reading
 goes on without it, and the person is told that a part of the text was not read and how to write it (`ReadingTime.Note`; the reading is
 then not `Sure`, so a model reads it too where there is one). The steps left are logged, never the text; nothing is thrown at the person.

@@ -194,6 +194,112 @@ public class ReadingCostTests(ITestOutputHelper output)
         Assert.Empty(new ProcessReading(text, [], ReadingEvaluationTests.Names).Lost);
     }
 
+    // ================================================================== later instructions (V-COST-1)
+
+    /// <summary>The instructions of the finding: runs of words that only join, each ending in a sentence that says something.</summary>
+    private static readonly string[] Joins = ["و ", "و یا ", "«و» ", "و سپس ", "هم ", "یا ", "که "];
+
+    private const string Short = "کارمند درخواست را ثبت می‌کند. مدیر تأیید می‌کند.";
+
+    private static List<string> Joined(string unit, int count, int length)
+    {
+        const string tail = "مدیر تأیید می‌کند.";
+        return [.. Enumerable.Repeat(string.Concat(Enumerable.Repeat(unit, (length - tail.Length) / unit.Length)) + tail, count)];
+    }
+
+    /// <summary>Ordinary instructions of that length: the later instructions of the sets of texts, one after another.</summary>
+    private static List<string> Usual(int count, int length)
+    {
+        var all = new[] { "unseen", "fresh", "final", "last", "next", "after", "later", "newest" }.SelectMany(ReadingEvaluationTests.Set).SelectMany(c => c.Instructions).ToList();
+        var (list, k) = (new List<string>(), 0);
+        for (var i = 0; i < count; i++)
+        {
+            var text = new System.Text.StringBuilder();
+            while (text.Length < length) text.Append(all[k++ % all.Count]).Append(' ');
+            list.Add(text.ToString(0, length));
+        }
+        return list;
+    }
+
+    private static TimeSpan Read(string text, IReadOnlyList<string> instructions)
+    {
+        var watch = Stopwatch.StartNew();
+        ReadingPlanner.Make(new ProcessReading(text, instructions, ReadingEvaluationTests.Names));
+        return watch.Elapsed;
+    }
+
+    /// <summary>Later instructions made to be slow — as many and as long as the composer takes, of words that only join — are read in about
+    /// the time of ordinary instructions of that length, read in the same test, after a short description and after the longest.</summary>
+    [Theory]
+    [InlineData("short", ComposerService.MaxInstructions, 400)]
+    [InlineData("longest", ComposerService.MaxInstructions, 400)]
+    [InlineData("short", 4, ComposerService.MaxInstruction)]
+    public void Instructions_made_to_be_slow_read_in_about_the_time_of_ordinary_ones(string description, int count, int length)
+    {
+        Assert.True(count * length <= ComposerService.MaxInstructionsLength);
+        var text = description == "short" ? Short : Ordinary();
+        var ordinary = Usual(count, length);
+        Read(text, ordinary);
+        var usual = new[] { Read(text, ordinary), Read(text, ordinary) }.Min();
+        output.WriteLine($"ordinary: {count} × {length} characters in {usual.TotalMilliseconds:0} ms");
+        var slow = new List<string>();
+        foreach (var unit in Joins)
+        {
+            var instructions = Joined(unit, count, length);
+            Assert.All(instructions, i => Assert.True(i.Length <= length && i.Length > length - 10, $"«{unit}»: {i.Length}"));
+            var took = Read(text, instructions);
+            // (once more before it is called slow: the machine may have been busy with something else)
+            if (took > 3 * usual) took = new[] { took, Read(text, instructions) }.Min();
+            output.WriteLine($"«{unit}»: {count} × {instructions[0].Length} characters in {took.TotalMilliseconds:0} ms");
+            if (took > 3 * usual + TimeSpan.FromSeconds(1)) slow.Add($"«{unit}»: {took.TotalMilliseconds:0} ms, ordinary instructions {usual.TotalMilliseconds:0} ms");
+        }
+        Assert.True(slow.Count == 0, string.Join("\n", slow));
+    }
+
+    /// <summary>A reading that passes its limit while it reads the later instructions leaves the rest of them, as it leaves any step past
+    /// it: the reading returns, the person is told, and nothing is thrown at them.</summary>
+    [Theory]
+    [InlineData("Later")]
+    [InlineData("Instruct")]
+    public async Task A_reading_past_its_limit_in_the_instructions_leaves_them(string step)
+    {
+        var instructions = Joined("و ", ComposerService.MaxInstructions, 400);
+        var limit = TimeSpan.FromSeconds(3);
+        // (the limit passes as the step is entered, as it would were the reading slow there: the step itself sees it)
+        static void PastAt(string step, ReadingTime.Scope time) =>
+            ReadingTime.Slow = s => { if (s == step) Thread.Sleep(TimeSpan.FromMilliseconds(Math.Max(0, time.Until - Environment.TickCount64) + 20)); return false; };
+        try
+        {
+            using (var time = ReadingTime.Start(limit))
+            {
+                PastAt(step, time);
+                var watch = Stopwatch.StartNew();
+                var reading = new ProcessReading(Short, instructions, ReadingEvaluationTests.Names);
+                output.WriteLine($"{step}: {watch.Elapsed.TotalMilliseconds:0} ms, not read: {string.Join(", ", reading.Lost)}");
+                Assert.Contains(step, reading.Lost);
+                Assert.Contains("Instruct", reading.Lost);
+                // (no instruction was taken)
+                Assert.Empty(reading.Changes);
+                Assert.True(watch.Elapsed < limit + TimeSpan.FromSeconds(2), $"{watch.Elapsed.TotalMilliseconds:0} ms");
+            }
+            using (var time = ReadingTime.Start(limit))
+            {
+                PastAt(step, time);
+                var reader = new ComposerReader(new TwoNames(), NullLogger<ComposerReader>.Instance);
+                var read = await reader.Read(ComposerTestApp.Ctx(Guid.NewGuid(), "someone"), Short, instructions, null, null, new CatalogSnapshot());
+                // (what is made of the reading past its limit may stop at its first pattern: then the rules give no draft, and the model or
+                // the sentences make it — never an error)
+                if (read is not null)
+                {
+                    Assert.Contains(step, read.Lost);
+                    Assert.Equal(ReadingTime.Note, read.Notes[0]);
+                    Assert.False(read.Sure);
+                }
+            }
+        }
+        finally { ReadingTime.Slow = null; }
+    }
+
     private sealed class TwoNames : IComposerDirectory
     {
         public Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default) => throw new NotSupportedException();

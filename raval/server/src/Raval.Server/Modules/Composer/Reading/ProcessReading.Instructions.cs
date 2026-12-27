@@ -77,6 +77,8 @@ internal sealed partial class ProcessReading
             var from = Changes.Count;
             foreach (var sentence in parts[i].GroupBy(c => c.Sentence).Select(g => g.ToList()))
             {
+                // (a reading past its limit leaves the rest: ReadingTime)
+                ReadingTime.Check();
                 var n = Changes.Count;
                 var before = Passages.Count;
                 if (Moved(sentence) || Meaning(sentence, i > 0 ? parts[i - 1] : []) || Reorder(sentence)) continue;
@@ -105,6 +107,29 @@ internal sealed partial class ProcessReading
 
     private string Said(List<Clause> clauses) => Text.Raw([.. clauses.SelectMany(c => c.At).Order()]);
 
+    /// <summary>Words that only join what is around them, and say nothing of their own.</summary>
+    private static readonly HashSet<string> Joining = Lexicon.Set("و یا که هم سپس نیز اول");
+
+    /// <summary>«و و و … مدیر تأیید کند»: in a clause of a later instruction, a run of more than three words that only join («و»، «یا»، «که»،
+    /// «هم»…), or of one word again and again, is read as its first three — no sentence says more with the rest, and what reading an
+    /// instruction costs is then what its words say (docs/spec/COMPOSER.md §2.1). The first and the last word of the clause stay, so what
+    /// the person said is quoted as they wrote it.</summary>
+    private void Fold(Clause c)
+    {
+        var kept = new List<int>(c.At.Count);
+        var (joined, again) = (0, 0);
+        for (var j = 0; j < c.At.Count; j++)
+        {
+            var w = W(c.At[j]);
+            joined = Joining.Contains(w) ? joined + 1 : 0;
+            again = j > 0 && w == W(c.At[j - 1]) ? again + 1 : 1;
+            if (joined <= 3 && again <= 3 || j == c.At.Count - 1) kept.Add(c.At[j]);
+        }
+        if (kept.Count == c.At.Count) return;
+        c.At.Clear();
+        c.At.AddRange(kept);
+    }
+
     private bool TakesBack(List<Clause> clauses)
     {
         var words = Words(clauses.SelectMany(c => c.At));
@@ -114,6 +139,7 @@ internal sealed partial class ProcessReading
     /// <summary>One clause of an instruction: what it changes.</summary>
     private void Edit(Clause c, List<Clause> sentence)
     {
+        ReadingTime.Check();
         if (c.At.Count == 0 || c.Index == _asked) return;
         var words = Words(c.At);
         void Did(string kind, Passage? about = null, string? detail = null) { Changes.Add(new SaidChange(c.Part, Text.Raw(c.At), kind, about, detail)); if (about is not null) _spoken = about; }
