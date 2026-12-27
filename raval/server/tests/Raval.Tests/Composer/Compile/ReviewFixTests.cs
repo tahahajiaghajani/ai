@@ -125,7 +125,7 @@ public class ReviewFixTests
     [InlineData("نوع", "eq", "خرید", "eq", "خدمات", 2, true, null)]
     [InlineData("مبلغ", "lte", "۵۰۰ میلیون ریال", "gt", "۵۰۰ میلیون ریال", 2, true, null)]
     // a third choice is neither: nothing of it is done, and it is named
-    [InlineData("نوع", "eq", "خرید", "eq", "خدمات", 3, false, "اگر «نوع» «اجاره» باشد")]
+    [InlineData("نوع", "eq", "خرید", "eq", "خدمات", 3, false, "برای «اجاره» راهی گذاشته نشد")]
     // the amount itself, forgotten between «کمتر از» and «بیشتر از»: somebody does it, and the preview says who
     [InlineData("مبلغ", "lt", "۵۰۰ میلیون ریال", "gt", "۵۰۰ میلیون ریال", 2, true, "درست «۵۰۰ میلیون ریال»")]
     // a hole in the middle is told
@@ -152,7 +152,18 @@ public class ReviewFixTests
         static PlanCondition Of(string op, string value) => value.Split('|') is { Length: > 1 } several ? When("نوع درخواست", op, null, several) : When("نوع درخواست", op, value);
         var c = await Compile(Plan("تعمیرات", [Two(Of(op, first), Of(op2, second))], Field("نوع درخواست", "select", true, "start", "برقی", "مکانیکی", "ساختمانی", "تأسیساتی")));
         Clean(c);
-        Assert.Contains(c.Issues, i => i.Ref == "d" && i.Severity == ComposerIssue.Warning && i.Message.Contains($"اگر «نوع درخواست» {left} باشد چه شود"));
+        Assert.Contains(c.Issues, i => i.Ref == "d" && i.Severity == ComposerIssue.Warning && i.Message.Contains($"برای {left} راهی گذاشته نشد"));
+    }
+
+    /// <summary>A kind with a step of its own beside the decision has somebody: only the other is named.</summary>
+    [Fact]
+    public async Task A_kind_with_a_step_of_its_own_beside_the_decision_is_not_named()
+    {
+        var own = Task("c", "بازدید محل", Person("احمدی"));
+        own.OnlyIf = When("نوع درخواست", "eq", "ساختمانی");
+        var c = await Compile(Plan("تعمیرات", [own, Two(When("نوع درخواست", "eq", "برقی"), When("نوع درخواست", "eq", "مکانیکی"))], Field("نوع درخواست", "select", true, "start", "برقی", "مکانیکی", "ساختمانی", "تأسیساتی")));
+        Clean(c);
+        Assert.Contains("برای «تأسیساتی» راهی", Assert.Single(c.Issues, i => i.Ref == "d" && i.Severity == ComposerIssue.Warning).Message);
     }
 
     [Fact]

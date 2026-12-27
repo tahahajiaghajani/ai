@@ -422,7 +422,7 @@ internal sealed partial class CompileRun
             if (gaps?.Where(g => g.From is not null && g.To is not null).ToList() is { Count: > 0 } holes)
                 Warning($"شرح نمی‌گوید اگر «{ConditionRanges.Field(when[0])}» {string.Join(" یا ", holes.Select(g => g.Point ? $"درست «{g.From}»" : $"بین «{g.From}» و «{g.To}»"))} باشد چه شود؛ آن‌گاه هیچ‌یک از مسیرهای «{s.Name}» انجام نمی‌شود. اگر باید کاری انجام شود، بگویید.", s.Id);
             else if (left.Count > 0)
-                Warning($"شرح نمی‌گوید اگر «{PersianText.Clean(when[0].Field)}» {string.Join(" یا ", left.Take(MaxLeft).Select(x => $"«{x}»"))}{(left.Count > MaxLeft ? " یا …" : "")} باشد چه شود؛ آن‌گاه هیچ‌یک از مسیرهای «{s.Name}» انجام نمی‌شود. اگر باید کاری انجام شود، بگویید.", s.Id);
+                Warning($"در «{s.Name}» برای {string.Join(" یا ", left.Take(MaxLeft).Select(x => $"«{x}»"))}{(left.Count > MaxLeft ? " یا …" : "")} راهی گذاشته نشد و آن‌گاه هیچ‌یک از مسیرهایش انجام نمی‌شود. اگر باید کاری انجام شود، بگویید.", s.Id);
             else Info($"هرگاه هیچ‌کدام از شرط‌های «{s.Name}» برقرار نباشد، هیچ‌یک از مسیرهایش انجام نمی‌شود و روال ادامه می‌یابد.", s.Id);
             return -1;
         }
@@ -459,7 +459,10 @@ internal sealed partial class CompileRun
             else if (Op(c.Op) == ConditionOps.Neq) open.IntersectWith(named);
             else return false;
         }
-        left.AddRange(field.Options.Where(o => open.Contains(o.Value)).Select(o => o.Label));
+        // (a choice that a step of its own is for, beside this decision, is spoken of)
+        var beside = Reading.TextEvidence.Conditions(Pipeline.PlanParser.Flatten(plan.Steps)).Where(c => !when.Contains(c) && ComposerText.Norm(c.Field) == label && Op(c.Op) is null or ConditionOps.Eq or ConditionOps.In)
+            .SelectMany(c => c.Values.Append(c.Value ?? "")).Select(x => Chosen(field, x)).ToHashSet(StringComparer.Ordinal);
+        left.AddRange(field.Options.Where(o => open.Contains(o.Value) && !beside.Contains(o.Value)).Select(o => o.Label));
         return open.Count == 0;
     }
 
