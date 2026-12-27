@@ -5,6 +5,9 @@
 // The person stays in the field after the save (keys typed next went to the page, «/» to the header's search), and
 // Ctrl+S twice, or held down, saves one after the other with the revision each got: two at once sent the same one, the
 // second refused as someone else's save («ذخیرهٔ هم‌زمان»). A change made while a save is on its way stays unsaved after it.
+// A key the key field refuses (not a key's form, reserved, taken) is not thrown away by Ctrl+S: the text, its error and
+// the focus stay, and the save goes without it (leaving the field to save gave the old key back, unseen). Publishing
+// waits for a save on its way: its own save beside it carried the same revision, and one of the two was refused.
 // Run: npx vitest run src/modules/forms/designer/designer.test.tsx
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -25,7 +28,7 @@ async function type(input: HTMLInputElement, text: string) {
 }
 const pause = (ms: number) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
 
-describe("the form designer's Ctrl+S", () => {
+describe("the form designer's saves: Ctrl+S, «ذخیره» and publishing", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     document.body.innerHTML = "";
@@ -36,11 +39,12 @@ describe("the form designer's Ctrl+S", () => {
    * <slow> ms; with hold.on the next PUT is answered only once the test calls hold.release() (on its way for as long as the
    * test needs, however slow the machine).
    */
-  async function open(slow = 0) {
-    let draft: any = { components: [{ key: "due", type: "date", label: "سررسید", default: "2026-12-03" }] };
+  async function open(slow = 0, more: any[] = []) {
+    let draft: any = { components: [{ key: "due", type: "date", label: "سررسید", default: "2026-12-03" }, ...more] };
     let rev = 1;
     const saved: any[] = [];
     const revs: number[] = [];
+    const published: number[] = [];
     const hold = { on: false, release: () => {} };
     fakeApi({
       "GET /forms/f1": () => ({ form, draftSchema: draft, draftRev: rev, schema: null, settings: {}, versions: 0, draftChanged: false }),
@@ -57,6 +61,7 @@ describe("the form designer's Ctrl+S", () => {
         return { rev: ++rev };
       },
       "POST /forms/lint": () => ({ issues: [] }),
+      "POST /forms/f1/publish": () => { published.push(rev); return { version: published.length }; },
     });
     const page = await renderRoutes([{ path: "/forms/:id/design", element: <DesignerPage /> }], "/forms/f1/design");
     await waitFor(() => !!page.div.querySelector(".ant-card") && page.div.textContent!.includes("سررسید"), "the designer");
@@ -69,8 +74,18 @@ describe("the form designer's Ctrl+S", () => {
     const unsaved = () => page.div.textContent!.includes("ذخیره‌نشده");
     const ctrlS = (init: KeyboardEventInit = { key: "s", code: "KeyS" }) =>
       act(async () => { (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { ctrlKey: true, bubbles: true, cancelable: true, ...init })); });
-    return { page, input, saved, revs, unsaved, ctrlS, hold };
+    return { page, input, saved, revs, published, unsaved, ctrlS, hold };
   }
+
+  /** The input after a label of the properties (or of the column drawer, in the page's portal). */
+  const labelled = (text: string) =>
+    [...document.querySelectorAll<HTMLElement>("div.muted")].find((l) => l.textContent === text)?.nextElementSibling as HTMLInputElement;
+  /** A field picked on the canvas by its label. */
+  const pick = async (root: ParentNode, label: string) => {
+    const span = [...root.querySelectorAll<HTMLElement>("span")].find((x) => x.textContent === label)!;
+    await act(async () => { span.click(); });
+  };
+  const errorOf = (input: HTMLInputElement) => input.nextElementSibling?.classList.contains("ant-typography-danger") ? input.nextElementSibling.textContent : null;
 
   it("saves the default date the field had after text it refuses, focus in the input or on a day of its calendar", async () => {
     const { page, input, saved, unsaved, ctrlS } = await open();
@@ -186,6 +201,143 @@ describe("the form designer's Ctrl+S", () => {
     expect(saved[1].components[0].label).toBe("سررسید پرداخت نهایی");
     await waitFor(() => !unsaved(), "nothing unsaved");
     expect(document.activeElement).toBe(field);
+    await page.unmount();
+  });
+
+  const refusals = [
+    ["Due", "با حرف کوچک لاتین شروع شود؛ فقط حرف و عدد لاتین"],       // not a key's form
+    ["today", "این نام رزرو شده است"],
+    ["note", "این کلید تکراری است"],                                    // another field's
+  ] as const;
+
+  it("keeps a field key the field refuses, its error and the focus, and saves the rest without it; a key it takes is saved", async () => {
+    const { page, saved, unsaved, ctrlS } = await open(0, [{ key: "note", type: "text", label: "یادداشت" }]);
+    const title = page.div.querySelector<HTMLInputElement>("input[value='سررسید']")!;
+    const key = labelled("کلید (لاتین)");
+    expect(key.value).toBe("due");
+    for (const [round, [text, error]] of refusals.entries()) {
+      await act(async () => { title.focus(); });
+      await type(title, `سررسید ${round + 1}`);                       // a change the save has to carry
+      await act(async () => { key.focus(); });
+      await type(key, text);
+      expect(errorOf(key)).toBe(error);
+      await ctrlS();
+      await waitFor(() => saved.length === round + 1, `the save, with «${text}» in the key`);
+      expect(saved[round].components.map((c: any) => c.key), text).toEqual(["due", "note"]);   // without the key refused
+      expect(saved[round].components[0].label).toBe(`سررسید ${round + 1}`);
+      await waitFor(() => !unsaved(), "nothing unsaved after the save");
+      await pause(100);
+      expect(key.value, "the key typed, not given back").toBe(text);
+      expect(errorOf(key)).toBe(error);
+      expect(key.classList.contains("ant-input-status-error")).toBe(true);
+      expect(document.activeElement, "focus in the key").toBe(key);
+      // leaving the field gives the key it had back, as before
+      await act(async () => { title.focus(); });
+      expect(key.value).toBe("due");
+      expect(errorOf(key)).toBeNull();
+    }
+    // a key it takes: renamed, and saved with it, the person still in the field
+    await act(async () => { key.focus(); });
+    await type(key, "dueDate");
+    await ctrlS();
+    await waitFor(() => saved.length === 4, "the save of the new key");
+    expect(saved[3].components.map((c: any) => c.key)).toEqual(["dueDate", "note"]);
+    await waitFor(() => !unsaved(), "nothing unsaved after the save");
+    expect(key.value).toBe("dueDate");
+    expect(document.activeElement).toBe(key);
+    await page.unmount();
+  });
+
+  it("keeps a grid column key the column's key field refuses on Ctrl+S, in its drawer; a key it takes is saved", async () => {
+    const items = { key: "items", type: "grid", label: "اقلام", components: [{ key: "qty", type: "number", label: "تعداد" }, { key: "price", type: "number", label: "قیمت" }] };
+    const { page, saved, unsaved, ctrlS } = await open(0, [items]);
+    await pick(page.div, "اقلام");
+    const tab = [...page.div.querySelectorAll<HTMLElement>(".ant-tabs-tab-btn")].find((t) => t.textContent === "ستون‌ها")!;
+    await act(async () => { tab.click(); });
+    await waitFor(() => !!page.div.querySelector(".ant-table-row .anticon-edit"), "the grid's columns");
+    await act(async () => { page.div.querySelector(".ant-table-row .anticon-edit")!.closest("button")!.click(); });
+    await waitFor(() => !!labelled("کلید ستون"), "the column's drawer");
+    const key = labelled("کلید ستون");
+    expect(key.value).toBe("qty");
+    const columns = (round: number) => saved[round].components[1].components.map((c: any) => c.key);
+    for (const [round, [text, error]] of [["Qty", refusals[0][1]], ["sum", refusals[1][1]], ["price", refusals[2][1]]].entries()) {
+      await act(async () => { key.focus(); });
+      await type(key, text);
+      expect(errorOf(key)).toBe(error);
+      await ctrlS();
+      await waitFor(() => saved.length === round + 1, `the save, with «${text}» in the column's key`);
+      expect(columns(round), text).toEqual(["qty", "price"]);
+      await pause(100);
+      expect(key.value, "the key typed, not given back").toBe(text);
+      expect(errorOf(key)).toBe(error);
+      expect(document.activeElement, "focus in the column's key").toBe(key);
+      expect(document.querySelector(".ant-drawer-open"), "the drawer still open").not.toBeNull();
+      await act(async () => { key.blur(); });                         // leaving it gives the key back, as before
+      expect(key.value).toBe("qty");
+    }
+    await act(async () => { key.focus(); });
+    await type(key, "amount");
+    await ctrlS();
+    await waitFor(() => saved.length === 4, "the save of the new column key");
+    expect(columns(3)).toEqual(["amount", "price"]);
+    await waitFor(() => !unsaved(), "nothing unsaved after the save");
+    expect(key.value).toBe("amount");
+    expect(document.activeElement).toBe(key);
+    await page.unmount();
+  });
+
+  it("does not publish beside a save on its way: «انتشار» waits for it, then publishes what it saved", async () => {
+    const { page, saved, revs, published, unsaved, hold } = await open();
+    const title = page.div.querySelector<HTMLInputElement>("input[value='سررسید']")!;
+    await act(async () => { title.focus(); });
+    await type(title, "سررسید پرداخت");
+    hold.on = true;                                                // «ذخیره»'s save stays on its way until released
+    await act(async () => { button(page.div, "ذخیره").click(); });
+    await waitFor(() => revs.length === 1, "the save sent");
+    await act(async () => { button(page.div, "انتشار").click(); });
+    await waitFor(() => !!document.querySelector(".ant-modal"), "the publish dialog");
+    const ok = () => button(document.querySelector(".ant-modal")!, "انتشار");
+    expect(ok().classList.contains("ant-btn-loading"), "«انتشار» off while the save is on its way").toBe(true);
+    await act(async () => { ok().click(); });
+    await pause(100);
+    expect(revs, "no save beside it, with the same revision").toEqual([1]);
+    expect(published).toEqual([]);
+    await act(async () => { hold.release(); });
+    await waitFor(() => saved.length === 1 && !unsaved(), "the save");
+    await waitFor(() => !ok().classList.contains("ant-btn-loading"), "«انتشار» on again");
+    await act(async () => { ok().click(); });
+    await waitFor(() => published.length === 1, "the publish");
+    expect(published).toEqual([2]);                                // what the save made, no save of its own
+    expect(revs).toEqual([1]);
+    expect(document.body.textContent).not.toContain("ذخیرهٔ هم‌زمان");
+    await page.unmount();
+  });
+
+  it("publishing after a save, a change made while it was on its way is saved first, with the revision that save got", async () => {
+    const { page, saved, revs, published, unsaved, hold } = await open();
+    const title = page.div.querySelector<HTMLInputElement>("input[value='سررسید']")!;
+    await act(async () => { title.focus(); });
+    await type(title, "سررسید پرداخت");
+    hold.on = true;
+    await act(async () => { button(page.div, "ذخیره").click(); });
+    await waitFor(() => revs.length === 1, "the save sent");
+    await act(async () => { typeInto(title, "سررسید پرداخت نهایی"); });   // while the save is on its way
+    await act(async () => { button(page.div, "انتشار").click(); });
+    await waitFor(() => !!document.querySelector(".ant-modal"), "the publish dialog");
+    const ok = () => button(document.querySelector(".ant-modal")!, "انتشار");
+    await act(async () => { ok().click(); });
+    await pause(100);
+    expect(revs).toEqual([1]);
+    await act(async () => { hold.release(); });
+    await waitFor(() => saved.length === 1, "the save");
+    expect(unsaved(), "the change made meanwhile is not saved yet").toBe(true);
+    await waitFor(() => !ok().classList.contains("ant-btn-loading"), "«انتشار» on again");
+    await act(async () => { ok().click(); });
+    await waitFor(() => published.length === 1, "the publish");
+    expect(revs).toEqual([1, 2]);
+    expect(saved.map((x) => x.components[0].label)).toEqual(["سررسید پرداخت", "سررسید پرداخت نهایی"]);
+    expect(published).toEqual([3]);
+    expect(document.body.textContent).not.toContain("ذخیرهٔ هم‌زمان");
     await page.unmount();
   });
 });

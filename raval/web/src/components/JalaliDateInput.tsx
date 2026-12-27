@@ -344,8 +344,14 @@ export type JalaliDateInputProps = {
    * save, a query), where onChange would act on each whole date typed on the way («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»).
    * Given without onChange, the field keeps the date being chosen itself and shows the page's value until then; a commit
    * the page refuses (false, or a promise of false) shows the page's value again, at once, whether the person has left
-   * the field or is still in it. Given with onChange, the page keeps the value as onChange gives it (the input shows the
-   * value): a date the page puts back as it refuses the commit, in the same keystroke as the day picked too, is shown.
+   * the field or is still in it — unless they have chosen another date since (typed while the page's answer was on its
+   * way), which stays theirs and is sent when they are done with it; the date refused, chosen again, is sent again. A
+   * commit the page takes and reads back late (its value becomes the date committed once they have chosen another since)
+   * leaves the date chosen since to them alike.
+   * Given with onChange, the page keeps the value as onChange gives it (the input shows the value): a date the page
+   * puts back as it refuses the commit, in the same keystroke as the day picked too, is shown. A date it refuses and
+   * keeps is not sent again as the person leaves it; a date they choose after it, typed while the answer was on its way
+   * and given in onChange meanwhile, is sent when they are done with it, and so is the date refused, chosen again then.
    */
   onCommit?: (v: string | null) => unknown;
   withTime?: boolean;
@@ -400,7 +406,9 @@ export type JalaliDateInputProps = {
  * keystroke, would keep the date refused); so is the page's value when, once the person is done, it does not hold the
  * date the field sent it, which it may never have rendered (refused in the keystroke that picked the day, or not taken in
  * onChange). The calendar stays as it was: open, it opens again, as after an Enter the page takes, so the next Escape
- * still closes only the calendar.
+ * still closes only the calendar. A refusal that comes once the person has chosen another date (a save answered late,
+ * the next date typed meanwhile) leaves that date to them: it is not written over, and is committed as any other; so
+ * does the page's value read back late, with onCommit alone, when it is the date committed before that one.
  *
  * A page's Ctrl+S (app/shortcuts) has the field settle as on being left, focus kept in its input: the calendar closes, as
  * Escape closes it, or the input shows the value again (the one the person began with after text the field refuses), and
@@ -421,25 +429,51 @@ export function JalaliDateInput(props: JalaliDateInputProps) {
 /**
  * The field of a page that acts on the date only once it is chosen (onCommit without onChange): the date being chosen is
  * the field's own, each whole date typed on the way included. A value from the page (read back, cleared, set by another
- * control) replaces it; a commit the page refuses brings the page's value back.
+ * control) replaces it; a commit the page refuses brings the page's value back in place of the date refused. Neither
+ * comes over a date the person has chosen since the commit the page answers, its answer coming late (a save on its way):
+ * that date is theirs to commit. A value the page reads back is told from one it sets by the dates committed: the page's
+ * value becoming one of them that it has not given back yet, once the person has chosen another date since committing
+ * it, is the late answer of that commit (and of those before it); any other value is the page's own.
  */
 function DraftedField({ value, onCommit, ...props }: JalaliDateInputProps & { onCommit: (v: string | null) => unknown }) {
   const page = value ?? null;
-  const [draft, setDraft] = useState(page);
+  // the date being chosen; <after>, for a date the person chose (none for the page's value): the commits made before it
+  const [draft, setDraft] = useState<{ value: string | null; after?: number }>({ value: page });
   const [seen, setSeen] = useState(page);
+  // the dates committed (the <n>th commit) neither read back nor refused yet, oldest first
+  const [sent, setSent] = useState<Array<{ value: string | null; n: number }>>([]);
+  const commits = useRef(0);
   if (page !== seen) {
     setSeen(page);
-    setDraft(page);
+    // a date committed, read back: that commit is answered, and so are those before it
+    const i = sent.findIndex((s) => shown(s.value, props.withTime) === shown(page, props.withTime));
+    if (i >= 0) setSent(sent.slice(i + 1));
+    // read back once the person has chosen another date since committing it, the answer came late: the date chosen
+    // since stays theirs. Any other value from the page replaces the date being chosen.
+    const late = i >= 0 && draft.after !== undefined && draft.after >= sent[i].n;
+    if (!late) setDraft({ value: page });
   }
   const latest = useRef(page);
   latest.current = page;
   return (
-    <DateField {...props} value={draft} onChange={setDraft}
-      onCommit={async (v) => { if ((await onCommit(v)) === false) setDraft(latest.current); }} />
+    <DateField {...props} value={draft.value} onChange={(v) => setDraft({ value: v, after: commits.current })} page={latest}
+      onCommit={async (v) => {
+        const n = ++commits.current;
+        setSent((s) => [...s, { value: v, n }]);
+        if ((await onCommit(v)) !== false) return;
+        setSent((s) => s.filter((c) => c.n !== n));
+        setDraft((d) => (d.value === v ? { value: latest.current } : d));
+        return false;
+      }} />
   );
 }
 
-function DateField({ value, onChange, onCommit, withTime, disabled, placeholder, minDate, maxDate, id, status, ref, ...aria }: JalaliDateInputProps) {
+/**
+ * The field itself. <page> is the page's own value where the field keeps the date being chosen itself (DraftedField):
+ * what a commit the page refuses leaves the person to begin with again.
+ */
+function DateField({ value, onChange, onCommit, page, withTime, disabled, placeholder, minDate, maxDate, id, status, ref, ...aria }:
+  JalaliDateInputProps & { page?: { readonly current: string | null } }) {
   const { token } = theme.useToken();
   const box = useRef<HTMLDivElement>(null);
   const picker = useRef<any>(null);
@@ -515,7 +549,20 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
     const [v, from] = [holds.current.value, began.current];
     began.current = within.current ? v : undefined;
     committed.current = within.current;
-    if (from !== undefined && shown(v, withTime) !== shown(from, withTime)) onCommit?.(v);
+    if (from === undefined || shown(v, withTime) === shown(from, withTime)) return;
+    // A commit the page refuses (false, or a promise of false) to someone still in the field, nothing committed since.
+    // Where the field keeps the date being chosen itself (<page>) they begin with the page's value again, though the
+    // field may show another date by then (one typed while a save was on its way): the date refused, chosen again, is
+    // sent again; text the field refuses gives back the page's value, not the date refused. Where the page keeps the
+    // value (onChange), a date it puts back reaches `began` as any value it sets; one it keeps, the field still holding
+    // it, is the one they begin with (leaving sends it no second time); once they have chosen another — whose onChange
+    // made it the page's value too — they begin again with the date before the one refused: the date chosen is sent,
+    // and so is the date refused, chosen again.
+    Promise.resolve(onCommit?.(v)).then((answer) => {
+      if (answer !== false || began.current === undefined || shown(began.current, withTime) !== shown(v, withTime)) return;
+      if (page) began.current = page.current;
+      else if (shown(holds.current.value, withTime) !== shown(v, withTime)) began.current = from;
+    });
   };
   /**
    * Text the field refuses, once the person is done with it: the value they began with again, in the input and for the

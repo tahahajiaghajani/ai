@@ -44,7 +44,7 @@ export function DesignerPage() {
   // the draft's revision as the page last got it (loaded, or answered to a save): a save sends it as it is then, not as a
   // render had it — one right after another (Ctrl+S twice) sends the revision that one got
   const rev = useRef<number | undefined>(undefined);
-  // a save on its way: «ذخیره» is off meanwhile
+  // a save on its way: «ذخیره» and the publish dialog's «انتشار» are off meanwhile, and nothing saves beside it
   const busy = useRef(false);
   // changes made to the design so far: a save clears «ذخیره‌نشده» only if none was made while it was on its way
   const edits = useRef(0);
@@ -78,8 +78,11 @@ export function DesignerPage() {
 
   const change = useCallback((next: FormSchema) => { edits.current++; setSchema(next); setDirty(true); }, []);
 
+  // One save at a time, whoever asks (the button, Ctrl+S, publishing): one beside a save on its way would carry the same
+  // revision, and the one answered second be refused as someone else's («ذخیرهٔ هم‌زمان») — what is changed meanwhile
+  // stays unsaved, for the next
   const save = useCallback(async (quiet = false): Promise<boolean> => {
-    if (!schema) return false;
+    if (!schema || busy.current) return false;
     busy.current = true;
     setSaving(true);
     try {
@@ -112,9 +115,9 @@ export function DesignerPage() {
   }, [schema, id, qc]);
 
   // Ctrl+S, as «ذخیره»: the field being edited settles first (a default date's text the field refuses gives back the date
-  // it had) and the schema saved is the one after that. Nothing while the button's save is on its way, as the button is
-  // off then (what is changed meanwhile stays unsaved, for the next); pressed during its own, it saves once more after it.
-  useSaveShortcut(() => (busy.current ? false : save()));
+  // it had) and the schema saved is the one after that. Nothing while the button's or publishing's save is on its way, as
+  // the button is off then; pressed during its own, it saves once more after it.
+  useSaveShortcut(save);
 
   // the workflow's checks join the designer's (key "workflow": picked, they open its tab)
   const issues = useMemo<LintIssue[]>(
@@ -308,7 +311,7 @@ export function DesignerPage() {
       <AiDrawer open={drawer === "ai"} onClose={() => setDrawer(null)} workspaceId={form.workspaceId}
         onUse={(generated, mode) => { change(mode === "replace" ? { ...s, components: generated.components } : appendAll(s, generated.components)); setDrawer(null); setSelected(null); }} />
       {drawer === "permissions" && <DesignerPermissions formId={id!} securableId={form.securableId} title={form.title} onClose={() => setDrawer(null)} />}
-      <PublishModal open={publishing} onClose={() => setPublishing(false)} formId={id!} dirty={dirty} save={save} errors={errorCount}
+      <PublishModal open={publishing} onClose={() => setPublishing(false)} formId={id!} dirty={dirty} save={save} saving={saving} errors={errorCount}
         onPublished={async () => { setPublishing(false); await qc.invalidateQueries({ queryKey: ["form", id] }); }} />
     </div>
   );
@@ -533,8 +536,14 @@ export function AiDrawer({ open, onClose, workspaceId, onUse }: { open: boolean;
   );
 }
 
-function PublishModal({ open, onClose, formId, dirty, save, errors, onPublished }: {
-  open: boolean; onClose: () => void; formId: string; dirty: boolean; save: (quiet?: boolean) => Promise<boolean>; errors: number; onPublished: () => void;
+/**
+ * Publishes the draft, saved first if it has unsaved changes. «انتشار» is off while a save is on its way (Ctrl+S, pressed
+ * with the dialog open or just before): its own save would carry the revision that save is about to replace, and be
+ * refused as someone else's («ذخیرهٔ هم‌زمان») over the person's own design.
+ */
+function PublishModal({ open, onClose, formId, dirty, save, saving, errors, onPublished }: {
+  open: boolean; onClose: () => void; formId: string; dirty: boolean; save: (quiet?: boolean) => Promise<boolean>; saving: boolean; errors: number;
+  onPublished: () => void;
 }) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -556,7 +565,7 @@ function PublishModal({ open, onClose, formId, dirty, save, errors, onPublished 
     }
   };
   return (
-    <Modal title="انتشار نسخهٔ تازه" open={open} onCancel={onClose} onOk={publish} okText="انتشار" confirmLoading={busy} destroyOnHidden>
+    <Modal title="انتشار نسخهٔ تازه" open={open} onCancel={onClose} onOk={publish} okText="انتشار" confirmLoading={busy || saving} destroyOnHidden>
       {errors > 0 && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={`طرح ${faNum(errors)} خطا دارد و منتشر نمی‌شود؛ فهرست «مشکلات» را ببینید.`} />}
       {lint && (
         <Alert type="error" showIcon style={{ marginBottom: 12 }} title="سرور طرح را نپذیرفت"
