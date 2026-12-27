@@ -452,6 +452,9 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         /// <summary>The statement whose text holds <paramref name="part"/>.</summary>
         public Ran? Statement(string part) => ran.LastOrDefault(r => r.Text.Contains(part, StringComparison.Ordinal));
 
+        /// <summary>How many statements whose text holds <paramref name="part"/> ran.</summary>
+        public int Count(string part) => ran.Count(r => r.Text.Contains(part, StringComparison.Ordinal));
+
         /// <summary>Whether <paramref name="statement"/> was cancelled while it ran: by the database (cut short as it ran
         /// there), or else at all.</summary>
         public bool Cancelled(Ran statement, bool byDatabase) =>
@@ -902,6 +905,9 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
             var cutValues = cutRan.Statement(reading);
             if (cutValues is not null)
             {
+                // the values are asked for once: a search that read them again after the cut would hide the statement the
+                // database cut short from this test, which would then blame the machine
+                Assert.True(cutRan.Count(reading) == 1, $"the excerpts' values were read {cutRan.Count(reading)} times in one search: {cutRan}");
                 // the records were found, and their values asked for: however reading them ended, every record found is answered
                 Assert.False(timedOut, $"the excerpts' values were asked for, and the records found were not answered: {Groups(cut)}");
                 Assert.Equal(ids.Order(), Ids(cut, "records").Order());
