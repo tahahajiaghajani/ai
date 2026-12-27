@@ -421,7 +421,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             if (revised.Wait is { } w) return Waiting(w);
             if (revised.Json is not null && PlanParser.Forms(revised.Json, plan) is { Count: > 0 } forms)
             {
-                if (await Read(run, ct) is { } told) PlanParser.KeepSettings(told.Plan.Forms, forms);
+                Unsaid(s, PlanParser.KeepSettings((await Read(run, ct))?.Plan.Forms ?? [], forms, Words(run.Row.Description, s)));
                 UseForms(run, forms);
                 return Continue(ComposerStages.Compile);
             }
@@ -463,7 +463,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             s.Part++;
         }
         // («مبلغ کل = تعداد × قیمت واحد»، «حداکثر ۱۲»: what the text says of a field, whoever wrote the form)
-        if (s.FormsByModel && await Read(run, ct) is { } said) PlanParser.KeepSettings(said.Plan.Forms, draft.Forms);
+        if (s.FormsByModel) Unsaid(s, PlanParser.KeepSettings((await Read(run, ct))?.Plan.Forms ?? [], draft.Forms, Words(run.Row.Description, s)));
         // a model's forms are left as they are (the compiler reports what is missing and the repair round asks for it);
         // forms made from sentences alone get what the steps and conditions need at once
         UseForms(run, draft.Forms, fillGaps: !s.FormsByModel);
@@ -515,6 +515,19 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         s.StructureJson = PlanParser.StructureJson(plan);
         s.FormsJson = PlanParser.FormsJson(plan);
         return Continue(ComposerStages.Compile);
+    }
+
+    /// <summary>The person's words, for what a model says beside them; null for a text the rules stumble over: then nothing of it is taken to be said.</summary>
+    private Reading.ProcessText? Words(string description, ComposerState s)
+    {
+        try { return new Reading.ProcessText(description, s.Instructions); }
+        catch (Exception e) when (ComposerReader.Stumbled(e, log)) { return null; }
+    }
+
+    /// <summary>A case a model wrote for a piece of information and the text does not say: it was left out, and the person is told.</summary>
+    private static void Unsaid(ComposerState s, List<string> labels)
+    {
+        if (labels.Count > 0) s.Note(LeftOut(labels.Distinct().Take(8).Select(l => $"شرط پرسیدن «{l}»")));
     }
 
     private static void UseForms(Turn run, List<PlanForm> forms, bool fillGaps = false)
@@ -695,14 +708,14 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     }
 
     /// <summary>An agent's repaired JSON into the plan; false when it gave nothing usable (the plan stays as it was).</summary>
-    private static bool Apply(ComposerState s, RepairTask task, JsonNode json, string description)
+    private bool Apply(ComposerState s, RepairTask task, JsonNode json, string description)
     {
         var plan = s.Plan!;
         if (task.Agent == ComposerStages.Forms)
         {
             var forms = PlanParser.Forms(json, plan);
             if (forms.Count == 0) return false;
-            PlanParser.KeepSettings(plan.Forms, forms);
+            Unsaid(s, PlanParser.KeepSettings(plan.Forms, forms, Words(description, s)));
             plan.Forms = forms;
             PlanParser.EnsureForms(plan, fillGaps: false);
             s.FormsJson = PlanParser.FormsJson(plan);
