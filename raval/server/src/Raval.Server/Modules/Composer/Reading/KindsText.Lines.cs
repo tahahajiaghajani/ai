@@ -90,7 +90,7 @@ internal static partial class KindsText
         var each = said.SelectMany(x => x).Where(x => x != "سایر").ToList();
         if (each.Count < 2 || each.Any(k => !Plain(k) || k.Split(' ').Length > 6)) return null;
         // («وام ضروری … وام مسکن …»: the word they all begin with is what they are kinds of)
-        var shares = each.All(k => k.Contains(' ')) && each.Select(k => ComposerText.Norm(Singular(k.Split(' ')[0]))).Distinct().ToList() is [var same] && !NoThing(same) && !NoSort.Contains(same) && !Lexicon.TitleHeads.Contains(same) && !Lexicon.Jobs.Contains(same) ? Singular(each[0].Split(' ')[0]) : null;
+        var shares = each.All(k => k.Contains(' ')) && each.Select(k => ComposerText.Norm(Singular(k.Split(' ')[0]))).Distinct().ToList() is [var same] && (!NoThing(same) || Regex.IsMatch(same, "^" + Typed + "$")) && !NoSort.Contains(same) && !Lexicon.TitleHeads.Contains(same) && !Lexicon.Jobs.Contains(same) ? Singular(each[0].Split(' ')[0]) : null;
         var over = Over().Match(before);
         var headed = over.Success ? Heading(over.Groups["h"].Value) : null;
         var thing = headed?.Split(' ')[^1] ?? shares;
@@ -122,7 +122,8 @@ internal static partial class KindsText
         var first = headed is null ? before : Enters().IsMatch(over.Value) ? before.TrimEnd().TrimEnd(':').TrimEnd() + "." : before[..over.Index];
         var rest = ways + after;
         if (choice is not null || amount) return $"{first.TrimEnd()}\n{rest}".Trim();
-        return Beside(first.TrimEnd() + "\n", rest, label, thing ?? label, all, named: true);
+        // (nobody is said to begin it: the first form asks which it is)
+        return Beside(first.TrimEnd() + "\n", rest, label, thing ?? label, all, named: true) ?? $"{first.TrimEnd()}\nفرم شروع این فیلد را هم داشته باشد: {label} ({string.Join("، ", all)}).\n{rest}".Trim();
     }
 
     /// <summary>It says who does it, at its beginning or after «به»: «رئیس شعبه تأیید می‌کند», not «کالا را تحویل می‌دهد».</summary>
@@ -145,7 +146,8 @@ internal static partial class KindsText
     private static string? Named1(string text, string? thing)
     {
         var all = Fields().Matches(text).Where(f => Entered(text, f.Index) && ComposerText.Norm(f.Groups["h"].Value) is not ("هدف" or "منظور" or "دلیل" or "علت" or "موضوع" or "میزان" or "اندازه")
-            && (thing is null || f.Groups["w"].Captures.Any(w => ProcessText.SameWord(ComposerText.Norm(w.Value), ComposerText.Norm(thing))))).Select(f => f.Value.Trim()).Distinct().ToList();
+            // («اولویت بالا: …»: of «اولویت» itself)
+            && (thing is null || ComposerText.Norm(f.Groups["h"].Value) == ComposerText.Norm(thing) || f.Groups["w"].Captures.Any(w => ProcessText.SameWord(ComposerText.Norm(w.Value), ComposerText.Norm(thing))))).Select(f => f.Value.Trim()).Distinct().ToList();
         return all is [var one] ? one : null;
     }
 

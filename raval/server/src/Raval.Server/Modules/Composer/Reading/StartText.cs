@@ -130,7 +130,7 @@ internal static partial class StartText
 
     private static string First(string text)
     {
-        text = Sentence().Replace(text, s => s.Length < 500 && Registers().Match(s.Value) is { Success: true } m && m.Groups["f"].Success && Somebody(m.Groups["w"].Value, out _) ? $"{Blanks().Match(s.Value).Value}{m.Groups["b"].Value}{m.Groups["w"].Value.Trim()} {m.Groups["o"].Value.Trim()} را {m.Groups["f"].Value.Trim()} ثبت می‌کند" : s.Value);
+        text = Sentence().Replace(text, s => s.Length < 500 && Registers().Match(s.Value) is { Success: true } m && m.Groups["f"].Success && Somebody(m.Groups["w"].Value, out _) ? $"{s.Value[..(s.Length - s.Value.TrimStart().Length)]}{m.Groups["b"].Value}{m.Groups["w"].Value.Trim()} {m.Groups["o"].Value.Trim()} را {m.Groups["f"].Value.Trim()} ثبت می‌کند" : s.Value);
         var all = Sentence().Matches(text).ToList();
         static bool Says(Match x) => ComposerText.Words(x.Value).Select(Lexicon.Read).Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w));
         // «واحد حقوقی قراردادها را بررسی می‌کند. … کارشناس واحد متقاضی پیش‌نویس را بارگذاری می‌کند»: whoever asks begins it, whatever is told before of who looks at it
@@ -195,7 +195,6 @@ internal static partial class StartText
             return (text[..at] + told.Trim() + (Listed().IsMatch(to.Value) ? ".\n" : ". ") + between + (text[s.Index - 1] == '\n' && over < text.Length ? "\n" : " ") + text[over..].TrimStart()).TrimEnd();
         }
     }
-    [GeneratedRegex(@"^\s*")] private static partial Regex Blanks();
 
     /// <summary>Somebody who asks for something, or a request: «کارمند شرح مشکل را ثبت می‌کند»، «دبیرخانه درخواست را ثبت می‌کند».</summary>
     private static bool Asks(string said)
