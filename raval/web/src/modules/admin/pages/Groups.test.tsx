@@ -5,14 +5,20 @@
 // text, or after half a date, is saved, once. A save refused right after typing (a day picked with the keyboard, Enter)
 // shows the saved date at once, to someone still in the field. A save answered late, once the person has typed the next
 // date — refused, or taken and the list read back with the date it saved — leaves that date in the field, and Enter or
-// Tab saves it (it was written over, and nothing more was saved).
+// Tab saves it (it was written over, and nothing more was saved). A membership's saves go one at a time whichever field
+// the date is chosen in: the field shown again (the group's drawer closed and opened again, the list searched or paged)
+// while a save is on its way waits for it and shows the date the membership is to end with.
 // Run: npx vitest run src/modules/admin/pages/Groups.test.tsx
 import { act } from "react";
 import { message } from "antd";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { recordsKept } from "@/components/JalaliDateInput";
 import { faDigits } from "@/lib/persian";
-import { fakeApi, problem, renderRoutes, waitFor } from "@/modules/process/testing";
-import { GroupMembers } from "./Groups";
+import { click, fakeApi, problem, renderRoutes, typeInto, waitFor } from "@/modules/process/testing";
+import GroupsPage, { GroupMembers } from "./Groups";
+
+// the groups page's drawer asks what the person may do: here, see the members (no other tab)
+vi.mock("@/app/auth", () => ({ useAuth: () => ({ can: () => false, canAny: () => false }) }));
 
 const group = { id: "g1", name: "تأییدکنندگان", kind: "local" };
 
@@ -455,6 +461,246 @@ describe("a group's members", () => {
       expect(f.expiry().value).toBe(faDigits("1405/09/12"));
       expect(f.saves).toEqual(["2026-12-11"]);
       await f.page.unmount();
+    });
+  });
+  // V11-1 and V11-2. A member's row shown again — the group's drawer closed and opened again, the list searched or
+  // paged — while a save of the membership is on its way is a new field: a date waiting in the field gone was saved
+  // after a newer one chosen in the new field, and with nothing waiting the newer one went at once, beside the save on
+  // its way; the server kept whichever it applied last. The membership's saves go one at a time, the newest date last.
+  describe("a membership's dates chosen in the field shown again while a save is on its way", () => {
+    type Again = "the drawer closed and opened again" | "the list searched" | "the list paged";
+    type Order = "in the order they arrived" | "the newest first";
+    let serial = 0;
+    /**
+     * A group's members (a group of its own each test), in its drawer on the groups page or on their own: 60 of them, 50
+     * a page (سارا احمدی on the first, رضا کریمی on the second). Her saves are held until the test answers them, the
+     * server applying a save as it is answered. A (۱۴۰۵/۰۹/۲۰, a day picked with the keyboard after half a date) is on
+     * its way.
+     */
+    async function open(again: Again) {
+      const g = { ...group, id: `gv${++serial}` };
+      let expiresAt: string | null = "2026-12-03T00:00:00Z";
+      const saves: Array<string | null> = [];
+      const answers: Array<(ok: boolean) => void> = [];
+      const member = (userId: string, displayName: string, expiry: string | null) =>
+        ({ userId, displayName, username: userId, orgUnitName: "حسابداری", direct: true, source: "local", expiresAt: expiry, expired: false });
+      fakeApi({
+        "GET /admin/groups": () => ({ items: [{ ...g, directMembers: 60, childGroups: 0, parentGroups: 0, grants: 0, owners: "" }], total: 1 }),
+        [`GET /admin/groups/${g.id}`]: () => ({ ...g, effectiveMembers: 60 }),
+        [`GET /admin/groups/${g.id}/members`]: (_, query) => ({
+          items: query.get("page") === "2" ? [member("u3", "رضا کریمی", null)] : [member("u2", "سارا احمدی", expiresAt)],
+          total: 60,
+        }),
+        [`PUT /admin/groups/${g.id}/members/u2`]: async (body) => {
+          saves.push(body.expiresAt);
+          if (!(await new Promise<boolean>((r) => answers.push(r)))) return problem(409, "conflict", "عضویت در این فاصله تغییر کرده است.");
+          expiresAt = body.expiresAt ? `${body.expiresAt}T00:00:00Z` : null;
+          return {};
+        },
+      });
+      const drawer = again === "the drawer closed and opened again";
+      const page = drawer
+        ? await renderRoutes([{ path: "/", element: <GroupsPage /> }], `/?group=${g.id}`)
+        : await renderRoutes([{ path: "/", element: <GroupMembers group={g} /> }], "/");
+      // her field (the drawer is drawn at the end of the page)
+      const expiry = () => document.querySelector<HTMLInputElement>("tr[data-row-key='u2'] input[placeholder='تغییر انقضا']");
+      const field = () => expiry()!;
+      const shows = (jalali: string) => waitFor(() => expiry()?.value === faDigits(jalali), `the field showing ${jalali}`);
+      const key = async (el: Element, k: string) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); });
+      const day = (n: number) => [...document.querySelectorAll<HTMLElement>(".rmdp-wrapper [data-active='true'] .rmdp-day:not(.rmdp-day-hidden)")]
+        .find((d) => d.textContent === faDigits(n))!;
+      const refusals = vi.spyOn(message, "error");
+      const answer = async (i: number, ok: boolean) => {
+        await waitFor(() => answers.length > i, `save ${i + 1} on its way`);
+        const before = refusals.mock.calls.length;
+        await act(async () => { answers[i](ok); });
+        if (!ok) await waitFor(() => refusals.mock.calls.length > before, "the refusal shown");
+        await pause(50);
+      };
+      /** Answers the saves held as they come, the oldest first or the newest first, taken, until none is left. */
+      const answerAll = async (order: Order) => {
+        const done = new Set<number>();
+        for (;;) {
+          await pause(300);
+          const held = saves.map((_, i) => i).filter((i) => !done.has(i));
+          if (!held.length) return;
+          const i = order === "the newest first" ? held.at(-1)! : held[0];
+          done.add(i);
+          await answer(i, true);
+        }
+      };
+      /** A date typed in her field and Enter. */
+      const choose = async (jalali: string) => {
+        await act(async () => { field().focus(); });
+        await type(field(), jalali);
+        await key(field(), "Enter");
+        await pause(300);
+      };
+      /** The person leaves the field, and the page shows her row again: a new field. */
+      const showAgain = async () => {
+        const before = field();
+        await act(async () => { (document.activeElement as HTMLElement)?.blur(); });
+        if (drawer) {
+          await click(document.querySelector<HTMLElement>(".ant-drawer-close")!);
+          await waitFor(() => !expiry(), "the drawer closed");
+          await click(page.div.querySelector<HTMLElement>(`tr[data-row-key='${g.id}']`)!);
+        } else if (again === "the list searched") {
+          await act(async () => { typeInto(document.querySelector<HTMLInputElement>(".ant-input-search input")!, "سارا"); });
+          await click(document.querySelector<HTMLElement>(".ant-input-search-btn")!);
+        } else {
+          await click(document.querySelector<HTMLElement>(".ant-pagination-item-2 a")!);
+          await waitFor(() => !!document.querySelector("tr[data-row-key='u3']"), "the second page");
+          await click(document.querySelector<HTMLElement>(".ant-pagination-item-1 a")!);
+        }
+        await waitFor(() => !!expiry() && expiry() !== before, "her field shown again");
+        await pause(100);
+      };
+      await waitFor(() => !!expiry(), "her row");
+      expect(field().value).toBe(faDigits("1405/09/12"));
+      await act(async () => { field().focus(); });
+      await type(field(), "1405/1");
+      await key(field(), "ArrowDown");
+      await act(async () => { day(20).focus(); });
+      await key(day(20), "Enter");
+      await waitFor(() => saves.length > 0, "the save");
+      expect(saves).toEqual(["2026-12-11"]);
+      return { page, field, shows, saves, answer, answerAll, choose, showAgain, server: () => expiresAt?.slice(0, 10) ?? null };
+    }
+
+    const waiting: Array<[Again, Order]> = [
+      ["the drawer closed and opened again", "in the order they arrived"],
+      ["the drawer closed and opened again", "the newest first"],
+      ["the list searched", "in the order they arrived"],
+      ["the list paged", "the newest first"],
+    ];
+    for (const [again, order] of waiting)
+      it(`${again}: saves C, chosen in the field shown again, in place of B waiting in the field gone, once A is answered (${order})`, async () => {
+        const f = await open(again);
+        await f.choose("1405/10/25");                                        // B, waiting for A's answer
+        expect(f.saves).toEqual(["2026-12-11"]);
+        await f.showAgain();
+        expect.soft(f.field().value, "B, the date the membership is to end with").toBe(faDigits("1405/10/25"));
+        await f.choose("1405/11/05");                                        // C
+        expect.soft(f.saves, "C waits for A's answer").toEqual(["2026-12-11"]);
+        await f.answerAll(order);
+        expect(f.server(), "the server keeps C, the newest date chosen").toBe("2027-01-25");
+        expect(f.saves, "B never saved, nothing twice").toEqual(["2026-12-11", "2027-01-25"]);
+        await f.shows("1405/11/05");
+        expect(recordsKept().saving, "nothing kept once the saves are answered").toEqual([]);
+        await f.page.unmount();
+        expect(recordsKept()).toEqual({ saving: [], shown: [] });
+      });
+
+    const nothingWaiting: Array<[Again, Order]> = [
+      ["the drawer closed and opened again", "in the order they arrived"],
+      ["the drawer closed and opened again", "the newest first"],
+      ["the list searched", "the newest first"],
+      ["the list paged", "in the order they arrived"],
+    ];
+    for (const [again, order] of nothingWaiting)
+      it(`${again}: saves C, chosen in the field shown again with nothing waiting, after A's save and not beside it (${order})`, async () => {
+        const f = await open(again);
+        await f.showAgain();
+        expect.soft(f.field().value, "A, being saved").toBe(faDigits("1405/09/20"));
+        await f.choose("1405/11/05");                                        // C
+        expect.soft(f.saves, "C waits for A's answer").toEqual(["2026-12-11"]);
+        await f.answerAll(order);
+        expect(f.server(), "the server keeps C").toBe("2027-01-25");
+        expect(f.saves).toEqual(["2026-12-11", "2027-01-25"]);
+        await f.shows("1405/11/05");
+        expect(recordsKept().saving).toEqual([]);
+        await f.page.unmount();
+      });
+
+    const refused: Array<[Again, "taken" | "refused"]> = [["the drawer closed and opened again", "taken"], ["the list paged", "refused"]];
+    for (const [again, second] of refused)
+      it(`${again}: saves B, waiting in the field gone, once A is refused; the field shown again shows B, then what the server holds as B is ${second}`, async () => {
+        const f = await open(again);
+        await f.choose("1405/10/25");                                        // B, waiting for A's answer
+        await f.showAgain();
+        expect.soft(f.field().value, "B, the date the membership is to end with").toBe(faDigits("1405/10/25"));
+        await f.answer(0, false);                                            // A refused: B goes
+        await waitFor(() => f.saves.length > 1, "B's save");
+        expect(f.saves).toEqual(["2026-12-11", "2027-01-15"]);
+        expect.soft(f.field().value, "B, being saved").toBe(faDigits("1405/10/25"));
+        await f.answer(1, second === "taken");
+        expect(f.server()).toBe(second === "taken" ? "2027-01-15" : "2026-12-03");
+        await f.shows(second === "taken" ? "1405/10/25" : "1405/09/12");
+        await pause(300);
+        expect(f.saves).toHaveLength(2);
+        expect(recordsKept().saving).toEqual([]);
+        await f.page.unmount();
+      });
+
+    it("saves another member's date at once while one member's save is on its way: each membership's saves are its own", async () => {
+      const expiry: Record<string, string | null> = { u2: "2026-12-03T00:00:00Z", u4: "2027-03-01T00:00:00Z" };
+      const saves: string[] = [];
+      const answers: Array<(ok: boolean) => void> = [];
+      const put = (u: string) => async (body: any) => {
+        saves.push(`${u} ${body.expiresAt}`);
+        if (!(await new Promise<boolean>((r) => answers.push(r)))) return problem(409, "conflict", "عضویت در این فاصله تغییر کرده است.");
+        expiry[u] = `${body.expiresAt}T00:00:00Z`;
+        return {};
+      };
+      fakeApi({
+        "GET /admin/groups/g1/members": () => ({
+          items: [["u2", "سارا احمدی"], ["u4", "مریم رضایی"]].map(([userId, displayName]) =>
+            ({ userId, displayName, username: userId, orgUnitName: "حسابداری", direct: true, source: "local", expiresAt: expiry[userId], expired: false })),
+          total: 2,
+        }),
+        "PUT /admin/groups/g1/members/u2": put("u2"),
+        "PUT /admin/groups/g1/members/u4": put("u4"),
+      });
+      const page = await renderRoutes([{ path: "/", element: <GroupMembers group={group} /> }], "/");
+      const field = (u: string) => page.div.querySelector<HTMLInputElement>(`tr[data-row-key='${u}'] input[placeholder='تغییر انقضا']`)!;
+      const enter = async (u: string, jalali: string) => {
+        await act(async () => { field(u).focus(); });
+        await type(field(u), jalali);
+        await act(async () => { field(u).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+        await pause(300);
+      };
+      await waitFor(() => !!field("u2") && !!field("u4"), "the members' rows");
+      await enter("u2", "1405/09/20");
+      await enter("u4", "1405/12/20");
+      expect(saves, "the second membership's save at once").toEqual(["u2 2026-12-11", "u4 2027-03-11"]);
+      await act(async () => { answers[1](true); });                          // answered before the first
+      await pause(200);
+      await act(async () => { answers[0](true); });
+      await waitFor(() => field("u2").value === faDigits("1405/09/20") && field("u4").value === faDigits("1405/12/20"), "both read back");
+      expect(expiry).toEqual({ u2: "2026-12-11T00:00:00Z", u4: "2027-03-11T00:00:00Z" });
+      expect(saves).toHaveLength(2);
+      expect(recordsKept().saving).toEqual([]);
+      await page.unmount();
+    });
+
+    it("another group in the open drawer (its address opened) is another member list: nothing of the one before carries over", async () => {
+      const [a, b] = [{ ...group, id: `gv${++serial}` }, { ...group, id: `gv${++serial}`, name: "کمیتهٔ ریسک" }];
+      const asked: Array<[string, string]> = [];
+      const members = (g: { id: string }, userId: string, displayName: string) => (_: unknown, query: URLSearchParams) => {
+        asked.push([g.id, query.get("q") ?? ""]);
+        return { items: [{ userId, displayName, username: userId, orgUnitName: "حسابداری", direct: true, source: "local", expiresAt: null, expired: false }], total: 1 };
+      };
+      fakeApi({
+        "GET /admin/groups": () => ({ items: [a, b].map((g) => ({ ...g, directMembers: 1, childGroups: 0, parentGroups: 0, grants: 0, owners: "" })), total: 2 }),
+        [`GET /admin/groups/${a.id}`]: () => ({ ...a, effectiveMembers: 1 }),
+        [`GET /admin/groups/${b.id}`]: () => ({ ...b, effectiveMembers: 1 }),
+        [`GET /admin/groups/${a.id}/members`]: members(a, "u2", "سارا احمدی"),
+        [`GET /admin/groups/${b.id}/members`]: members(b, "u5", "علی محمدی"),
+      });
+      const search = () => document.querySelector<HTMLInputElement>(".ant-drawer .ant-input-search input")!;
+      const page = await renderRoutes([{ path: "/", element: <GroupsPage /> }], `/?group=${b.id}`);
+      await waitFor(() => !!document.querySelector("tr[data-row-key='u5']"), "the second group's members");
+      await act(async () => { await page.router.navigate(`/?group=${a.id}`); });
+      await waitFor(() => !!document.querySelector("tr[data-row-key='u2']"), "the first group's members");
+      await act(async () => { typeInto(search(), "سارا"); });
+      await click(document.querySelector<HTMLElement>(".ant-drawer .ant-input-search-btn")!);
+      await waitFor(() => asked.some(([g, q]) => g === a.id && q === "سارا"), "the first group's members searched");
+      await act(async () => { await page.router.navigate(`/?group=${b.id}`); }); // the second group's, read before
+      await waitFor(() => !!document.querySelector("tr[data-row-key='u5']"), "the second group's members again");
+      await pause(200);
+      expect(asked.filter(([g]) => g === b.id).map(([, q]) => q), "its members not searched for what was typed for the first").toEqual([""]);
+      expect(search().value).toBe("");
+      await page.unmount();
     });
   });
 });

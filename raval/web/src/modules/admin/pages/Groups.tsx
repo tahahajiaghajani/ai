@@ -123,7 +123,7 @@ function GroupDrawer({ id, onClose }: { id: string; onClose: () => void }) {
             اعضای مؤثر (با زیرگروه‌ها و قاعده): {faNum(g.effectiveMembers)} نفر{g.lastSyncedAt && <> · همگام‌سازی <When value={g.lastSyncedAt} /></>}
           </Typography.Paragraph>
           <Tabs destroyOnHidden items={[
-            { key: "members", label: "اعضا", children: <GroupMembers group={g} /> },
+            { key: "members", label: "اعضا", children: <GroupMembers key={g.id} group={g} /> },
             ...(g.kind === "dynamic" && manage ? [{ key: "rule", label: "قاعدهٔ عضویت", children: <RuleTab group={g} /> }] : []),
             ...(manage ? [{ key: "nesting", label: "گروه‌های تودرتو", children: <NestingTab group={g} /> }] : []),
             ...(manage ? [{ key: "settings", label: "تنظیمات و مالکان", children: <SettingsTab group={g} onDeleted={onClose} /> }] : []),
@@ -178,8 +178,11 @@ export function GroupMembers({ group }: { group: any }) {
               <Space>
                 {/* saved once the date is chosen (the calendar closes, focus leaves the field, Enter), not each whole date
                     typed on the way («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»), nor one the field refuses; a save refused shows the
-                    saved date again */}
+                    saved date again. The membership's saves go one at a time in the order the dates were chosen, also
+                    from the field shown again (the drawer or the tab opened again, the list searched or paged) while one
+                    is on its way: the newest date chosen is the one kept */}
                 <JalaliDateInput value={m.expiresAt ? String(m.expiresAt).slice(0, 10) : null} placeholder="تغییر انقضا"
+                  record={`${group.id}/${m.userId}`}
                   onCommit={async (v) => !!(await run(async () => { await api.put(`/admin/groups/${group.id}/members/${m.userId}`, { expiresAt: v }); return true; }, "ذخیره شد.", after))} />
                 <Popconfirm title="از گروه حذف شود؟" onConfirm={() => run(() => api.del(`/admin/groups/${group.id}/members/${m.userId}`), "حذف شد.", after)}>
                   <Button size="small" type="link" danger>حذف</Button>
