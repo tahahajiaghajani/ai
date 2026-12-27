@@ -402,10 +402,13 @@ internal sealed partial class CompileRun
         return [new Exit(merge.Id)];
     }
 
+    /// <summary>Most choices no way is said for that are named.</summary>
+    private const int MaxLeft = 8;
+
     /// <summary>
     /// The way a decision without «در غیر این صورت» goes when none of its conditions holds: its last branch where one of them always does — every
     /// choice of a field, yes and no, approved and refused, a whole range of numbers —, else past the block (-1). What the conditions leave
-    /// out is told: the person may have forgotten it.
+    /// out is told, by name where it is a number or a choice («درخواست‌ها سه نوع است: برقی، مکانیکی و ساختمانی» with nobody for «ساختمانی»): the person may have forgotten it.
     /// </summary>
     private int Rest(StepInfo s)
     {
@@ -413,10 +416,13 @@ internal sealed partial class CompileRun
         var when = s.Plan.Branches.Select(b => b?.When).OfType<PlanCondition>().ToList();
         if (when.Count < s.Branches.Count || s.BranchConditions.Any(b => b.Failed)) return -1;
         var gaps = when.Any(w => w.Any.Count > 0) ? null : ConditionRanges.Gaps(when);
-        if (gaps is null ? !Every(when) : gaps.Any(g => !g.Point))
+        List<string> left = [];
+        if (gaps is null ? !Every(when, out left) : gaps.Any(g => !g.Point))
         {
             if (gaps?.Where(g => g.From is not null && g.To is not null).ToList() is { Count: > 0 } holes)
                 Warning($"شرح نمی‌گوید اگر «{ConditionRanges.Field(when[0])}» {string.Join(" یا ", holes.Select(g => g.Point ? $"درست «{g.From}»" : $"بین «{g.From}» و «{g.To}»"))} باشد چه شود؛ آن‌گاه هیچ‌یک از مسیرهای «{s.Name}» انجام نمی‌شود. اگر باید کاری انجام شود، بگویید.", s.Id);
+            else if (left.Count > 0)
+                Warning($"شرح نمی‌گوید اگر «{PersianText.Clean(when[0].Field)}» {string.Join(" یا ", left.Take(MaxLeft).Select(x => $"«{x}»"))}{(left.Count > MaxLeft ? " یا …" : "")} باشد چه شود؛ آن‌گاه هیچ‌یک از مسیرهای «{s.Name}» انجام نمی‌شود. اگر باید کاری انجام شود، بگویید.", s.Id);
             else Info($"هرگاه هیچ‌کدام از شرط‌های «{s.Name}» برقرار نباشد، هیچ‌یک از مسیرهایش انجام نمی‌شود و روال ادامه می‌یابد.", s.Id);
             return -1;
         }
@@ -427,9 +433,10 @@ internal sealed partial class CompileRun
         return last;
     }
 
-    /// <summary>Whether one of these conditions, none of them over a number, always holds.</summary>
-    private bool Every(List<PlanCondition> when)
+    /// <summary>Whether one of these conditions, none of them over a number, always holds; of one field's choices, also those none of them speaks of.</summary>
+    private bool Every(List<PlanCondition> when, out List<string> left)
     {
+        left = [];
         if (when.Any(c => c.All.Count + c.Any.Count > 0)) return false;
         if (when[0].Against is not null) return ConditionRanges.AllSides(when);
         // «تأیید شد … رد شد …»: every outcome of the step
@@ -444,15 +451,16 @@ internal sealed partial class CompileRun
             || _forms.SelectMany(f => f.Fields).FirstOrDefault(f => f.Aliases.Any(a => ComposerText.Norm(a) == label)) is not { } field) return false;
         if (FieldTypes.Boolean.Contains(field.Type)) return when.Any(c => Op(c.Op) == ConditionOps.IsTrue) && when.Any(c => Op(c.Op) == ConditionOps.IsFalse);
         if (field.Type is not ("select" or "radio") || field.Options.Count == 0) return false;
-        var left = field.Options.Select(o => o.Value).ToHashSet(StringComparer.Ordinal);
+        var open = field.Options.Select(o => o.Value).ToHashSet(StringComparer.Ordinal);
         foreach (var c in when)
         {
             var named = (PersianText.Clean(c.Value) is { Length: > 0 } v ? c.Values.Append(v) : c.Values).Select(x => Chosen(field, x)).OfType<string>().ToHashSet(StringComparer.Ordinal);
-            if (Op(c.Op) is null or ConditionOps.Eq or ConditionOps.In) left.ExceptWith(named);
-            else if (Op(c.Op) == ConditionOps.Neq) left.IntersectWith(named);
+            if (Op(c.Op) is null or ConditionOps.Eq or ConditionOps.In) open.ExceptWith(named);
+            else if (Op(c.Op) == ConditionOps.Neq) open.IntersectWith(named);
             else return false;
         }
-        return left.Count == 0;
+        left.AddRange(field.Options.Where(o => open.Contains(o.Value)).Select(o => o.Label));
+        return open.Count == 0;
     }
 
     /// <summary>

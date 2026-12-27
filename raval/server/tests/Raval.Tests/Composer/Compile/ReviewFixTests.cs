@@ -124,8 +124,8 @@ public class ReviewFixTests
     // every choice, yes and no, a whole range: the last way is the rest
     [InlineData("نوع", "eq", "خرید", "eq", "خدمات", 2, true, null)]
     [InlineData("مبلغ", "lte", "۵۰۰ میلیون ریال", "gt", "۵۰۰ میلیون ریال", 2, true, null)]
-    // a third choice is neither: nothing of it is done
-    [InlineData("نوع", "eq", "خرید", "eq", "خدمات", 3, false, null)]
+    // a third choice is neither: nothing of it is done, and it is named
+    [InlineData("نوع", "eq", "خرید", "eq", "خدمات", 3, false, "اگر «نوع» «اجاره» باشد")]
     // the amount itself, forgotten between «کمتر از» and «بیشتر از»: somebody does it, and the preview says who
     [InlineData("مبلغ", "lt", "۵۰۰ میلیون ریال", "gt", "۵۰۰ میلیون ریال", 2, true, "درست «۵۰۰ میلیون ریال»")]
     // a hole in the middle is told
@@ -140,6 +140,19 @@ public class ReviewFixTests
         Assert.Equal(told is not null, c.Issues.Any(i => i.Ref == "d" && i.Severity == ComposerIssue.Warning));
         if (told is not null) Assert.Contains(c.Issues, i => i.Ref == "d" && i.Message.Contains(told));
         if (!last) Assert.Contains(c.Issues, i => i.Ref == "d" && i.Message.Contains("انجام نمی‌شود"));
+    }
+
+    /// <summary>«درخواست‌ها چهار نوع است …» with nobody for some of them: each is named, also where a way is of several or of all but some.</summary>
+    [Theory]
+    [InlineData("eq", "برقی", "eq", "مکانیکی", "«ساختمانی» یا «تأسیساتی»")]
+    [InlineData("in", "برقی|ساختمانی", "eq", "مکانیکی", "«تأسیساتی»")]
+    [InlineData("neq", "برقی", "eq", "مکانیکی", "«برقی»")]
+    public async Task A_kind_no_way_is_given_is_named(string op, string first, string op2, string second, string left)
+    {
+        static PlanCondition Of(string op, string value) => value.Split('|') is { Length: > 1 } several ? When("نوع درخواست", op, null, several) : When("نوع درخواست", op, value);
+        var c = await Compile(Plan("تعمیرات", [Two(Of(op, first), Of(op2, second))], Field("نوع درخواست", "select", true, "start", "برقی", "مکانیکی", "ساختمانی", "تأسیساتی")));
+        Clean(c);
+        Assert.Contains(c.Issues, i => i.Ref == "d" && i.Severity == ComposerIssue.Warning && i.Message.Contains($"اگر «نوع درخواست» {left} باشد چه شود"));
     }
 
     [Fact]

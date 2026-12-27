@@ -27,8 +27,10 @@ internal sealed class TextEvidence(ProcessReading reading)
         var gaps = new List<Gap>();
         var steps = PlanParser.Flatten(plan.Steps).ToList();
         var actors = steps.SelectMany(s => s.Everybody()).SelectMany(Each).ToList();
+        // («اگر دیر شد به مدیرش اطلاع داده شود»: the engine finds the manager of whoever is late, and the plan names nobody there)
+        var theirs = steps.Any(s => s.Escalation is { Action: "notify" or "reassign", To: null } || s.Reminders.Any(r => r.Manager));
         foreach (var (actor, clause) in reading.People())
-            if (!Each(actor).All(x => actors.Any(a => Covers(a, x))) && gaps.All(g => g.Words != actor.Text)) gaps.Add(new Gap(Gap.Actor, _text.Raw(clause.At)));
+            if (!(theirs && reading.OfWhoeverIsLate(clause)) && !Each(actor).All(x => actors.Any(a => Covers(a, x))) && gaps.All(g => g.Words != actor.Text)) gaps.Add(new Gap(Gap.Actor, _text.Raw(clause.At)));
         var times = Times(plan, steps).Concat(steps.SelectMany(s => s.Reminders).Select(r => r.Every).OfType<string>()).ToList();
         foreach (var d in reading.Times())
             if (!times.Any(t => SameTime(t, d.Iso))) gaps.Add(new Gap(Gap.Duration, _text.Raw(_text.ClauseAt(d.From).At)));

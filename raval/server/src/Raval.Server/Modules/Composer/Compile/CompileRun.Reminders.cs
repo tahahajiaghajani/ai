@@ -31,8 +31,19 @@ internal sealed partial class CompileRun
                 IsoDuration? every = null;
                 if (!string.IsNullOrWhiteSpace(r.Every) && (every = Duration(r.Every, $"فاصلهٔ یادآوری «{s.Name}»", s.Id)) is null) continue;
                 if (WhenOf(r, s, every) is not { } when) continue;
+                // («هر روز» until it is done, or closed by itself: what begins as it is closed is said once)
+                if (every is { } next && when.On == "deadline" && AfterClosing(s, new("pastDeadline", next, "")))
+                {
+                    (every, when) = (null, WhenOf(r, s, null)!);
+                    Info($"«{s.Name}» {ClosesAt(s)} خودکار بسته می‌شود؛ پیام {when.Text} یک بار فرستاده می‌شود.", s.Id);
+                }
                 var again = every is { } e ? new JsonObject { ["repeat"] = e.ToString(), ["times"] = Again } : [];
                 var holder = !r.Manager && IsSystemActor(r.To);
+                if (AfterClosing(s, when))
+                {
+                    Warning($"«{s.Name}» {ClosesAt(s)} خودکار بسته می‌شود و از آن پس کار کسی نیست؛ {(holder ? "یادآوری به انجام‌دهنده" : r.Manager ? "خبر به مدیر انجام‌دهنده" : $"خبر به «{PlanParser.Said(r.To)}»")} ({when.Text}) هرگز فرستاده نمی‌شد و گذاشته نشد. اگر باید خبردار شود، زمانی تا همان هنگام بگویید.", s.Id);
+                    continue;
+                }
                 if (holder)
                 {
                     s.Late.Add($"{when.Text} به انجام‌دهنده یادآوری می‌شود");
@@ -47,7 +58,7 @@ internal sealed partial class CompileRun
                         continue;
                     }
                 }
-                else s.Late.Add($"{when.Text} به {(r.Manager ? "مدیر انجام‌دهنده" : $"«{PlanParser.Said(r.To)}»")} خبر داده می‌شود");
+                else s.Late.Add($"{when.Text} به {(r.Manager ? TheirManager(s) : $"«{PlanParser.Said(r.To)}»")} خبر داده می‌شود");
                 var level = new JsonObject { ["on"] = when.On, ["action"] = "notify", ["label"] = $"{(holder ? "یادآوری" : "اعلان")} {when.Text}" };
                 if (when.After is { } a) level["after"] = a.ToString();
                 foreach (var (k, v) in again) level[k] = v!.DeepClone();
@@ -61,6 +72,38 @@ internal sealed partial class CompileRun
                 }
             }
     }
+
+    /// <summary>
+    /// Whom the engine tells where a level names nobody, in words: the manager of whoever has the work. Work that still waits for one of a role, a group or a unit to take it is nobody's
+    /// yet: then it is the manager they share, and where they share none the manager of whoever asked.
+    /// </summary>
+    private string TheirManager(StepInfo s) => "مدیر انجام‌دهنده" + (Rule(s.Assignment) is "candidates" or "roleInUnit" or "initiatorRole"
+        || Rule(s.Assignment) == "variable" && _forms.SelectMany(f => f.Fields).Any(f => f.Type == "orgUnit" && f.Key == s.Assignment!["variable"]?.GetValue<string>())
+            ? " (تا کسی کار را برنداشته، مدیر مشترک آن افراد و اگر مدیر مشترکی ندارند مدیر درخواست‌دهنده)" : "");
+
+    /// <summary>
+    /// Whether a message would only come once its step is closed by itself (<see cref="Timeouts"/>): «اگر تا ۵ روز تأیید نکرد خودکار رد شود. اگر ۲ روز از مهلت گذشت به بازرس اطلاع داده شود».
+    /// The task is taken back by then, and nothing that waits for it goes. What comes at that very moment still does.
+    /// </summary>
+    private static bool AfterClosing(StepInfo s, MessageTime when)
+    {
+        if (s.Timeout is null) return false;
+        // (closed on the day its deadline is: how long since the step began that is nobody knows)
+        if (s.ClosedAfter is not { } closed) return when.On == "pastDeadline";
+        return when.On switch
+        {
+            "start" => Days(when.After),
+            "pastDeadline" => Days(s.Due) + Days(when.After),
+            _ => 0,
+        } > Days(closed);
+
+        // in working days, near enough to tell which comes first: a week is six of them, a day eight hours
+        static double Days(IsoDuration? d) => d is not { } x ? 0 : x.Years * 365d + x.Months * 30d + x.Weeks * 6d + x.Days + (x.Hours + x.Minutes / 60d + x.Seconds / 3600) / 8;
+    }
+
+    /// <summary>When a step is closed by itself, in words.</summary>
+    private static string ClosesAt(StepInfo s) => s.Due is null && s.DueBy is null ? $"{CompileText.Duration(s.ClosedAfter!.Value, true)} پس از رسیدن کار"
+        : s is { Due: { } due, ClosedAfter: { } closed } && Less(closed, due) is { } more ? $"{CompileText.Duration(more, true)} پس از پایان مهلتش" : "در پایان مهلتش";
 
     private MessageTime? WhenOf(PlanReminder r, StepInfo s, IsoDuration? every)
     {

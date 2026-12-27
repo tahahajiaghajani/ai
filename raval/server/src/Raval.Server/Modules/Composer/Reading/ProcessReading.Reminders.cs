@@ -184,6 +184,9 @@ internal sealed partial class ProcessReading
         return said || Text.Tokens[to.To].Owned || W(to.To).EndsWith('ش') || !words.Contains("مستقیم") && !Passages.Any(p => p.Who.Any(w => w.Actor.Kind == ActorKinds.InitiatorManager));
     }
 
+    /// <summary>A clause that tells (or hands the work to) the manager of whoever is late, whom no plan names.</summary>
+    public bool OfWhoeverIsLate(Clause c) => Passages.Any(p => p is { Act: Act.Escalate, TheirBoss: true } && p.Clauses.Any(x => x.Index == c.Index));
+
     /// <summary>
     /// «اگر در این مدت نظر نداد یادآوری شود و بعد از ۲ روز دیگر به معاون حقوقی ارجاع شود»، «بعد از ۲ روز یادآوری شود و بعد از ۴ روز به مدیر … ارجاع شود»: after a message about a step that waits,
     /// so long later it is handed over or somebody else is told.

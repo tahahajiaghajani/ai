@@ -144,6 +144,71 @@ public class MomentTests
         Assert.Equal("s1", Issue(c, "bad_duration").Ref);
     }
 
+    /// <summary>More than ten years from a day is no time anybody means (and past what a date holds): an error to repair, wherever a plan says it, and never an exception.</summary>
+    [Theory]
+    [InlineData("P20000000D")]
+    [InlineData("P3651D")]
+    [InlineData("P11Y")]
+    [InlineData("P90000W")]
+    public async Task A_shift_beyond_any_date_is_refused_not_thrown(string shift)
+    {
+        foreach (var sign in new[] { "-", "+" })
+        {
+            var at = $"[تاریخ سفر] {sign} {shift}";
+            var c = await Compile(Plan("مأموریت", [Due(Work(), at), Wait("w1", at), Work("s2")], Field("تاریخ سفر", "date", true, "start")));
+            Assert.Equal(["s1", "w1"], c.Issues.Where(i => i.Code == "bad_duration").Select(i => i.Ref));
+            Assert.Null(Model(c).Node("Activity_s1").Obj("due"));
+        }
+        Clean(await Compile(Plan("مأموریت", [Due(Work(), "[تاریخ سفر] + P10Y")], Field("تاریخ سفر", "date", true, "start"))));
+    }
+
+    /// <summary>«تا تاریخ و ساعت حرکت» of a form that asks «تاریخ حرکت» and «ساعت حرکت»: that day at that hour, and the whole of the day where the hour is not known by then.</summary>
+    [Theory]
+    [InlineData("[تاریخ و ساعت حرکت]", "date", "time", 20, 10, 30, "تا «تاریخ و ساعت حرکت»")]
+    [InlineData("[ساعت و تاریخ حرکت]", "date", "time", 20, 10, 30, "تا «ساعت و تاریخ حرکت»")]
+    [InlineData("[تاریخ و ساعت حرکت] - P1D", "date", "time", 19, 10, 30, "تا ۱ روز پیش از «تاریخ و ساعت حرکت»")]
+    [InlineData("[تاریخ و ساعت حرکت] - PT2H", "date", "time", 20, 8, 30, "تا ۲ ساعت پیش از «تاریخ و ساعت حرکت»")]
+    [InlineData("[تاریخ و ساعت حرکت]", "date", null, 20, 23, 59, "تا پایان روز «تاریخ حرکت»")]
+    [InlineData("[تاریخ و ساعت حرکت] - P1D", "date", null, 19, 23, 59, "تا ۱ روز پیش از «تاریخ حرکت»")]
+    public async Task By_a_day_and_hour_entered_apart_the_day_is_the_deadline(string due, string day, string? hour, int on, int h, int minute, string text)
+    {
+        List<PlanField> fields = [Field("مقصد"), Field("تاریخ حرکت", day, true, "start"), .. hour is null ? Array.Empty<PlanField>() : [Field("ساعت حرکت", hour, true, "start")]];
+        var c = await Compile(Plan("مأموریت", [Late(Due(Approval("s1", "تأیید", Person("احمدی")), due), "end")], [.. fields]));
+        Clean(c);
+        Assert.DoesNotContain(c.Issues, i => i.Severity == ComposerIssue.Warning);
+        (string, object?)[] entered = [("تاریخ حرکت", "2026-08-11"), .. hour is null ? Array.Empty<(string, object?)>() : [("ساعت حرکت", "10:30")]];
+        Assert.Equal(Jalali.ToUtc(1405, 5, on, h, minute), DueOf(c, "Activity_s1", entered));
+        Assert.Equal(Jalali.ToUtc(1405, 5, on, h, minute), Until(c, TimerOf(Model(c), "Activity_s1").Id, entered));
+        Assert.Equal(text, Step(c, "s1").Due);
+    }
+
+    [Fact]
+    public async Task An_hour_that_may_be_empty_or_comes_later_leaves_the_whole_day()
+    {
+        var c = await Compile(Plan("مأموریت", [Due(Work(), "[تاریخ و ساعت حرکت]")], Field("تاریخ حرکت", "date", true, "start"), Field("ساعت حرکت", "time", false, "start")));
+        Clean(c);
+        Assert.Equal(Jalali.ToUtc(1405, 5, 20, 23, 59), DueOf(c, "Activity_s1", ("تاریخ حرکت", "2026-08-11")));
+        Assert.Equal(Jalali.ToUtc(1405, 5, 20, 10, 30), DueOf(c, "Activity_s1", ("تاریخ حرکت", "2026-08-11"), ("ساعت حرکت", "10:30")));
+
+        c = await Compile(Plan("مأموریت", [Due(Work(), "[تاریخ و ساعت حرکت]"), Task("s2", "ثبت ساعت", Person("احمدی"), "ساعت حرکت")], Field("تاریخ حرکت", "date", true, "start"), Field("ساعت حرکت", "time", true, "s2")));
+        Clean(c);
+        Assert.Equal(Jalali.ToUtc(1405, 5, 20, 23, 59), DueOf(c, "Activity_s1", ("تاریخ حرکت", "2026-08-11")));
+        Assert.Equal("تا پایان روز «تاریخ حرکت»", Step(c, "s1").Due);
+    }
+
+    /// <summary>One field of a day and its hour is that field, and an hour without its day is none.</summary>
+    [Fact]
+    public async Task A_day_and_hour_that_is_one_field_or_no_day_at_all()
+    {
+        var c = await Compile(Plan("مأموریت", [Due(Work(), "[تاریخ و ساعت حرکت]")], Field("تاریخ و ساعت حرکت", "datetime", true, "start")));
+        Clean(c);
+        Assert.Equal(Jalali.ToUtc(1405, 5, 20, 10, 30), DueOf(c, "Activity_s1", ("تاریخ و ساعت حرکت", "2026-08-11T10:30")));
+
+        c = await Compile(Plan("مأموریت", [Due(Work(), "[تاریخ و ساعت حرکت]")], Field("ساعت حرکت", "time", true, "start")));
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Ref == "s1" && i.Message.Contains("«ساعت حرکت»") && i.Message.Contains("تاریخ نیست"));
+        Assert.Null(Model(c).Node("Activity_s1").Obj("due"));
+    }
+
     [Fact]
     public async Task The_whole_case_by_a_day_of_its_start_form()
     {
@@ -194,6 +259,20 @@ public class MomentTests
         Assert.False(c.HasErrors, Describe(c));
         Assert.Contains(c.Issues, i => i.Ref == "w1" && i.Message.Contains("انتظاری گذاشته نشد"));
         Assert.Equal("PT0S", Model(c).Node("Event_w1").Event!.Timer!.Value);
+    }
+
+    /// <summary>«انتظار تا یک روز قبل از تاریخ و ساعت جلسه» of a form that asks the day and the hour apart: a day before that hour, and the beginning of that day where no hour was entered.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_wait_before_a_day_and_hour_entered_apart_waits_for_that_day(bool asked)
+    {
+        var c = await Compile(Plan("جلسه", [Work("a"), Wait("w1", "[تاریخ و ساعت جلسه] - P1D"), Work("b", "فرستادن دعوت‌نامه")], Field("تاریخ جلسه", "date", true, "start"), Field("ساعت جلسه", "time", asked, "start")));
+        Clean(c);
+        Assert.DoesNotContain(c.Issues, i => i.Severity == ComposerIssue.Warning);
+        Assert.Equal(Jalali.ToUtc(1405, 5, 19, 10, 30), Until(c, "Event_w1", ("تاریخ جلسه", "2026-08-11"), ("ساعت جلسه", "10:30")));
+        if (!asked) Assert.Equal(Jalali.ToUtc(1405, 5, 19), Until(c, "Event_w1", ("تاریخ جلسه", "2026-08-11")));
+        Assert.Equal("تا ۱ روز پیش از «تاریخ و ساعت جلسه»", Step(c, "w1").Due);
     }
 
     // ------------------------------------------------------------------------------------------ who is late
@@ -292,6 +371,60 @@ public class MomentTests
         Assert.Equal(Jalali.ToUtc(1405, 5, 20, 23, 59), Until(c, timer, ("تاریخ تحویل", "2026-08-11")));
         // (a timer must have a date: one nobody meets)
         Assert.True(Until(c, timer) > DateTime.UtcNow.AddYears(5));
+    }
+
+    /// <summary>A deadline that is as many days as were entered: the timer is that length of working time (it takes no number), and comes when the deadline does; empty, there is none to meet.</summary>
+    [Theory]
+    [InlineData("end", true)]
+    [InlineData("continue", true)]
+    [InlineData("end", false)]
+    [InlineData("continue", false)]
+    public async Task By_as_many_days_as_was_entered_the_timer_is_one_the_engine_can_read(string action, bool required)
+    {
+        var c = await Compile(Plan("خرید", [Late(Due(Work(), "[مهلت تحویل]"), action), Work("s2", "پرداخت")], Field("مهلت تحویل", "number", required, "start")));
+        Clean(c);
+        var timer = TimerOf(Model(c), "Activity_s1");
+        Assert.Equal(("duration", true, true), (timer.Event!.Timer!.Type, timer.CancelActivity, timer.Bool("businessTime")));
+        DateTime? Comes(params (string, object?)[] entered) =>
+            IsoDuration.TryParse(Value(TimerSpec.StripExpression(timer.Event.Timer.Value), c, entered)!.GetValue<string>(), out var d) ? Cal.Add(Now, d, business: true) : null;
+        foreach (var days in new[] { 3, 3.5, 0.5, 12 })
+        {
+            Assert.Equal(DueOf(c, "Activity_s1", ("مهلت تحویل", days)), Comes(("مهلت تحویل", days)));
+            Assert.NotNull(Comes(("مهلت تحویل", days)));
+        }
+        if (required) return;
+        Assert.Null(DueOf(c, "Activity_s1"));
+        Assert.True(Comes() > Now.AddYears(5));
+    }
+
+    private static PlanStep On(PlanStep step, string outcome) { step.OnlyIf = Outcome("s1", outcome); return step; }
+
+    /// <summary>
+    /// «اگر تا ۲ روز پاسخ نداد تأیید شده تلقی شود» where the text also says what a yes and a no lead to: what is asked of the approval finds the yes silence is taken for — also after an earlier
+    /// refusal, and beside what others answered.
+    /// </summary>
+    [Fact]
+    public async Task An_approval_taken_as_given_is_one_to_what_asks_for_it()
+    {
+        var c = await Compile(Plan("خرید", [Late(Due(Approval("s1", "تأیید", Person("احمدی"), "continue"), "P2D"), "continue"), On(Work("s2", "خرید"), "approve"), On(Work("s3", "بایگانی"), "reject")], Field("شرح")));
+        Clean(c);
+        Assert.Equal(["اگر در مهلت انجام نشد، تأییدشده به شمار می‌آید و خودکار به مرحلهٔ بعد می‌رود"], Step(c, "s1").Late);
+        var m = Model(c);
+        var taken = m.Node(Assert.Single(Out(m, TimerOf(m, "Activity_s1").Id)).Target);
+        Assert.Equal(NodeTypes.ScriptTask, taken.Type);
+        // (where the approval itself goes on to)
+        Assert.Equal(Assert.Single(Out(m, "Activity_s1")).Target, Assert.Single(Out(m, taken.Id)).Target);
+        foreach (var before in new[] { "{}", """{ "tasks": { "Activity_s1": { "outcome": "reject", "by": "x" }, "Activity_s0": { "outcome": "reject", "by": "y" } }, "outcome": "reject" }""" })
+        {
+            var vars = Expressions.RunScript(taken.Script!, (JsonObject)JsonNode.Parse(before)!);
+            var answer = vars["tasks"]!["Activity_s1"]!;
+            Assert.Equal(("approve", "approve", null), (vars["outcome"]!.GetValue<string>(), answer["outcome"]!.GetValue<string>(), answer["by"]?.GetValue<string>()));
+            if (before != "{}") Assert.Equal("reject", vars["tasks"]!["Activity_s0"]!["outcome"]!.GetValue<string>());
+            Assert.True(Holds(Step(c, "s2").Expression!, vars));
+            Assert.False(Holds(Step(c, "s3").Expression!, vars));
+        }
+        // (an approval that never came to be is still none)
+        Assert.False(Holds(Step(c, "s2").Expression!, new { }));
     }
 
     [Fact]

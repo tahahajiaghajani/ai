@@ -115,6 +115,7 @@ internal sealed partial class CompileRun
         foreach (var form in _forms.Where(f => f.IsNew)) BuildNew(form);
 
         AttachFields();
+        EnteredSooner();
         Formulas();
         Checks();
         Dependents();
