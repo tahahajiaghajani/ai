@@ -1811,3 +1811,214 @@ describe("JalaliDateInput with onCommit alone, a refusal answered late", () => {
     expect(f.commits).toEqual([A, B]);
   });
 });
+
+// ---- round 8: a commit the page answers once the person has chosen another date. With onCommit alone, the page's value
+// becoming the date committed late (a save taken and read back while the next date was typed) is the answer to that
+// commit, not a value of the page's own: the date chosen since stays the person's and is sent once they are done with
+// it — the date read back was written over it, and the next Enter or Tab sent nothing. A value the page sets itself still
+// replaces the date being typed. With onChange too, a commit refused late, the page keeping the date typed since (as
+// onChange gave it), leaves that date to be sent — the person began again with it, and Enter or Tab sent nothing; a date
+// refused and kept, nothing chosen since, is not sent again.
+describe("JalaliDateInput, a commit answered once the person has chosen another date", () => {
+  const saved = "2026-12-03";                                        // ۱۴۰۵/۰۹/۱۲
+  const A = "2026-12-11";                                            // ۱۴۰۵/۰۹/۲۰, a day picked with the keyboard
+  const B = "2027-01-15";                                            // ۱۴۰۵/۱۰/۲۵, typed while A's answer is on its way
+  /** Lets what the promises settled so far do run, within the caller's act: no timer runs meanwhile. */
+  const microtasks = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+  /**
+   * A page that saves each date chosen, the answers held until the test gives them (true: taken, false: refused); it
+   * keeps the value itself as onChange gives it ("onChange too", "a form": a Form.Item gives onChange) and puts nothing
+   * back as it refuses, or leaves the date being chosen to the field (onCommit alone). A — half a date, then a day picked
+   * with the keyboard — is committed, its answer on its way, focus back in the input.
+   */
+  async function open(mode: "onCommit alone" | "onChange too" | "a form") {
+    const commits: Array<string | null> = [];
+    const answers: Array<(ok: boolean) => void> = [];
+    let set = (_: string | null) => {};
+    let form: FormInstance | undefined;
+    const onCommit = (x: string | null) => {
+      commits.push(x);
+      return new Promise<boolean>((done) => answers.push(done));
+    };
+    function Host() {
+      const [v, setV] = useState<string | null>(saved);
+      set = setV;
+      return (
+        <>
+          {mode === "onCommit alone" ? <JalaliDateInput value={v} onCommit={onCommit} /> : <JalaliDateInput value={v} onChange={setV} onCommit={onCommit} />}
+          <span id="page">{v}</span>
+          <Input id="next" />
+        </>
+      );
+    }
+    function InForm() {
+      const [f] = Form.useForm();
+      form = f;
+      return (
+        <Form form={f} initialValues={{ d: saved }}>
+          <Form.Item name="d" label="تاریخ"><JalaliDateInput onCommit={onCommit} /></Form.Item>
+          <Input id="next" />
+        </Form>
+      );
+    }
+    const div = await render(mode === "a form" ? <InForm /> : <Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    const page = () => (form ? form.getFieldValue("d") : div.querySelector("#page")!.textContent);
+    const tab = async () => { await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); }); await settle(); };
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/1");
+    await press(input(), "ArrowDown");
+    await act(async () => { dayOf(20).focus(); });
+    await press(dayOf(20), "Enter");
+    await settle();
+    expect(commits).toEqual([A]);
+    expect(document.activeElement).toBe(input());
+    return { input, page, commits, answers, set, tab };
+  }
+
+  for (const when of ["after a pause", "in a keystroke"] as const)
+    for (const order of ["read back, then answered", "answered, then read back"] as const)
+      for (const done of ["Enter", "Tab"] as const)
+        it(`onCommit alone: keeps the date typed while the save before was on its way, taken and read back ${when} (${order}); ${done} sends it`, async () => {
+          const f = await open("onCommit alone");
+          // the page's answer: A saved, and its value read back
+          const take = async () => {
+            if (order === "read back, then answered") {
+              f.set(A);
+              f.answers[0](true);
+            } else {
+              f.answers[0](true);
+              await microtasks();
+              f.set(A);
+            }
+          };
+          if (when === "after a pause") {
+            await type(f.input(), "1405/10/25");                      // B over A (the input's text replaced)
+            await pause(800);                                          // the picker's pause over: it shows a date it is given
+            await act(take);
+          } else {
+            await type(f.input(), "1405/10/2");
+            await act(async () => { keystroke(f.input(), "1405/10/25"); await take(); });
+          }
+          await settle();
+          expect(f.page()).toBe(A);                                    // the page holds the date it saved
+          expect(f.input().value, "the date typed, not the one read back written over it").toBe(faDigits("1405/10/25"));
+          expect(document.activeElement).toBe(f.input());
+          await pause(900);
+          expect(f.input().value).toBe(faDigits("1405/10/25"));
+          if (done === "Enter") await press(f.input(), "Enter");
+          else await f.tab();
+          await settle();
+          expect(f.commits).toEqual([A, B]);
+          await act(async () => { f.answers[1](true); f.set(B); });   // B saved and read back
+          await settle();
+          expect(f.page()).toBe(B);
+          expect(f.input().value).toBe(faDigits("1405/10/25"));
+          if (done === "Enter") await f.tab();                        // leaving sends nothing more
+          expect(f.commits).toEqual([A, B]);
+        });
+
+  it("onCommit alone: a date the page sets itself still replaces the date being typed; a late answer read back after it is shown", async () => {
+    const f = await open("onCommit alone");
+    await type(f.input(), "1405/10/25");
+    await pause(800);
+    await act(async () => { f.set("2027-03-01"); });                 // another control's date, none the field sent
+    await settle();
+    expect(f.input().value).toBe(faDigits("1405/12/10"));
+    // A saved and read back after it: the page's last word, over a date that was the page's own
+    await act(async () => { f.answers[0](true); f.set(A); });
+    await settle();
+    expect(f.input().value).toBe(faDigits("1405/09/20"));
+    await pause(900);
+    expect(f.input().value).toBe(faDigits("1405/09/20"));
+    await press(f.input(), "Enter");
+    await f.tab();
+    expect(f.commits).toEqual([A]);
+  });
+
+  it("onCommit alone: once the date chosen since is refused, the page's date it gave back is not the person's; a late answer read back is shown", async () => {
+    const f = await open("onCommit alone");
+    await type(f.input(), "1405/10/25");
+    await press(f.input(), "Enter");                                   // B committed too: both answers on their way
+    await settle();
+    expect(f.commits).toEqual([A, B]);
+    await act(async () => { f.answers[1](false); });                  // B refused: the page's date back in the field
+    await settle();
+    expect(f.input().value).toBe(faDigits("1405/09/12"));
+    await act(async () => { f.answers[0](true); f.set(A); });         // A saved and read back
+    await settle();
+    expect(f.input().value).toBe(faDigits("1405/09/20"));
+    await pause(900);
+    expect(f.input().value).toBe(faDigits("1405/09/20"));
+    await f.tab();
+    expect(f.commits).toEqual([A, B]);
+  });
+
+  it("onCommit alone: once a later commit is read back, the dates committed before it are answered: one the page sets is its own", async () => {
+    const f = await open("onCommit alone");
+    await type(f.input(), "1405/10/25");
+    await press(f.input(), "Enter");                                   // B committed too
+    await settle();
+    await act(async () => { f.answers[0](true); f.answers[1](true); f.set(B); });   // both saved, B read back (not A)
+    await settle();
+    expect(f.input().value).toBe(faDigits("1405/10/25"));
+    await type(f.input(), "1405/11/05");                               // the next date being typed
+    await pause(800);
+    await act(async () => { f.set(A); });                              // the page sets A itself
+    await settle();
+    expect(f.input().value).toBe(faDigits("1405/09/20"));
+  });
+
+  for (const mode of ["onChange too", "a form"] as const)
+    for (const done of ["Enter", "Tab"] as const)
+      it(`${mode}: sends the date typed while the commit before was on its way, refused late, the page keeping its value; ${done}`, async () => {
+        const f = await open(mode);
+        await type(f.input(), "1405/10/25");
+        await pause(800);
+        expect(f.page()).toBe(B);                                      // onChange gave it the page
+        await act(async () => { f.answers[0](false); });               // A refused; the page puts nothing back
+        await settle();
+        expect(f.input().value).toBe(faDigits("1405/10/25"));
+        expect(document.activeElement).toBe(f.input());
+        if (done === "Enter") await press(f.input(), "Enter");
+        else await f.tab();
+        await settle();
+        expect(f.commits).toEqual([A, B]);
+      });
+
+  it("onChange too: a date refused late and kept, nothing chosen since, is not sent again as the person leaves", async () => {
+    const f = await open("onChange too");
+    await act(async () => { f.answers[0](false); });
+    await settle();
+    expect(f.page()).toBe(A);                                          // the page keeps it
+    expect(f.input().value).toBe(faDigits("1405/09/20"));
+    await press(f.input(), "Enter");
+    await f.tab();
+    await act(async () => { f.input().focus(); });
+    await f.tab();
+    expect(f.commits).toEqual([A]);
+  });
+
+  it("onChange too: after another date, the date refused late, chosen again, is sent again", async () => {
+    const f = await open("onChange too");
+    await type(f.input(), "1405/10/25");
+    await act(async () => { f.answers[0](false); });
+    await settle();
+    await type(f.input(), "1405/09/20");                               // A again
+    await press(f.input(), "Enter");
+    await settle();
+    expect(f.commits).toEqual([A, A]);
+  });
+
+  it("onChange too: after another date, text the field refuses gives back the date before the one refused late", async () => {
+    const f = await open("onChange too");
+    await type(f.input(), "1405/10/25");
+    await act(async () => { f.answers[0](false); });
+    await settle();
+    await type(f.input(), "1405/12/30");                               // Esfand 1405 has 29 days
+    await f.tab();
+    expect(f.commits).toEqual([A]);                                    // nothing sent
+    expect(f.input().value).toBe(faDigits("1405/09/12"));             // not ۱۴۰۵/۰۹/۲۰ refused, nor ۱۴۰۵/۱۰/۲۵ never sent
+    expect(f.page()).toBe(saved);
+  });
+});

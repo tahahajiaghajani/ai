@@ -3,8 +3,9 @@
 // still being typed); a save the server refuses leaves the saved date in the field, and text the field refuses (a day
 // its month lacks) saves nothing — not the whole date typed on the way to it. A day picked in the calendar after such
 // text, or after half a date, is saved, once. A save refused right after typing (a day picked with the keyboard, Enter)
-// shows the saved date at once, to someone still in the field. A save refused late, once the person has typed the next
-// date, leaves that date in the field, and Enter or Tab saves it (it was written over, and nothing more was saved).
+// shows the saved date at once, to someone still in the field. A save answered late, once the person has typed the next
+// date — refused, or taken and the list read back with the date it saved — leaves that date in the field, and Enter or
+// Tab saves it (it was written over, and nothing more was saved).
 // Run: npx vitest run src/modules/admin/pages/Groups.test.tsx
 import { act } from "react";
 import { message } from "antd";
@@ -260,10 +261,11 @@ describe("a group's members", () => {
     await page.unmount();
   });
 
-  // A save refused late: the person picked a date, and typed the next while its save was on its way. The refusal wrote
-  // the saved date over the one typed (once the picker's pause was over), and Enter or Tab then saved nothing.
-  describe("a save refused once the next date is typed", () => {
-    async function open() {
+  // A save answered late: the person picked a date, and typed the next while its save was on its way. A refusal wrote
+  // the saved date over the one typed (once the picker's pause was over), and so did the list read back once the save
+  // was taken, with the date it saved; Enter or Tab then saved nothing.
+  describe("a save answered once the next date is typed", () => {
+    async function open(first: "refused" | "taken") {
       let expiresAt: string | null = "2026-12-03T00:00:00Z";
       const saves: Array<string | null> = [];
       const answers: Array<(ok: boolean) => void> = [];
@@ -304,10 +306,12 @@ describe("a group's members", () => {
       await waitFor(() => saves.length > 0, "the save");
       expect(saves).toEqual(["2026-12-11"]);
       expect(document.activeElement).toBe(expiry());
-      // the next date typed over it, the picker's pause over, then the first save refused
+      // the next date typed over it, the picker's pause over, then the first save refused — or taken, and the list read
+      // back with the date it saved
       await type(expiry(), "1405/10/25");
       await pause(800);
-      await answer(0, false);
+      await answer(0, first === "taken");
+      if (first === "taken") await waitFor(() => !!page.div.textContent?.includes(faDigits("1405/09/20")), "the list read back");
       expect(expiry().value, "the date typed, not the saved one written over it").toBe(faDigits("1405/10/25"));
       expect(document.activeElement).toBe(expiry());
       await pause(900);
@@ -315,24 +319,25 @@ describe("a group's members", () => {
       return { page, expiry, search, key, saves, answer };
     }
 
-    for (const done of ["Enter", "Tab"] as const)
-      it(`keeps the date typed in the field, and ${done} saves it`, async () => {
-        const f = await open();
-        if (done === "Enter") await f.key(f.expiry(), "Enter");
-        else await act(async () => { f.search().focus(); });
-        await waitFor(() => f.saves.length > 1, "the second save");
-        expect(f.saves).toEqual(["2026-12-11", "2027-01-15"]);
-        await f.answer(1, true);
-        await waitFor(() => !!f.page.div.textContent?.includes(faDigits("1405/10/25")), "the list read back");
-        expect(f.expiry().value).toBe(faDigits("1405/10/25"));
-        await act(async () => { f.search().focus(); });                // leaving saves nothing more
-        await pause(200);
-        expect(f.saves).toEqual(["2026-12-11", "2027-01-15"]);
-        await f.page.unmount();
-      });
+    for (const first of ["refused", "taken"] as const)
+      for (const done of ["Enter", "Tab"] as const)
+        it(`keeps the date typed in the field as the save before it is ${first}, and ${done} saves it`, async () => {
+          const f = await open(first);
+          if (done === "Enter") await f.key(f.expiry(), "Enter");
+          else await act(async () => { f.search().focus(); });
+          await waitFor(() => f.saves.length > 1, "the second save");
+          expect(f.saves).toEqual(["2026-12-11", "2027-01-15"]);
+          await f.answer(1, true);
+          await waitFor(() => !!f.page.div.textContent?.includes(faDigits("1405/10/25")), "the list read back");
+          expect(f.expiry().value).toBe(faDigits("1405/10/25"));
+          await act(async () => { f.search().focus(); });              // leaving saves nothing more
+          await pause(200);
+          expect(f.saves).toEqual(["2026-12-11", "2027-01-15"]);
+          await f.page.unmount();
+        });
 
     it("saves the date refused again when it is typed again", async () => {
-      const f = await open();
+      const f = await open("refused");
       await type(f.expiry(), "1405/09/20");
       await f.key(f.expiry(), "Enter");
       await waitFor(() => f.saves.length > 1, "the second save");
