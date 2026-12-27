@@ -904,7 +904,8 @@ internal sealed partial class ReadingPlanner
                 // («به شرکت ایمیل می‌فرستد»: nor is the company it is for)
                 if (to is { Kind: ActorKinds.Role or ActorKinds.Unit, Name: { } name0 } && (ComposerText.Words(name0) is [var alone0] && Lexicon.Outside.Contains(alone0) || ComposerText.Words(name0) is ["تامین", "کننده"]) && StartedBy() is not null) to = new PlanActor { Text = to.Text, Kind = ActorKinds.Initiator };
                 // «کارمند شعبه درخواست مشتری را ثبت می‌کند. … به مشتری پیامک می‌شود»: the customer is nobody of the system
-                if (to is { Kind: ActorKinds.Initiator } && (Lexicon.Outside.Contains(ComposerText.Words(to.Text).FirstOrDefault() ?? "") || Lexicon.Supplier(to.Text)) && StartedBy() is { } by && !ComposerText.Words(by).Any(Lexicon.Outside.Contains) && ComposerText.Words(by).Any(w => Lexicon.Jobs.Contains(w) || w is "همکار"))
+                if (to is { Kind: ActorKinds.Initiator } && (Lexicon.Outside.Contains(ComposerText.Words(to.Text).FirstOrDefault() ?? "") || Lexicon.Supplier(to.Text)) && StartedBy() is { } by && !ComposerText.Words(by).Any(Lexicon.Outside.Contains) && (Lexicon.Supplier(to.Text) || ComposerText.Words(by).Any(w => Lexicon.Jobs.Contains(w) || w is "همکار")
+                    || _reading.Passages.First(p => p.Act == Act.Start).Who[0].Actor.Kind is ActorKinds.Role or ActorKinds.Unit or ActorKinds.Group or ActorKinds.Person))
                 {
                     // («مسئول رستوران سفارش‌ها را جمع می‌زند و به پیمانکار اعلام می‌کند»: no customer of whoever started, so whoever works with them tells them)
                     if (Lexicon.Supplier(to.Text) && p.Clauses.Count > 0 && _steps.LastOrDefault(s => s.Passage.Person && s.Passage.Index < p.Index && s.Passage.Clauses.Count > 0) is { Step: { Kind: StepKinds.Task or StepKinds.Approval, Actor.Kind: not (ActorKinds.Initiator or ActorKinds.SameAs) } } doer && doer.Passage.Clauses[^1].Sentence == p.Clauses[0].Sentence)

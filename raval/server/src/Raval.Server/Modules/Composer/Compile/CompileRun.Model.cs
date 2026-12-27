@@ -172,7 +172,9 @@ internal sealed partial class CompileRun
             Error("bad_duration", $"برای «{s.Name}» گفته نشده چه مدت منتظر می‌ماند.", s.Id);
             return "P1D";
         }
-        return Duration(s.Plan.Wait, $"زمان انتظار «{s.Name}»", s.Id, working: s.Plan.WaitWorking)?.ToString() ?? "P1D";
+        if (Duration(s.Plan.Wait, $"زمان انتظار «{s.Name}»", s.Id, working: s.Plan.WaitWorking) is not { } wait) return "P1D";
+        s.DueText = CompileText.Duration(wait, s.Plan.WaitWorking);
+        return wait.ToString();
     }
 
     /// <summary>The form a node shows and what may be entered in it there. Of a form that is only described

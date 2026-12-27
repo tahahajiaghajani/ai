@@ -73,8 +73,16 @@ internal sealed partial class ProcessReading
             while (past < to - 1 && (words[past] is "هزار" or "میلیون" or "میلیارد" or "تومان" or "ریال" or "درصد" or "به" or "بالا" || Lexicon.Units.Contains(words[past]))) past++;
             if (past > from) (only, from) = (new Clause { Index = c.Index, Sentence = c.Sentence, At = [.. c.At.Take(past)] }, past);
         }
+        // («گواهی پزشک | فقط برای مرخصی استعلاجی | لازم است»: the thing first, and then its case)
+        var until = to;
+        for (var k = from + 1; only is null && k < to - 1; k++)
+        {
+            var start = words[k] is "فقط" or "تنها" or "صرفا" ? k + 1 : k;
+            if (Text.Starts(c.At[start], OnlyFor) == 0) continue;
+            (only, until) = (new Clause { Index = c.Index, Sentence = c.Sentence, At = [.. c.At.Skip(start).Take(to - start)] }, k);
+        }
         if (only is null || c.Otherwise || Compared(only, all) is not { } of) return false;
-        var thing = c.At.Skip(from).Take(to - from).ToList();
+        var thing = c.At.Skip(from).Take(until - from).ToList();
         while (thing.Count > 1 && Giving.Contains(W(thing[0])) && !Text.Tokens[thing[1]].Comma && W(thing[1]) is not ("و" or "به")) thing.RemoveAt(0);
         if (thing.Count is 0 or > 24 || thing.Any(i => Lexicon.Approve.Contains(W(i)) || Lexicon.Review.Contains(W(i)) || Lexicon.Jobs.Contains(W(i)) && W(i) != "کارت" && !(thing.Contains(i - 1) && Lexicon.Paper(W(i - 1), W(i))))) return false;
         var labels = LabelReader.List(Text, thing);
