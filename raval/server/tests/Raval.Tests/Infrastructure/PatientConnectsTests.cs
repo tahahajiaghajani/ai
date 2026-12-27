@@ -13,8 +13,17 @@ namespace Raval.Tests.Infrastructure;
 /// </summary>
 public class PatientConnectsTests
 {
+    // One try is one connect at the proxy only without Npgsql's fallbacks: with GSS and SSL «prefer» (its defaults, and
+    // the CI's connection strings name neither) an open whose sign-in times out is tried again without GSS, then without
+    // SSL, and that retry connects once more whenever the read's timer fires a few milliseconds before the deadline.
     private static string Through(SlowConnects slow, int timeoutSeconds, bool pooling = true) =>
-        new NpgsqlConnectionStringBuilder(slow.ConnectionString) { Timeout = timeoutSeconds, Pooling = pooling }.ConnectionString;
+        new NpgsqlConnectionStringBuilder(slow.ConnectionString)
+        {
+            Timeout = timeoutSeconds,
+            Pooling = pooling,
+            SslMode = SslMode.Disable,
+            GssEncryptionMode = GssEncryptionMode.Disable,
+        }.ConnectionString;
 
     [DbFact]
     public async Task AConnectSlowerThanTheConnectionStringsTimeWaitsForTheServer()
