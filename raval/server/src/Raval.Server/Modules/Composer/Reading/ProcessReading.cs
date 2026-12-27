@@ -1359,11 +1359,18 @@ internal sealed partial class ProcessReading
             var files = p.Labels.Where(l => Of(l) is ["فایل", _, ..]).Select(l => Of(l)[1..]).ToList();
             if (files.Count > 0) p.Labels.RemoveAll(l => l.Options.Count == 0 && !l.YesNo && Of(l) is var w && files.Any(f => f.SequenceEqual(w) || w is ["متن" or "پیشنویس" or "نسخه", ..] && f.SequenceEqual(w[1..]) || w is ["پیش", "نویس", ..] && f.SequenceEqual(w[2..])));
         }
-        // «کارشناس خرید سه استعلام قیمت می‌گیرد و پیوست می‌کند»، «برآورد هزینه را بارگذاری می‌کند»: papers, and no amount of money
+        // «کارشناس خرید سه استعلام قیمت می‌گیرد و پیوست می‌کند»، «برآورد هزینه را بارگذاری می‌کند»: papers, and no amount of money («درآمد ماهانه را وارد و فیش حقوقی را پیوست می‌کند»: the slip alone)
+        bool Uploaded(Passage p, SaidLabel l)
+        {
+            var its = p.Clauses.FindIndex(c => c.At.Contains(l.From));
+            if (its < 0) return false;
+            bool Puts(IEnumerable<int> at) => at.SkipWhile(i => W(i) is "و" or "هم" or "سپس" or "بعد").Select(W).FirstOrDefault() is "پیوست" or "ضمیمه" or "بارگذاری";
+            var rest = p.Clauses[its].At.Where(i => i > l.To).ToList();
+            return Puts(rest.Skip(rest.FindIndex(i => W(i) is "را" or "رو") + 1)) || its + 1 < p.Clauses.Count && p.Clauses[its + 1] is { HasVerb: true } then && !then.At.Any(i => W(i) is "را" or "رو") && Puts(then.At);
+        }
         foreach (var p in Passages)
             for (var k = 0; k < p.Labels.Count; k++)
-                if (p.Labels[k] is { Paper: false, Options.Count: 0, YesNo: false, Formula: null, List: null, Columns: null, From: >= 0 } l && LabelTypes.Of(l.Label) == "currency" && ComposerText.Words(l.Label) is [not ("مبلغ" or "قیمت" or "هزینه"), ..]
-                    && p.Clauses.FindIndex(c => c.At.Contains(l.From)) is >= 0 and var its && p.Clauses.Skip(its).Take(2).Any(c => c.HasVerb && VerbNoun(c) is "پیوست" or "ضمیمه" or "بارگذاری" && (c.At.Contains(l.From) || !c.At.Any(i => W(i) is "را" or "رو")))) p.Labels[k] = l with { Paper = true };
+                if (p.Labels[k] is { Paper: false, Options.Count: 0, YesNo: false, Formula: null, List: null, Columns: null, From: >= 0 } l && LabelTypes.Of(l.Label) == "currency" && ComposerText.Words(l.Label) is [not ("مبلغ" or "قیمت" or "هزینه"), ..] && Uploaded(p, l)) p.Labels[k] = l with { Paper = true };
         // «تأیید: مدیر خرید»: whoever does it is no information they enter
         foreach (var p in Passages.Where(p => p.Person)) p.Labels.RemoveAll(l => l is { Options.Count: 0, YesNo: false, Person: false, Paper: false, List: null, Columns: null } && p.Who.Any(w => l.From >= w.From && l.To <= w.To));
         // «حسابداری سند را ثبت می‌کند و شماره سند را وارد می‌کند»: the paper is what the work is on, its number is what is entered
