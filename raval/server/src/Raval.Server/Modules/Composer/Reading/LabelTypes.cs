@@ -16,8 +16,16 @@ internal static class LabelTypes
     public static bool Counted(string type) => type is "number" or "currency" or "percent" or "rating" or "slider";
 
     /// <summary>«مبلغ ارزی»، «قیمت به دلار»: an amount of another money than the rial.</summary>
-    private static bool Foreign(string[] words) => words.Length > 1 && words[0] is "مبلغ" or "قیمت" or "بهای" or "هزینه" or "ارزش" or "مقدار" or "میزان"
+    private static bool Foreign(string[] words) => words.Length > 1 && words[0] is "معادل" or "مبلغ" or "قیمت" or "بهای" or "هزینه" or "ارزش" or "مقدار" or "میزان"
         && words.Skip(1).Any(w => w is "ارزی" or "ارز" or "دلار" or "یورو" or "درهم" or "یوان" or "پوند" or "لیر" or "دلاری" or "یورویی" or "روبل" or "ین");
+
+    /// <summary>Whether it is an amount in this other money («معادل یورویی»، «مبلغ (به یورو)» of «یورو»); of no money named: in any other than the rial.</summary>
+    public static bool In(SaidLabel l, string? money)
+    {
+        var words = ComposerText.Words(l.Label).Select(Lexicon.Read).ToArray();
+        if (money is null) return l.Unit is { } unit && LabelReader.Currencies.Contains(unit) || Foreign(words);
+        return l.Unit == money || words.Any(w => w == money || w == money + "ی" || w == money + "یی") || Foreign(words) && words.Any(w => w is "ارزی" or "ارز");
+    }
 
     /// <summary>An amount of money, whatever money it is.</summary>
     public static bool Amount(string label) => Of(label) == "currency" || Foreign([.. ComposerText.Words(label).Select(Lexicon.Read)]);
@@ -43,6 +51,7 @@ internal static class LabelTypes
         if (words[0] is "مهلت" or "موعد" && words.Length > 1 && !words.Any(w => w is "روز" or "ماه" or "ساعت" or "هفته")) return "date";
         // («مبلغ ارزی»، «قیمت به دلار»: no rials)
         if (Foreign(words)) return "number";
+        if (words[0] == "معادل" && words.Length > 1 && words[1] is "ریالی" or "تومانی" or "ریال" or "تومان") return "currency";
         // («نسبت وام به درآمد»; «نسبت با متوفی» is none)
         if (words[0] == "نسبت" && words.Length > 3 && words.Contains("به")) return "number";
         // («میزان خسارت»: an amount of money; «میزان رضایت» is none)
@@ -73,7 +82,7 @@ internal static class LabelTypes
         var suggested = FormAi.Suggest(label).Type;
         if (suggested is "currency" && words[0] is "فهرست" or "لیست" or "نوع" or "وضعیت" or "علت" or "دلیل" or "نتیجه" or "عنوان" or "شماره" or "نام") return null;
         // («فیش حقوقی»، «شناسنامه»: papers, by their own names)
-        return suggested ?? (Lexicon.Paper(words[0], words.Length > 1 ? words[1] : "") ? "file" : null);
+        return suggested ?? (Lexicon.Handed(words[0], words.Length > 1 ? words[1] : "") ? "file" : null);
     }
 
     /// <summary>The type of a field: the label's own when it leaves no doubt, else the proposed one, else what the label

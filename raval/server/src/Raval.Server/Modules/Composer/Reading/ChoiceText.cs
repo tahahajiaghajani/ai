@@ -47,6 +47,7 @@ internal sealed partial class ChoiceText
         if (more is { Count: > 0 }) choices = [.. more.Select(m => (m.Label, m.Option, ComposerText.Words(m.Option).Select(Lexicon.Read).ToArray())), .. choices];
         if (choices.Count < 2) return null;
         var shared = new ChoiceText(text, names, choices).Shared();
+        if (new ChoiceText(shared ?? text, names, choices).SameCentre() is { } centred) shared = centred;
         return new ChoiceText(shared ?? text, names, choices).Written() ?? shared;
     }
 
@@ -103,6 +104,15 @@ internal sealed partial class ChoiceText
     }
 
     private string W(int i) => _text.Word(i);
+
+    /// <summary>«رفع مسدودی هم کار همان مرکز است»: the centre by the name it had before.</summary>
+    private string? SameCentre()
+    {
+        for (var i = 1; i + 1 < _text.Tokens.Count; i++)
+            if (W(i) is "همان" or "همین" or "ان" or "این" && W(i + 1) == "مرکز" && Enumerable.Range(0, i).Reverse().Where(k => W(k) == "مرکز").Select(k => _who.NameAt(new Clause { At = [.. Enumerable.Range(k, Math.Min(6, i - k))], HasVerb = true }, 0)).FirstOrDefault(w => w is not null && w.To > w.From) is { } name)
+                return _text.Source[.._text.Tokens[i].Start] + _text.Raw(name.From, name.To) + _text.Source[_text.Tokens[i + 1].End..];
+        return null;
+    }
 
     private string? Written()
     {
@@ -220,7 +230,7 @@ internal sealed partial class ChoiceText
     [GeneratedRegex(@"^(?:نیاز(?:ی)?\s+به\s+.{2,60}\s+(?:نیست|ندارد|ندارند|نداره)|.{0,60}(?:لازم|ضروری)\s+(?:نیست|نمی[\s\u200c]?باشد)|معاف(?:ند|\s+است|\s+هستند)?|.{2,60}\s+نمی[\s\u200c]?خواهد)$")] private static partial Regex NotNeeded();
     /// <summary>One person's approval, and nothing else.</summary>
     [GeneratedRegex(@"^[^،,؛]{3,60}\s(?:تأیید|تایید|تصویب)\s+(?:می[\s\u200c]?کن(?:د|ند|ه)|کن(?:د|ند|ه))$")] private static partial Regex Approved();
-    private const string Title = @"(?:مدیر|رئیس|رییس|معاون|کارشناس|مسئول|سرپرست|متصدی|واحد|اداره|بخش|شعبه|کمیته|هیئت|هیات|کمیسیون|صندوق|گروه|تیم|حسابدار|حسابداری|حراست|بازرس|بازرسی|پزشک|امور|دبیر|خزانه|انباردار|مدیرعامل|تدارکات|منابع|تکنسین|تعمیرکار|پیمانکار|برقکار|راننده|اپراتور|ناظر|مشاور|وکیل|ارزیاب|انبار|دفتر|دبیرخانه|تحویلدار|کارپرداز|نماینده|میز\s+خدمت|پشتیبانی|پشتیبان|خانم|آقای|اقای|مهندس|دکتر)[^،,؛]{0,50}?";
+    private const string Title = @"(?:مدیر|رئیس|رییس|معاون|مرکز|کارشناس|مسئول|سرپرست|متصدی|واحد|اداره|بخش|شعبه|کمیته|هیئت|هیات|کمیسیون|صندوق|گروه|تیم|حسابدار|حسابداری|حراست|بازرس|بازرسی|پزشک|امور|دبیر|خزانه|انباردار|مدیرعامل|تدارکات|منابع|تکنسین|تعمیرکار|پیمانکار|برقکار|راننده|اپراتور|ناظر|مشاور|وکیل|ارزیاب|انبار|دفتر|دبیرخانه|تحویلدار|کارپرداز|نماینده|میز\s+خدمت|پشتیبانی|پشتیبان|خانم|آقای|اقای|مهندس|دکتر)[^،,؛]{0,50}?";
     [GeneratedRegex(@"^(?:فقط\s+)?با\s+(?:تأیید|تایید|موافقت|اجازه[\u200cٔ]?ی?|مجوز)\s+(?<w>" + Title + @")\s+(?:(?:انجام|اجرا|ثبت|پذیرفته|پرداخت|صادر)\s+(?:می[\s\u200c]?)?(?:شود|شه|گیرد|پذیرد)|(?:امکان[\s\u200c]?پذیر|مجاز|ممکن|قابل\s+انجام|شدنی)\s+(?:است|می[\s\u200c]?باشد)|امکان\s+دارد)$")] private static partial Regex OnlyWith();
     [GeneratedRegex(@"^(?:فقط\s+)?(?:باید\s+)?(?:نیاز\s+)?به\s+(?:تأیید|تایید|موافقت|امضای)\s+(?<w>" + Title + @")\s+(?:(?<h>هم|نیز)\s+)?(?:نیاز\s+(?:دارد|دارند|داره)|احتیاج\s+دارد|(?:می[\s\u200c]?|ب)?رس(?:د|ند|ه)|دارد)$")] private static partial Regex Needs();
     [GeneratedRegex(@"^علاوه\s+بر\s+(?:تأیید\s+|تایید\s+)?(?<a>" + Title + @")\s*[،,]?\s+(?:(?:باید\s+)?(?:به\s+)?(?:تأیید|تایید)\s+(?<b>" + Title + @")\s+(?:هم|نیز)\s+(?:نیاز\s+دارد|لازم\s+است|لازم\s+دارد|احتیاج\s+دارد|برسد)|(?:باید\s+)?(?<b>" + Title + @")\s+(?:هم|نیز)\s+(?:باید\s+)?(?:آن\s+را\s+)?(?:تأیید|تایید)\s+(?:می[\s\u200c]?)?کن(?:د|ند|ه))$")] private static partial Regex Besides();
@@ -236,6 +246,16 @@ internal sealed partial class ChoiceText
     /// <summary>What is done in a case, in the words the rules read: «فقط با تأیید مدیر مستقیم انجام می‌شود»، «علاوه بر مدیر مستقیم به تأیید معاون هم نیاز دارد»، «بعد از مدیر مستقیم، معاون هم تأیید می‌کند».</summary>
     private static string Plainly(string rest)
     {
+        if (Theirs().Match(rest) is { Success: true } theirs)
+        {
+            // («… ولی پیش از آن رئیس اداره حقوقی باید امضا کند و اگر امضا نکرد …»: he first)
+            var first = theirs.Groups["b"].Value.Trim();
+            var refused = Regex.Match(first, @"\s*(?:[،,]\s*)?(?:و\s+)?(?=(?:اگر|اگه|در\s+صورت)\s)");
+            var (does, then) = refused.Success && refused.Index > 0 ? (first[..refused.Index], first[(refused.Index + refused.Length)..]) : (first, "");
+            // («اگر امضا نکرد»: he, who is not the last named any more)
+            if (NotSigned().Match(then) is { Success: true } not && does.IndexOf(" باید ", StringComparison.Ordinal) is > 0 and var must) (does, then) = (does[..must] + " تأیید می‌کند", $"اگر {does[..must]} رد کرد {then[not.Length..].TrimStart()}");
+            return $"{(does.Length > 0 ? does + " و سپس " : "")}{theirs.Groups["w"].Value} رسیدگی می‌کند{(then.Length > 0 ? ". " + then : "")}";
+        }
         if (OutOf().Match(rest) is { Success: true } store) return $"{store.Groups["w"].Value} {(store.Groups["v"].Value == "پرداخت" ? "پرداخت می‌کند" : "تحویل می‌دهد")}";
         if (InTurn().Match(rest) is { Success: true } turn) return $"{turn.Groups["w"].Value} رسیدگی می‌کند{(turn.Groups["r"].Success ? " و " + turn.Groups["r"].Value : "")}";
         if (MustBeApproved().Match(rest) is { Success: true } approved) return $"{approved.Groups["w"].Value} تأیید می‌کند{(approved.Groups["r"].Success ? " و سپس " + approved.Groups["r"].Value : "")}";
@@ -255,6 +275,9 @@ internal sealed partial class ChoiceText
     [GeneratedRegex(@"^(?:به\s+)?(?:در\s+)?(?:نوبت|صف|دستور\s+کار|کارتابل|برنامه)(?:ٔ|ی)?(?:\s+کار(?:ی)?)?\s+(?<w>" + Title + @")\s+(?:قرار\s+(?:می[\s\u200c]?)?(?:گیرد|گیره)|می[\s\u200c]?رود|می[\s\u200c]?ره|گذاشته\s+می[\s\u200c]?شود)(?:\s*[،,]?\s*و\s+(?<r>.+))?$")] private static partial Regex InTurn();
     /// <summary>«باید تأیید معاون مالی را داشته باشد و تدارکات بخرد».</summary>
     [GeneratedRegex(@"^(?:باید|بایستی)\s+(?:تأیید|تایید|موافقت|امضای|مجوز)\s+(?<w>" + Title + @")\s+(?:را|رو)\s+(?:داشته\s+باش(?:د|ه|ند)|بگیرد|بگیره|بگیرند)(?:\s*[،,]?\s*و\s+(?<r>.+))?$")] private static partial Regex MustBeApproved();
+    [GeneratedRegex(@"^(?:اگر|اگه|در\s+صورتی[\s\u200c]?که)\s+(?:(?:امضا|موافقت|قبول|تأیید|تایید)\s+(?:نکرد|نکند|نکنه)|نپذیرفت|نپذیرد|رد\s+کرد|مخالفت\s+کرد|مخالف\s+بود)\s*[،,]?")] private static partial Regex NotSigned();
+    /// <summary>«هم کار مرکز عملیات است، ولی پیش از آن رئیس اداره حقوقی باید امضا کند».</summary>
+    [GeneratedRegex(@"^(?:هم\s+|نیز\s+)?(?:کار|وظیفه(?:ٔ|ی|\u200cی)?|(?:بر|به)\s+عهده(?:ٔ|ی|\u200cی)?|مال|دست)\s+(?:خود\s+)?(?<w>" + Title + @")\s+(?:است|هست|می[\s\u200c]?باشد)(?:\s*[،,]?\s*(?:ولی|اما|و|فقط)\s+(?:پیش|قبل)\s+از\s+(?:آن|ان|این)\s*[،,]?\s+(?<b>.+))?$")] private static partial Regex Theirs();
     /// <summary>«با کمیسیون معاملات است»: they see to it.</summary>
     [GeneratedRegex(@"^(?:هم\s+)?با\s+(?:خود\s+)?(?<w>" + Title + @")(?:\s+(?:است|هست|می[\s\u200c]?باشد)|[\u200c]?ه)$")] private static partial Regex WithThem();
     /// <summary>«باید سه استعلام قیمت داشته باشد و مدیر تدارکات تأیید کند»: what must come with it, then what is done.</summary>

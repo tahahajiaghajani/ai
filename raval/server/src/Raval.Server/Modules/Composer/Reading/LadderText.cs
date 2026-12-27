@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
 
@@ -11,7 +12,7 @@ namespace Raval.Modules.Composer.Reading;
 /// currency and where the one below it ended are taken from them. «… مدیر مالی هم …» comes on top of the rungs before it. A
 /// ladder with a rung nobody can be told for stays as it is.
 /// </summary>
-internal sealed class LadderText
+internal sealed partial class LadderText
 {
     private enum Side { UpTo, Below, Over, From, Between, OverThat, BelowThat, Rest }
 
@@ -30,6 +31,8 @@ internal sealed class LadderText
         public int End { get; set; }
         public List<SaidActor> Who { get; } = [];
         public string? Act { get; set; }
+        /// <summary>What they write down there.</summary>
+        public string? Writes { get; set; }
         /// <summary>«بیشتر از ۵ تا ۲۰»: without the first.</summary>
         public bool Above { get; init; }
         /// <summary>«… هم»: besides those of the rungs below.</summary>
@@ -112,7 +115,9 @@ internal sealed class LadderText
                 start = from;
                 if (s > 0 && Heading(sentences[s - 1], from)) start = sentences[s - 1].From;
             }
-            made.Append(source.AsSpan(done, Math.Max(0, _text.Tokens[start].Start - done)).TrimEnd(" ،؛:-–•و\n")).Append(start > from ? ". " : made.Length > 0 || done > 0 || start > 0 ? " " : "").Append(start > from ? "" : next).Append(written);
+            var head = source.AsSpan(done, Math.Max(0, _text.Tokens[start].Start - done));
+            // («۴- مبلغ تا …»: the number of its line stays one)
+            made.Append(start > 0 && Numbering(start - 1) ? head.TrimEnd() : head.TrimEnd(" ،؛:-–•و\n")).Append(start > from ? ". " : made.Length > 0 || done > 0 || start > 0 ? " " : "").Append(start > from ? "" : next).Append(written);
             var end = rungs[^1].End;
             done = end >= _text.Tokens.Count ? source.Length : _text.Tokens[end].Start;
             // «… و نتیجه …»: what goes on after the ladder
@@ -223,10 +228,13 @@ internal sealed class LadderText
         return null;
     }
 
+    /// <summary>«۴- مبلغ تا ۲۰۰ میلیون …»: the number of a line is no amount.</summary>
+    private bool Numbering(int i) => _text.Tokens[i].Number && (i == 0 || _text.SentenceOf(i - 1) != _text.SentenceOf(i)) && i + 1 < _text.Tokens.Count && !_text.Tokens[i + 1].Number && _text.Tokens[i + 1].Before.AsSpan().IndexOfAny(".)-–:") >= 0;
+
     /// <summary>A number with its unit at this word.</summary>
     private Amount? Read(int i, int end)
     {
-        if (i >= end || !(_text.Tokens[i].Number || PersianAmount.TryParse(W(i), out _) && !Scales.Contains(W(i)))) return null;
+        if (i >= end || !(_text.Tokens[i].Number || PersianAmount.TryParse(W(i), out _) && !Scales.Contains(W(i))) || Numbering(i)) return null;
         var last = -1;
         for (var j = i; j < end && j < i + 10; j++)
         {
@@ -237,6 +245,8 @@ internal sealed class LadderText
         if (last < 0 || !PersianAmount.TryParse(string.Join(' ', Enumerable.Range(i, last - i + 1).Select(W)), out var n)) return null;
         var words = Enumerable.Range(i, last - i + 1).Select(W).ToList();
         var time = words.LastOrDefault(Times.Contains) ?? (last + 1 < end && Times.Contains(W(last + 1)) ? W(last + 1) : null);
+        // («پانصد هزار یورو»: of another money, which stays beside its number)
+        if (last + 1 < end && LabelReader.Currencies.Contains(W(last + 1))) return new Amount(_text.Raw(i, last + 1), n.Value, words.Any(Scales.Contains), W(last + 1), false, last + 2);
         return new Amount(_text.Raw(i, last), n.Value * Days(time), words.Any(Scales.Contains), words.FirstOrDefault(Currencies.Contains) is { } c ? c == "ریال" ? "ریال" : "تومان" : null, words.Any(Times.Contains) || i + 1 < end && Times.Contains(W(last + 1)), last + 1);
     }
 
@@ -252,7 +262,7 @@ internal sealed class LadderText
         var unit = ComposerText.Words(b.Said).SkipWhile(w => !Scales.Contains(w) && !Currencies.Contains(w) && !Times.Contains(w)).ToList();
         if (a.Scaled || unit.Count == 0 || !b.Scaled) return a.Currency is null && b.Currency is not null ? a with { Said = a.Said + " " + b.Currency, Currency = b.Currency } : a;
         var said = a.Said + " " + string.Join(' ', unit);
-        return PersianAmount.TryParse(said, out var n) ? a with { Said = said, Value = n.Value, Scaled = true, Currency = b.Currency } : null;
+        return PersianAmount.TryParse(string.Join(' ', ComposerText.Words(said).Where(w => !LabelReader.Currencies.Contains(w))), out var n) ? a with { Said = said, Value = n.Value, Scaled = true, Currency = b.Currency } : null;
     }
 
     /// <summary>A length of time that is no range but a deadline («تا ۲ روز کاری»، «حداکثر ۳ روز وقت دارد»).</summary>
@@ -398,6 +408,8 @@ internal sealed class LadderText
         return last ? at >= to ? to : 0 : at >= to || Breaks(at) ? at : 0;
     }
 
+    [GeneratedRegex(@"^امضا\s+(?:(?:می|ب)[\s\u200c]?)?کن(?:د|ند|ه|ن)$")] private static partial Regex Signs();
+
     /// <summary>What a rung says besides its range and who: the work, what is measured, whether it comes on top.</summary>
     private bool Words(Rung r)
     {
@@ -410,7 +422,14 @@ internal sealed class LadderText
             return of.Count <= 4 && !of.Any(i => Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i)));
         }
         // («… را کمیته اعتباری که در این موارد کار کمیتهٔ هزینه را هم انجام می‌دهد»: a remark on who that is)
-        if (rest.FindIndex(i => i == r.Who[^1].To + 1 && W(i) == "که") is >= 0 and var remark) rest.RemoveRange(remark, rest.Count - remark);
+        if (rest.FindIndex(i => i == r.Who[^1].To + 1 && W(i) == "که") is >= 0 and var remark)
+        {
+            // («… را کمیسیون معاملات که شماره و تاریخ صورت‌جلسه هم می‌زند»: what they write there)
+            var more = rest.Skip(remark + 1).ToList();
+            if (more.FindIndex(i => Lexicon.Enter.Contains(W(i)) || W(i) is "میزند" or "میزنه" or "بزند" or "مینویسد" or "مینویسه" or "بنویسد" or "تعیین" or "مشخص") is > 0 and var writes
+                && more.Take(writes).Where(i => W(i) is not ("را" or "رو" or "هم" or "نیز" or "باید")).ToList() is { Count: > 0 and <= 14 } of0 && of0.Any(i => Lexicon.Data.Contains(W(i)))) r.Writes = _text.Raw(of0[0], of0[^1]);
+            rest.RemoveRange(remark, rest.Count - remark);
+        }
         // («هم مدیر مالی و هم معاون شعبه»: the two of them, none on top of the rungs before)
         var both = r.Who.Count > 1 && rest.Count(i => W(i) == "هم") > 1 && rest.Any(i => W(i) == "هم" && i + 1 == r.Who[0].From);
         r.Also = rest.Any(i => W(i) is "هم" or "نیز" or "علاوه") && !both && !rest.Any(i => W(i) is "کافی" or "فقط" or "تنها");
@@ -434,6 +453,8 @@ internal sealed class LadderText
         // («… تصویب می‌کند و بیشتر از آن به کمیته اعتباری می‌رود»: to be approved there, as the others are)
         else if (sent) r.Act = null;
         else if (after.Count > 0 && (Lexicon.Finite.Contains(W(after[^1])) || Lexicon.JoinedVerb(W(after[^1]))) && W(after[^1]) is not ("است" or "باشد" or "هست")) r.Act = Joined(after);
+        // («تا ۲۰۰ میلیون را رئیس اداره امضا می‌کند، بیشتر از آن را کمیسیون»: whose signature it needs is who approves it, whatever paper was made before)
+        if (r.Act is not null && Signs().IsMatch(r.Act)) r.Act = "تأیید می‌کند";
         var what = rest.Where(i => i < r.From && !Wrapping.Contains(W(i)) && !Lexicon.Approve.Contains(W(i))).ToList();
         if (what.Count > 0) r.What = _text.Raw(what[0], what[^1]);
         // («اگر سقف پیشنهادی بالای ۵۰ میلیون بود …»: the ceiling itself is what is compared)
@@ -554,7 +575,7 @@ internal sealed class LadderText
                 ({ } l, { } h) => (r.LowIn ? "حداقل " : "بیشتر از ") + l.Said + " و " + (r.HighIn ? "تا " : "کمتر از ") + h.Said,
             };
             if (said.Length > 0) said.Append(' ');
-            said.Append(limit is null ? "" : closed && i == rungs.Count - 1 ? "در غیر این صورت " : $"اگر {(what is null ? "" : what + " ")}{limit} باشد، ").Append(who).Append(' ').Append(act).Append('.');
+            said.Append(limit is null ? "" : closed && i == rungs.Count - 1 ? "در غیر این صورت " : $"اگر {(what is null ? "" : what + " ")}{limit} باشد، ").Append(who).Append(r.Writes is null ? " " : $" که {r.Writes} را هم می‌نویسد ").Append(act).Append('.');
         }
         return said.ToString();
     }

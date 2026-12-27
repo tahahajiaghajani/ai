@@ -134,14 +134,36 @@ Commit runs in the person's own request.
 `ComposerReader.Read` turns the description and the later instructions into a `ReadPlan`. It has no AI and asks nobody.
 
 1. **The text is put in order**, each step leaving a text it does not concern as it is:
+   - `TodayText`: **how it goes today, told before what is wanted** («الان خودپرداز که خراب می‌شود من زنگ می‌زنم … چیزی که می‌خواهیم این است که متصدی …»، «هر بار به من زنگ می‌زنند. از این به بعد رئیس واحد …»،
+     «مشکل ما این است که …، پس …»، «فرض کنید …»), is no step: a note gives it back, so that nothing is lost in silence. What only opens the telling («روال اسقاط وسایل را به ترتیب می‌نویسم:») is the title. Who writes
+     («من کارشناس رفاهم و …»، «تا من که رئیس حراستم قبول کنم») is kept for what they say of themselves later.
+   - `MemoText`: **how official letters tell it**: «تصویب تا سقف … در صلاحیت کمیته منطقه بوده و مبالغ مازاد بر آن، پس از کمیته منطقه، به تصویب کمیسیون عالی نیز برسد» is one approval and a second above the limit («نیز» and «پس
+     از» say that it comes on top); «مراتب به شعبه و از طریق پیامک به نماینده شرکت اعلام می‌گردد» is two notices; «پیش از طرح موضوع در کمیته، …» is the order the text has already; «کمیته منطقه» after «کمیته اعتباری منطقه» is the same.
+   - `TalkText`: **what people say in another order than it is done**: «می‌ره کمیته، نه صبر کن، قبلش رئیس اداره باید بگه لازمه، بعد کمیته …»، «کلید رو توی هر دو حالت سرایدار تحویل می‌ده»، «هر کی که بهش ندادیم خبرش کنید و بگید
+     چرا» (of every refusal), «یک ماه یا کمتره دیگه شلوغش نکن», «بیشتر از یک ماه که شد …».
+   - `AskedText`: **information told as a question or a clause** («بنویسد مشکل چه بود و دستگاه چه ساعتی راه افتاد»، «می‌گوید چند نفرند و شهر محل خدمتش کجاست»، «معلوم می‌کند بینشان رایانه هست یا نه»، «… کم آورده یا
+     زیاد»، «کاری که دارند») is the name of what is written down («مشکل، ساعت راه افتادن دستگاه»، «تعداد نفرات»، «وجود رایانه (بله/خیر)»، «وضعیت (کم، زیاد)»، «شرح کار»). What somebody may not have («نام تحویلدار (اگر
+     بداند)»، «عکس را هم اگر داشت بگذارد») may be left empty. What the first form holds, told at the end («فرم اول این‌ها را لازم دارد: …»), is of the first form.
+   - `IfText`: **conditions and times said without their word**, as people type and speak: «ناقص باشه برمی‌گردونه، کامل باشه می‌ره برای مدیر مالی»، «قبول شد، به نگهبانی پیام برود، رد شد، فقط به رئیس واحد»، «هر کدام مخالفت
+     کرد …»، «هر جا رد شد …»، «نامه‌ای که ایراد داشته باشد …»، «تیم توسعه که ساخت، …». What is wanted of a process is told in the present, so a verb of the past, or «باشد», in the middle of a sentence with what is done
+     after it is a condition. What looks like one and is none says that something is done either way: «نتیجه هر چه بود …»، «چه تأیید شود چه رد …»، «…، حتی اگر رئیس شعبه مخالفت کرده باشد» are «در هر صورت …», after which a
+     refusal goes on. **Whoever goes on where something is so and refuses where it is not decides there** («مسئول رفاه واحد خالی داشت شماره‌اش را می‌زند، نداشت ردش می‌کند»): that is their approval, with what they write in it, and no
+     question to whoever asked, who cannot know it; a note says so.
+   - `CasesText`: **what is wrong, told case by case with who sees to each** («اگر شبکه قطع باشد واحد ارتباطات رسیدگی می‌کند. اگر قطعه خراب شده باشد پیمانکار تعمیر می‌کند. اگر پول تمام شده باشد …»). Alone each would be a
+     question of its own; together they are one choice, «نوع خرابی (قطع بودن شبکه، خراب شدن قطعه، تمام شدن پول)», made by whoever looked at it right before, or where the case begins. So with two kinds of one thing («اگر
+     درخواست فوری بود …، اگر عادی بود …»). Only states nobody enters, told in one breath or of something that is wrong: «اگر سفر خارجی باشد …. اگر ویزا لازم باشد …» may both be so, and each is asked where every case
+     comes by, never in a step that only some of them see.
    - `WorkedOut`: what is said to be worked out («مبلغ کل از ضرب تعداد در قیمت واحد به دست می‌آید»، «مبلغ کل (تعداد × قیمت واحد)»، «مالیات ۹ درصد مبلغ
      است»، «تعداد روز خودکار حساب شود») is taken out of the text first — it is nobody's work — and becomes a formula over the labels when all of them
      are read.
    - `TimeText`: everyday ways of saying when, in the few the rest knows: «فردای جلسه» is «یک روز بعد از تاریخ جلسه» where that day is entered, «هفته‌ای یک بار» and «دو روز یک بار» are «هر هفته»،
      «هر دو روز»، «۶۰، ۳۰ و ۷ روز قبل از تاریخ انقضا … یادآوری شود» is three sentences, «از تاریخ شروع سه ماه می‌گذرد» is «سه ماه بعد از تاریخ شروع», and a verb said once for two people told at
-     two times is said for each («به کارمند و سه روز بعد به مدیرش یادآوری شود»).
+     two times is said for each («به کارمند و سه روز بعد به مدیرش یادآوری شود»). «در روز مراسم» and «وقتی تاریخ مراسم رسید» are «در تاریخ مراسم» where that is entered: the case waits for it. What no deadline can hold is
+     told in a note and never stays among the words of what is entered: an hour of the day («تا ساعت ۱۴» is the end of that day, «تا ظهر روز بعد» a working day), a day of the calendar («تا آخر هفته»، «تا پنجم هر ماه»:
+     none), a time before the case begins («حداکثر تا ظهر روز کاری قبل»).
    - `StartText`: the start told after what follows it («مدیر مستقیم تأیید می‌کند … درخواست را خود کارمند ثبت می‌کند»، «ثبت درخواست با کارشناس هر واحد است»، «شروع‌کننده کارمند است») goes before the first
-     sentence that says what is done; read where it stands it would be the last step, and somebody else would begin the case. Whoever asks begins it even where a review is told before.
+     sentence that says what is done; read where it stands it would be the last step, and somebody else would begin the case. Whoever asks begins it even where a review is told before. Registered in an office («نامه دادگاه در دبیرخانه ثبت می‌شود با شماره و تاریخ نامه») is begun by that office, and so a fault somebody reports
+     («سرایدار خرابی ساختمان را گزارش می‌دهد»).
    - `KindsText`: **the kinds of a thing, however they are told**. They are choices of a piece of information — «نوع مرخصی (استحقاقی، استعلاجی، بدون حقوق)» —, and what becomes of each is read after them (`ChoiceText`).
      Three things say what they are, in this order:
      - a sentence of their own («مرخصی سه نوع است: …»، «دو نوع وام داریم: …»، «خرابی‌ها بر اساس شدت به سه سطح تقسیم می‌شوند: …»، «نوع شکایت: کارت، تسهیلات، سایر»، «سفر داخلی است یا خارجی»، «… فوری است یا نه» where
@@ -152,6 +174,9 @@ Commit runs in the person's own request.
        «مدارک کامل باشد») and when it came are no kinds.
      The choices stand beside the information they are of where it is entered already, by whatever name («نوع وام»، «طبقه‌بندی»، «شدت»، «کاربری ملک»; «سطحش» and «نوع آن» are of what was just spoken of); else whoever starts
      enters them, in a sentence before anything is told of one kind. How much one of them says of itself in the list («وام ضروری تا سقف ۵۰ میلیون») is no part of its name, and a note says where to put it.
+     Kinds told one by one («یکی تازه می‌خواهد اجاره کند، یکی کلیدش را گم کرده، یکی هم وارث صاحب صندوق است») are named by what each is («اجاره»، «گم کردن کلید»، …), and «اولی»، «دومی»، «نوع سوم» are said by those names. People are kinds
+     of people («نوع متقاضی») only where what is told later goes by them. **What one kind alone must bring** («از دومی تعهدنامه می‌گیریم، رئیس شعبه …»، «استعلاجی گواهی پزشک می‌خواهد»، «و برای شرکت‌ها تصویر آگهی تغییرات») is asked of
+     whoever begins, in that case; two kinds that need the same thing share its condition («[نوع مشتری] = گم کردن کلید یا وارث»), and what somebody else enters by the same name in another case is a field of its own.
    - `Bands`: kinds that are only amounts («خریدها سه دسته‌اند: کوچک (زیر ۵۰۰ میلیون)، متوسط (…) و بزرگ (…)»، «تا ۲۰۰ میلیون خرد است و بالاتر از آن کلان») are asked of nobody: what is told of «خرید کوچک» is said of its amount.
      «اگر مبلغ ۲۰۰ تا ۵۰۰ میلیون باشد» is «بین ۲۰۰ تا ۵۰۰».
    - `Moments`: **a time that is a day the case knows** — «تا تاریخ بازگشت»، «سه روز قبل از تاریخ سفر»، «در تاریخ شروع دسترسی را باز می‌کند»، «تا آن تاریخ»، «باید همان روز بررسی کند» — where that
@@ -191,7 +216,8 @@ Commit runs in the person's own request.
      information after its name («توضیحات که اختیاری است»، «فوریت با گزینه‌های عادی و فوری»، «درصد پیشرفت را از ۰ تا ۱۰۰ ثبت می‌کند») stand in brackets
      beside it. A unit that is chosen in the case has one name wherever it is spoken of («واحد مسئول و اولویت را مشخص می‌کند و به واحد مربوطه ارجاع می‌دهد. آن واحد …»: `OneUnit`).
    - `TableText`: the ways a table is said («جدولی شامل نام کالا، تعداد و قیمت»، «برای هر قلم نام، تعداد و قیمت را وارد می‌کند»، «فهرست کالاها را با نام، تعداد و قیمت هر
-     کدام ثبت می‌کند») become its name with what each row holds in brackets («اقلام (نام کالا، تعداد، قیمت)»).
+     کدام ثبت می‌کند»، «فهرست وسایل را وارد می‌کند، برای هر قلم شماره اموال، نام و سال خرید») become its name with what each row holds in brackets («اقلام (نام کالا، تعداد، قیمت)»). What somebody writes later beside each
+     of what was listed («جلوی هر قلم ارزش کارشناسی می‌نویسد»، «ساعت ورود و خروج هر نفر را ثبت می‌کند») is a table of their own form («جدول ارزش کارشناسی اقلام (شرح، ارزش کارشناسی)»), whose sum can decide.
    - `WriterText`: what a writer says of themselves («من رئیس شعبه هستم»، «خودم تأیید می‌کنم»، «مدیرم») is said of whoever they are — the role the text
      gives them, whoever starts when they do the first thing, else «من»: a person the directory knows by whose description it is, their name in no
      plan and no prompt. Texts in speech are `SpokenText`'s.
@@ -251,6 +277,10 @@ Commit runs in the person's own request.
    - People among what is entered are people («نام همکار جایگزین را مشخص می‌کند» picks one, who then does what is said of «همکار جایگزین»). «تیک بزند که انجام شد» is a yes/no of that work, «امتیاز
      از ۱۰۰» a mark of 0 to 100, «شیفت (صبح، عصر، شب)» a choice, «فایلش را بارگذاری می‌کند» the file of what was just drawn up.
    - An amount in tomans or rials is money; in another currency («مبلغ به دلار»، «قیمت (یورو)») it is a number that says of what. «حداقل سه پیش‌فاکتور» is how many files.
+   - A limit said in another currency («بیش از پانصد هزار یورو») is held against the amount that is entered in it («معادل یورویی»), in a condition and in a ladder; where none is entered, a note says that the number was taken as it stands.
+   - «نام و کد ملی مشتری» in a list is «نام مشتری» and «کد ملی مشتری»; «نام و نام خانوادگی»، «تاریخ و ساعت جلسه» and «نام و کد ملی هر همراه» (of many, in one place) are one. Several papers entered at once are each a file.
+   - «هر دو نظر خود را می‌نویسند»، «هر کدام شماره مصوبه را ثبت می‌کند» after two who were told of one by one is entered by each (a field of each: `ReadingForms.Distinguish`); «درصد تخفیف هم توسط مدیر مالی تعیین می‌شود» after he
+     approved is written in his approval, not in a step after the others. «به شعبه اعلام می‌شود» where a branch began it is whoever began it.
    - The same marks given by one after another («مدیر هم به همان موارد امتیاز می‌دهد») are information of their own for each («امتیاز نظم از نظر مدیر»), and an average is of all of them.
    - Whatever a form is said to hold is information of it, also by a word no list has («بابت»، «گیرنده»); the form's name is kept with it (`PlanSection.Form`, §3.1). So is one word somebody writes
      down or enters («دفاعیه خود را ثبت می‌کند»، «ولتاژ را وارد می‌کند»), unless it is the case itself, a deed or what is kept elsewhere («جلسه را ثبت می‌کند»). «شماره کارت» of a pass or of a
@@ -779,6 +809,13 @@ take sooner or later. Of the first twelve none was read whole; of the next fifte
 second kind was lost); of fifteen more two were whole and five doubted; of the last twelve one or two were whole, eight doubted and three wrong. The first rules went by the words a list of kinds is told with, and each
 new text had others. What helped was to turn it round: whatever is listed and then told of, each alone, are the kinds (`KindsText.Lists`, `KindsText.Cases`). Two texts of the 54 are still doubted: a second work
 of one person that is said without its object, and a mission that is parted by its length and by the board at once.
+
+**Sixteen long descriptions told as stories** were then asked of a writer who had not seen the rules: how it goes today, questions in place of fields, conditions without «اگر», official letters, dictated talk. By the
+rules alone 26 of their 97 steps were right (27 of a hundred), none was read whole, and all sixteen were marked as doubted. With the rules made for them (`TodayText`, `AskedText`, `IfText`, `CasesText`,
+`KindsText.Needs`, `MemoText`, `TalkText`) ten of the sixteen are read whole or nearly; the other six — kinds told between semicolons, papers of each kind told at the end, lines headed by a kind, «با اجازهٔ A و بعد B
+می‌دهم» — still in part. That says what was learned of these sixteen and nothing of the next: of a long story nobody has read before, expect the first number. Such a text is what the model is asked about, and what the person
+should look at step by step. Silent losses found on the way were worse than what was looked for, and are cases now: the first of two fields that share a noun («نام و کد ملی مشتری» was one field), several papers entered at once
+(«گواهی و تعهدنامه را ثبت می‌کند» left none), and a limit in euros held against an amount in rials.
 
 The examples of the kinds in §2.1 were then tried as they stand there: three of the first sixteen were read wrong, one of them without a word, and are cases of `rules.txt` now.
 

@@ -38,6 +38,7 @@ internal static class ReadingForms
         if (start.Fields.Count > 0) main.Sections.Add(start);
 
         Distinguish(read);
+        Apart(read, start.Fields);
         var made = read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Passage, StringComparer.Ordinal);
         foreach (var step in PlanParser.Flatten(plan.Steps).Where(s => s.Kind is StepKinds.Task or StepKinds.Approval))
         {
@@ -70,6 +71,28 @@ internal static class ReadingForms
         name.Length == 0 ? "فرم درخواست" : ComposerText.Words(name) is [var first, ..] && first == ComposerText.Norm("فرم") ? name : "فرم " + name;
 
     /// <summary>
+    /// «از دومی شماره صندوق می‌گیریم»، «برای اولی معاون شعبه شماره صندوق را ثبت می‌کند»: asked at the start in one case and entered by somebody in another. A field that is hidden in that case is
+    /// no place for it, so what is entered there is a field of its own, told apart by its case.
+    /// </summary>
+    private static void Apart(ReadingPlanner read, List<PlanField> start)
+    {
+        var only = start.Where(f => f.When is not null).ToList();
+        if (only.Count > 0) Walk(read.Plan.Steps, []);
+
+        void Walk(List<PlanStep> steps, List<PlanCondition> under)
+        {
+            foreach (var step in steps)
+            {
+                foreach (var f in only)
+                    if (step.Fills.FindIndex(x => PlanParser.SameLabel(x, f.Label)) is >= 0 and var k
+                        && under.FirstOrDefault(c => c is { Op: null or ConditionOps.Eq, Field: { } field, Value: { } } && f.When!.StartsWith($"[{field}] = ", StringComparison.Ordinal) && !f.When[(field.Length + 5)..].Split(" یا ").Any(v => ComposerText.Norm(v) == ComposerText.Norm(c.Value))) is { } other)
+                        step.Fills[k] = $"{f.Label} ({other.Value})";
+                foreach (var b in step.Branches) Walk(b.Steps, b.When is { } when ? [.. under, when, .. when.All] : under);
+            }
+        }
+    }
+
+    /// <summary>
     /// «اداره حقوقی … نظر، و اداره مالی … نظر خود را می‌نویسد»: a word that two steps enter is two pieces of information, each named with
     /// who gives it — unless a condition reads it, which means one.
     /// </summary>
@@ -80,7 +103,9 @@ internal static class ReadingForms
         // (at the same time, or of one sentence: «اداره فناوری و اداره پشتیبانی هم‌زمان کار را انجام می‌دهند و هر کدام تاریخ پایان کار خود را ثبت می‌کند»)
         var beside = PlanParser.Flatten(read.Plan.Steps).Where(s => s.Kind == StepKinds.Parallel).Select(p => p.Branches.Select(b => PlanParser.Flatten(b.Steps).Select(s => s.Id).ToHashSet(StringComparer.Ordinal)).ToList()).ToList();
         var said = read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Passage, StringComparer.Ordinal);
-        bool Together(PlanStep a, PlanStep b) => beside.Any(p => p.FindIndex(x => x.Contains(a.Id)) is >= 0 and var one && p.FindIndex(x => x.Contains(b.Id)) is >= 0 and var other && one != other) || said.TryGetValue(a.Id, out var pa) && said.TryGetValue(b.Id, out var pb) && pa == pb;
+        bool Together(PlanStep a, PlanStep b) => beside.Any(p => p.FindIndex(x => x.Contains(a.Id)) is >= 0 and var one && p.FindIndex(x => x.Contains(b.Id)) is >= 0 and var other && one != other) || said.TryGetValue(a.Id, out var pa) && said.TryGetValue(b.Id, out var pb) && (pa == pb
+            // («هر دو شماره مصوبه را ثبت می‌کنند»: told of both at once)
+            || pa.Labels.Any(l => l.From >= 0 && pb.Labels.Any(m => m.From == l.From && PlanParser.SameLabel(m.Label, l.Label))));
         foreach (var same in steps.SelectMany(s => s.Fills.Select(f => (Step: s, Label: f))).GroupBy(x => ComposerText.Norm(x.Label), StringComparer.Ordinal).Where(g => g.Count() > 1).ToList())
         {
             if (compared.Contains(same.Key)) continue;

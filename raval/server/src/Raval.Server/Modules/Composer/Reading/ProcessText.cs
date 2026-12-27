@@ -836,6 +836,8 @@ internal sealed class ProcessText
         if (Tokens[i].Quoted) return false;
         // «نتیجهٔ احراز (احراز شد، احراز نشد)»: what is in parentheses says nothing of its own
         if (Tokens[i].InParens && Enumerable.Range(Math.Max(0, i - 40), Math.Min(40, i)).LastOrDefault(j => _sentence[j] == _sentence[i] && !Tokens[j].InParens, -1) >= 0) return false;
+        // «تعداد نفرات، خانه شخصی دارد (بله/خیر) و شهر محل خدمت را می‌نویسد»: a question with its answers, among what is written
+        if (i + 1 < end && !Tokens[i].InParens && Tokens[i + 1].InParens && Word(i + 1) is "بله" or "خیر" or "بلی" or "اری") return false;
         // «جنبهٔ حقوقی دارد یا نه را ثبت می‌کند»: a question inside the clause; «نگاه می‌کنه چک برگشتی داره یا نه»: it ends with «نه»
         if (Word(i + 1) == "یا" && Word(i + 2) is "نه" or "خیر") return false;
         // (… and «… است یا نه ثبت می‌کند» goes on to its verb)

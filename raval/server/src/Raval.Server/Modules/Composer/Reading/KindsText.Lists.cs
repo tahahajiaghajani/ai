@@ -28,6 +28,8 @@ internal static partial class KindsText
             if (Bullet().IsMatch(text.AsSpan(line, Math.Min(6, text.Length - line)))) continue;
             var (before, after) = (text[..s.Index], text[(s.Index + s.Length)..].TrimStart('.', '؛', ';', ' '));
             foreach (var (from, to, kinds, thing) in ListsIn(said, after))
+                // («مشتری گواهی انحصار وراثت و تعهدنامه را می‌آورد»: papers somebody brings are no kinds of them)
+                if (Regex.IsMatch(said[Math.Min(to, said.Length)..], @"^\s{0,3}(?:را|رو)" + End) && kinds.All(k => ComposerText.Words(k).Select(Lexicon.Read).ToArray() is { Length: > 0 } w && Lexicon.Handed(w[0], w.Length > 1 ? w[1] : ""))) continue; else
                 // (a sentence that stays tells them once)
                 if (!kinds.Any(k => known.Contains(ComposerText.Norm(k))) && !text.Contains("(" + string.Join("، ", Told(kinds)), StringComparison.Ordinal) && Instead(before, said, after, from, to, kinds, thing) is { } told) return told;
         }

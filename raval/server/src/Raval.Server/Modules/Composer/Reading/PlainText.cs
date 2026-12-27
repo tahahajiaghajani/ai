@@ -252,13 +252,17 @@ internal static partial class PlainText
 
     private const string UnitWord = "(?:واحد|اداره|بخش|شعبه|دایره)";
     /// <summary>«واحد مسئول و اولویت را مشخص می‌کند»، «فرم را پر می‌کند: واحد متولی، اولویت»: a unit that is chosen in the case, and what it is called.</summary>
-    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>" + UnitWord + @"\s(?:مسئول|مسوول|متولی|مربوطه|مقصد|پذیرنده|میزبان))(?=\s*(?:[،,]|\sو\s)[^.\n]{2,200}?\s(?:را|رو)\s[^.\n]{0,40}?(?:مشخص|تعیین|انتخاب|وارد|ثبت)|\s(?:را|رو)\s[^.\n]{0,60}?(?:مشخص|تعیین|انتخاب|وارد|ثبت))|(?<=(?:پر|تکمیل)\s+می[\s\u200c]?کن[^.\n:]{1,4}:[^.\n]{0,300}?[\s،,])(?<n>" + UnitWord + @"\s(?:مسئول|مسوول|متولی|مقصد|پذیرنده|میزبان))(?=\s*(?:[،,.(\n]|\sو\s|$))")] private static partial Regex ChosenUnit();
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>" + UnitWord + @"\s(?:مسئول|مسوول|متولی|مربوطه|مقصد|پذیرنده|میزبان|نگهدارنده(?:\sحساب)?|صادرکننده|مبدا|مبدأ))(?=\s*(?:[،,]|\sو\s)[^.\n]{2,200}?\s(?:را|رو)\s[^.\n]{0,40}?(?:مشخص|تعیین|انتخاب|وارد|ثبت)|\s(?:را|رو)\s[^.\n]{0,60}?(?:مشخص|تعیین|انتخاب|وارد|ثبت))|(?<=(?:پر|تکمیل)\s+می[\s\u200c]?کن[^.\n:]{1,4}:[^.\n]{0,300}?[\s،,])(?<n>" + UnitWord + @"\s(?:مسئول|مسوول|متولی|مقصد|پذیرنده|میزبان))(?=\s*(?:[،,.(\n]|\sو\s|$))")] private static partial Regex ChosenUnit();
     /// <summary>«آن واحد»، «واحد مربوطه»، «- واحد پاسخ می‌دهد»: that one again.</summary>
     [GeneratedRegex(@"(?<![\p{L}\u200c])(?:(?:آن|همان|این|همین)\s(?<u>" + UnitWord + @")(?![\p{L}\u200c])|(?<u>" + UnitWord + @")\s(?:مربوطه|مربوط|مذکور|ذی[\s\u200c]?ربط)(?![\p{L}\u200c])(?!\sبه\s)|(?<=(?:^|\n|\.\s)\s*(?:[-–•]\s*|[0-9۰-۹]{1,2}\s*[-–.)]\s*)?)(?<u>واحد|بخش|اداره)(?=\s(?:پاسخ|نظر|نتیجه|گزارش|اقدام|رسیدگی|بررسی)\s))", RegexOptions.None)] private static partial Regex UnitAgain();
+
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<u>" + UnitWord + @")\sنگهدارنده\s(?:حساب|پرونده|سپرده)(?![\p{L}\u200c])")] private static partial Regex Keeps();
 
     /// <summary>The unit that is chosen in the case by one name, wherever it is spoken of («به واحد مربوطه ارجاع می‌دهد. آن واحد …»).</summary>
     public static string OneUnit(string text)
     {
+        // («شعبه نگهدارنده حساب را مشخص می‌کند. … به شعبه نگهدارنده می‌رود»: one of them)
+        text = Keeps().Replace(text, "${u} نگهدارنده");
         if (ChosenUnit().Match(text) is not { Success: true } chosen) return text;
         var name = chosen.Groups["n"].Value;
         return UnitAgain().Replace(text, m => m.Index != chosen.Index && name.StartsWith(m.Groups["u"].Value + " ", StringComparison.Ordinal) ? name : m.Value);

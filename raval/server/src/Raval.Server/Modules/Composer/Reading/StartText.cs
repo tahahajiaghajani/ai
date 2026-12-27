@@ -37,8 +37,26 @@ internal static partial class StartText
     [GeneratedRegex(@"[^.؟!\n؛;]+")] private static partial Regex Sentence();
     [GeneratedRegex(@"^\s*(?:[-–•*●▪]|[0-9۰-۹]{1,2}\s*[-–.)]|مرحله|گام|قدم)")] private static partial Regex Listed();
 
+    /// <summary>«نامه دادگاه در دبیرخانه ثبت می‌شود با شماره و تاریخ نامه و تصویر آن»: where the case is registered, is who begins it.</summary>
+    [GeneratedRegex(Lead + @"(?:(?:ابتدا|اول|نخست)\s+)?(?<o>" + Word + @"(?:\s+(?!(?:را|رو|توسط|با|از|هم|خود|در|به|که|تا|شامل|همراه)" + End + ")" + Word + @"){0,3}?)(?<a>\s+(?:با|شامل|به\s+همراه|همراه\s+با)\s+[^.\n]{3,200}?)?\s+در\s+(?<w>(?:دبیرخانه|حسابداری|خزانه|خزانه[\s\u200c]?داری|انبار|باجه|شعبه|حراست|نگهبانی|بایگانی|کارگزینی|تدارکات|روابط\s+عمومی|مرکز\s+تماس)(?:\s+(?:مرکزی|بانک|شعبه|اداره|ستاد|منطقه|سرپرستی|استان|مرکز))?|(?:اداره|واحد|بخش|دایره|معاونت|مدیریت)\s+(?!(?:ثبت|وارد)" + End + ")" + Word + @"(?:\s+(?!(?:ثبت|وارد|دریافت)" + End + ")" + Word + @"){0,2}?)\s+(?:دریافت\s+و\s+)?(?:ثبت|وارد)\s+(?:می[\s\u200c]?)?(?:شود|شه|گردد)(?:(?<r>\s+(?:با|شامل|به\s+همراه|همراه\s+با)\s+[^.\n]{3,300})|(?<x>\s+و\s+[^.\n]{3,300}))?\s*$")] private static partial Regex Registered();
+
+    /// <summary>«سرایدار خرابی ساختمان را گزارش می‌دهد»، «کارمند مشکل را اطلاع می‌دهد»: that is how the case begins.</summary>
+    [GeneratedRegex(Lead + @"(?:(?:ابتدا|اول|نخست)\s+)?(?<w>\p{L}(?:[^\s.،,؛;:()]|\s(?![\s])){1,39}?)\s+(?<o>(?:خرابی|مشکل|ایراد|نقص|حادثه|شکایت|درخواست|نیاز|کمبود|تخلف|پیشنهاد|اعتراض|مغایرت|اختلال|قطعی|مفقودی|سرقت|موضوع)(?:\s+(?!(?:را|رو|به|از|در|با|که)" + End + ")" + Word + @"){0,3}?)\s+(?:را|رو)\s+(?:(?:در\s+(?:سامانه|سیستم)|سریع|فوری)\s+)?(?:گزارش|اعلام|اطلاع|خبر)\s+(?:می[\s\u200c]?)?(?:ده(?:د|ند)?|کن(?:د|ند|ه))(?<x>\s+و\s+[^.\n]{3,300})?\s*$")] private static partial Regex Reports();
+
+    /// <summary>The first thing that is done, told as registered in some office, as what that office does.</summary>
+    private static string AtOffice(string text)
+    {
+        if (Sentence().Matches(text).FirstOrDefault(x => ComposerText.Words(x.Value).Select(Lexicon.Read).Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w))) is not { } first) return text;
+        if (Reports().Match(first.Value) is { Success: true } r && Somebody(r.Groups["w"].Value, out _)) return $"{text[..(first.Index + first.Value.Length - first.Value.TrimStart().Length)]}{r.Groups["w"].Value.Trim()} {r.Groups["o"].Value.Trim()} را ثبت می‌کند{r.Groups["x"].Value}{text[(first.Index + first.Length)..]}";
+        if (Registered().Match(first.Value) is not { Success: true } m) return text;
+        // («درخواست مرخصی در سامانه ثبت می‌شود»: that says nobody)
+        var with0 = (m.Groups["a"].Success ? m.Groups["a"] : m.Groups["r"]).Value.Trim();
+        var begins = first.Index + first.Value.Length - first.Value.TrimStart().Length;
+        return $"{text[..begins]}{m.Groups["w"].Value.Trim()} {m.Groups["o"].Value.Trim()} را {(with0.Length > 0 ? with0 + " " : "")}ثبت می‌کند{m.Groups["x"].Value}{text[(first.Index + first.Length)..]}";
+    }
+
     /// <summary>The text with its start first; the same text where it stands there already or is told nowhere.</summary>
-    public static string Rewrite(string text) => AtRequest(First(text));
+    public static string Rewrite(string text) => AtRequest(First(AtOffice(text)));
 
     /// <summary>«واحد متقاضی نوع اقلام را هنگام درخواست مشخص می‌کند», told at the end: it is entered where the request is.</summary>
     private static string AtRequest(string text)
@@ -109,7 +127,7 @@ internal static partial class StartText
     }
 
     /// <summary>These words name who does something; <paramref name="own"/>: whoever asks for it («خود متقاضی»، «هر کارمند»).</summary>
-    private static bool Somebody(string words, out bool own)
+    internal static bool Somebody(string words, out bool own)
     {
         var w = ComposerText.Words(words).Select(Lexicon.Read).ToList();
         own = w.Count > 0 && (Lexicon.Applicants.Concat(Lexicon.Anyone).Any(a => w.Count >= a.Length && a.SequenceEqual(w.Take(a.Length))) || w[0] == "هر");
