@@ -22,72 +22,73 @@ internal static partial class FormsText
     /// <summary>«شامل فیلدهای»، «با این موارد:».</summary>
     private const string Holds = @"(?:(?:که\s+|و\s+)?(?:شامل|حاوی|دربرگیرنده|دربرگیرندهٔ|دارای|با)(?=\s|:))";
     /// <summary>What stands before the list and is none of it («فیلدهای»، «موارد زیر:»، «این اطلاعات:»; «مشخصات فردی»، «اطلاعات تماس» are information).</summary>
-    private const string Heads = @"(?:(?:این|تمام|همه)?\s*(?:(?:فیلد|مورد|قسمت)(?:[\s\u200c]?های|[\s\u200c]?ها)|موارد)(?:ی?\s+زیر)?\s*:?\s+|(?:این\s+)?(?:مشخصات|اطلاعات)(?:ی?\s+زیر)?\s*:\s*|(?:مشخصات|اطلاعات)ی?\s+زیر\s*:?\s+|این\s+(?:مشخصات|اطلاعات)\s*:?\s+|(?:دو|سه|چهار|پنج|شش|هفت|هشت|[0-9۰-۹]{1,2})\s+(?:خانه|فیلد|مورد|قسمت|بخش|ستون|سؤال|سوال)\s*:?\s+)";
+    private const string Heads = @"(?:(?:(?:این|تمام|همه)\s*)?(?:(?:فیلد|مورد|قسمت)(?:[\s\u200c]?های|[\s\u200c]?ها)|موارد)(?:ی?\s+زیر)?\s*:?\s+|(?:این\s+)?(?:مشخصات|اطلاعات)(?:ی?\s+زیر)?\s*:\s*|(?:مشخصات|اطلاعات)ی?\s+زیر\s*:?\s+|این\s+(?:مشخصات|اطلاعات)\s*:?\s+|(?:دو|سه|چهار|پنج|شش|هفت|هشت|[0-9۰-۹]{1,2})\s+(?:خانه|فیلد|مورد|قسمت|بخش|ستون|سؤال|سوال)\s*:?\s+)";
 
-    [GeneratedRegex(@"(?:فرم|برگه|کاربرگ|پرسش)")] private static partial Regex Any();
+    [GeneratedRegex(@"(?:فرم|برگه|کاربرگ|پرسش)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Any();
 
     /// <summary>«کارشناس خرید | فرم استعلام قیمت | (…) را پر می‌کند | که شامل … است»: a form that is filled in, and the rest of what is said there.</summary>
-    [GeneratedRegex(@"^(?<w>[^«»()\n]*?(?<![\p{L}\u200c]))" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛;:()«»][^.،,؛;:()«»\n]{0,60}?))\s*(?:\((?<b>(?:[^()]|\([^()]*\)){2,600})\)\s*)?(?:(?<=[\s»)])(?:را|رو)\s+(?:با\s+" + Heads + @"?(?<f>[^.\n]{2,600}?)\s+(?=" + Fills + @")|(?<m>(?:[^\s.،,؛:()«»]+\s+){0,5}?))(?<v>" + Fills + @"))(?<r>[\s\S]*)$")] private static partial Regex Used();
+    [GeneratedRegex(@"^(?<w>[^«»()\n]*?(?<![\p{L}\u200c]))" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛;:()«»][^.،,؛;:()«»\n]{0,60}?))\s*(?:\((?<b>(?:[^()]|\([^()]*\)){2,600})\)\s*)?(?:(?<=[\s»)])(?:را|رو)\s+(?:با\s+" + Heads + @"?(?<f>[^.\n]{2,600}?)\s+(?=" + Fills + @")|(?<m>(?:[^\s.،,؛:()«»]+\s+){0,5}?))(?<v>" + Fills + @"))(?<r>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Used();
 
     /// <summary>What somebody does with information («وارد می‌کند»، «می‌نویسد»).</summary>
     private const string Enters = @"(?:(?:پر|تکمیل|ثبت|کامل|وارد|درج|مشخص|اعلام|تعیین|انتخاب|معلوم|یادداشت|ذکر|قید)\s*(?:می[\s\u200c]?کنن?د|بکنن?د|کنن?د|می[\s\u200c]?نمایند?|نمایند?|می[\s\u200c]?کنه|می[\s\u200c]?کنن|بکنه|کنه)|(?:می[\s\u200c]?|ب)(?:نویسن?د|نویسه|نویسن|زنن?د|زنه))";
     /// <summary>«انبار | در فرم تحویل، تاریخ تحویل و شماره حواله را | ثبت می‌کند»، «مدیر مالی در فرم جداگانه‌ای مبلغ پرداخت را وارد می‌کند».</summary>
-    [GeneratedRegex(@"^(?<w>[^«»()\n]{2,160}?(?<![\p{L}\u200c]))(?:در|توی?|داخل|(?<with>با))\s+(?:یک\s+)?" + Form + @"(?:ی(?=\s))?[\u200c ]*(?<r>[^\s\u200c][\s\S]{2,600}?)\s+(?:را|رو)\s+(?:(?:هم|نیز|باید)\s+)*(?<v>" + Enters + @")(?<t>[\s\S]*)$")] private static partial Regex InForm();
-    [GeneratedRegex(@"^(?<o>(?:جداگانه|جدا|مجزا|مستقل|دیگر)(?:[\s\u200c]*ا?ی(?![\p{L}\u200c]))?|(?:خود(?:ش|شان)?|مربوطه?|مخصوص(?:\s+(?:به\s+)?خود(?:ش)?)?)(?![\p{L}\u200c]))\s*[،,:]?\s*")] private static partial Regex Whichever();
-    [GeneratedRegex(@"\s+(?:به[\s\u200c]?(?:طور|صورت)\s+)?(?:جداگانه|جدا|مجزا|مستقل)\s*$")] private static partial Regex Separately();
+    [GeneratedRegex(@"^(?<w>[^«»()\n]{2,160}?(?<![\p{L}\u200c]))(?:در|توی?|داخل|(?<with>با))\s+(?:یک\s+)?" + Form + @"(?:ی(?=\s))?[\u200c ]*(?<r>[^\s\u200c][\s\S]{2,600}?)\s+(?:را|رو)\s+(?:(?:هم|نیز|باید)\s+)*(?<v>" + Enters + @")(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InForm();
+    [GeneratedRegex(@"^(?<o>(?:جداگانه|جدا|مجزا|مستقل|دیگر)(?:[\s\u200c]*ا?ی(?![\p{L}\u200c]))?|(?:خود(?:ش|شان)?|مربوطه?|مخصوص(?:\s+(?:به\s+)?خود(?:ش)?)?)(?![\p{L}\u200c]))\s*[،,:]?\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Whichever();
+    [GeneratedRegex(@"\s+(?:به[\s\u200c]?(?:طور|صورت)\s+)?(?:جداگانه|جدا|مجزا|مستقل)\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Separately();
     /// <summary>«در همان فرم نظر خود را می‌نویسد»: the form there is.</summary>
-    [GeneratedRegex(@"(?<=\s)(?:در|توی?|داخل)\s+(?:همان|همین|این|آن|اون)\s+" + Form + @"\s*[،,]?\s+(?=[^.\n]{2,300}\s(?:را|رو)\s)")] private static partial Regex InSame();
-    [GeneratedRegex(@"(?<=\s(?:را|رو)\s+(?:هم\s+)?)(?:در|توی?|داخل)\s+(?:همان|همین|این|آن|اون)\s+" + Form + @"\s+(?=(?:هم\s+)?\S+\s)")] private static partial Regex InSameToo();
+    [GeneratedRegex(@"(?<=\s)(?:در|توی?|داخل)\s+(?:همان|همین|این|آن|اون)\s+" + Form + @"\s*[،,]?\s+(?=[^.\n]{2,300}\s(?:را|رو)\s)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InSame();
+    [GeneratedRegex(@"(?<=\s(?:را|رو)\s+(?:هم\s+)?)(?:در|توی?|داخل)\s+(?:همان|همین|این|آن|اون)\s+" + Form + @"\s+(?=(?:هم\s+)?\S+\s)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InSameToo();
     /// <summary>«رسید انبار را | در فرم رسید | ثبت می‌کند».</summary>
-    [GeneratedRegex(@"^(?<w>[^«»()\n]{3,300}?\s(?:را|رو))\s+(?:(?:هم|نیز|باید)\s+)*(?:در|توی?|داخل)\s+" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s+(?<v>" + Enters + @"|(?:نمره|امتیاز)\s*(?:می[\s\u200c]?|ب)?دهن?د)(?<t>[\s\S]*)$")] private static partial Regex IntoForm();
+    [GeneratedRegex(@"^(?<w>[^«»()\n]{3,300}?\s(?:را|رو))\s+(?:(?:هم|نیز|باید)\s+)*(?:در|توی?|داخل)\s+" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s+(?<v>" + Enters + @"|(?:نمره|امتیاز)\s*(?:می[\s\u200c]?|ب)?دهن?د)(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex IntoForm();
     /// <summary>«سه پیش‌فاکتور | در فرم استعلام | وارد می‌کند: نام فروشنده و قیمت هر کدام»، «در فرم ارزیابی وارد می‌کند: امتیاز، نظر».</summary>
-    [GeneratedRegex(@"^(?<w>[^«»()\n]{2,300}?(?<![\p{L}\u200c]))(?:در|توی?|داخل)\s+" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s+(?<v>" + Enters + @")\s*(?:[:：]\s*(?<f>[^.\n]{2,600})|\((?<f>(?:[^()]|\([^()]*\)){2,600})\))\s*$")] private static partial Regex InFormThen();
+    [GeneratedRegex(@"^(?<w>[^«»()\n]{2,300}?(?<![\p{L}\u200c]))(?:در|توی?|داخل)\s+" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s+(?<v>" + Enters + @")\s*(?:[:：]\s*(?<f>[^.\n]{2,600})|\((?<f>(?:[^()]|\([^()]*\)){2,600})\))\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InFormThen();
     /// <summary>«خزانه | با فرم پرداخت که تاریخ پرداخت و شماره سند دارد | پرداخت را انجام می‌دهد».</summary>
-    [GeneratedRegex(@"^(?<w>[^«»()\n]{2,160}?(?<![\p{L}\u200c]))با\s+(?:یک\s+)?" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s+که\s+(?:در\s+(?:آن|اون)\s+)?(?:(?:شامل|دارای|حاوی)\s+)?(?<f>\S[^.؛\n]{2,400}?)\s+(?:دارن?د|داره|است|هست|باشن?د|باشه)\s*[،,]?\s+(?<d>[^.\n]{4,300})$")] private static partial Regex WithForm();
+    [GeneratedRegex(@"^(?<w>[^«»()\n]{2,160}?(?<![\p{L}\u200c]))با\s+(?:یک\s+)?" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s+که\s+(?:در\s+(?:آن|اون)\s+)?(?:(?:شامل|دارای|حاوی)\s+)?(?<f>\S[^.؛\n]{2,400}?)\s+(?:دارن?د|داره|است|هست|باشن?د|باشه)\s*[،,]?\s+(?<d>[^.\n]{4,300})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex WithForm();
     /// <summary>«فرم گزارش بازدید شامل نام شعبه و تاریخ بازدید را ثبت می‌کند».</summary>
-    [GeneratedRegex(@"^(?<w>[^«»()\n]{0,160}?(?<![\p{L}\u200c]))" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s*[،,]?\s+(?:شامل|حاوی|دارای|دربرگیرنده)\s*[:：]?\s*" + Heads + @"?(?<f>[^\s.؛][^.؛\n]{2,400}?)\s+(?:را|رو)\s+(?:باید\s+)?(?<v>" + Fills + @")(?<t>[\s\S]*)$")] private static partial Regex Holding();
+    [GeneratedRegex(@"^(?<w>[^«»()\n]{0,160}?(?<![\p{L}\u200c]))" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s*[،,]?\s+(?:شامل|حاوی|دارای|دربرگیرنده)\s*[:：]?\s*" + Heads + @"?(?<f>[^\s.؛][^.؛\n]{2,400}?)\s+(?:را|رو)\s+(?:باید\s+)?(?<v>" + Fills + @")(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Holding();
     /// <summary>«فرم خرید را که شامل فروشنده و قیمت است تکمیل می‌کند».</summary>
-    [GeneratedRegex(@"^(?<w>[^«»()\n]{0,160}?(?<![\p{L}\u200c]))" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s+(?:(?:را|رو)\s*[،,]?\s*)?که\s+(?:در\s+(?:آن|اون)\s+)?(?:(?:شامل|دارای|حاوی|دربرگیرنده)\s+" + Heads + @"?)?(?<f>[^\s.؛][^.؛\n]{2,400}?)\s+(?:است|هست|باشن?د|باشه|دارن?د|داره|می[\s\u200c]?باشن?د)\s*[،,]?\s+(?:(?:را|رو)\s+)?(?:باید\s+)?(?<v>" + Fills + @")(?<t>[\s\S]*)$")] private static partial Regex Midway();
+    [GeneratedRegex(@"^(?<w>[^«»()\n]{0,160}?(?<![\p{L}\u200c]))" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?))\s+(?:(?:را|رو)\s*[،,]?\s*)?که\s+(?:در\s+(?:آن|اون)\s+)?(?:(?:شامل|دارای|حاوی|دربرگیرنده)\s+" + Heads + @"?)?(?<f>[^\s.؛][^.؛\n]{2,400}?)\s+(?:است|هست|باشن?د|باشه|دارن?د|داره|می[\s\u200c]?باشن?د)\s*[،,]?\s+(?:(?:را|رو)\s+)?(?:باید\s+)?(?<v>" + Fills + @")(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Midway();
 
     /// <summary>«فرم اول «ثبت شکایت» …», «مرحله سوم فرم ثبت کارگزینی …»: a form that is told whole — who fills it in, what it holds, that it stands apart — in any order.</summary>
-    [GeneratedRegex(@"^(?<w>(?:و\s+)?(?:(?:مرحله|مرحلهٔ|گام|قدم)[\s\u200c]*" + OrdinalWord + @"\s*[:،,]?\s*|\(?[0-9۰-۹]{1,2}\s*[-–.)]\s*|[-–•▪●*]\s*)?)(?:\((?<p>[^()\n]{2,60})\)\s*[:：]?\s*|(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{1,60}?)\s*[:：]\s*)?" + Form + @"[\u200c ]*(?:" + OrdinalWord + @"(?![\p{L}\u200c])\s*[:،,]?\s*)?(?:" + Form + @"\s+)?(?:«\s*(?<q>[^«»\n]{2,60})\s*»)?")] private static partial Regex Opens();
-    [GeneratedRegex(@"^\s*(?:(?:است|هست|هم|نیز)(?![\p{L}\u200c])\s*)+")] private static partial Regex Is();
-    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:و\s+)?(?:هم\s+)?(?:یک\s+)?(?:فرم\s+)?(?:جداست|جداگانه(?:[\u200c ]?ا?ی)?(?:\s+است)?|جدا(?:\s+است)?|مجزاست|مجزا(?:\s+است)?|مستقل(?:\s+است)?)(?![\p{L}\u200c])")] private static partial Regex Apart();
+    [GeneratedRegex(@"^(?<w>(?:و\s+)?(?:(?:مرحله|مرحلهٔ|گام|قدم)[\s\u200c]*" + OrdinalWord + @"\s*[:،,]?\s*|\(?[0-9۰-۹]{1,2}\s*[-–.)]\s*|[-–•▪●*]\s*)?)(?:\((?<p>[^()\n]{2,60})\)\s*[:：]?\s*|(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{1,60}?)\s*[:：]\s*)?" + Form + @"[\u200c ]*(?:" + OrdinalWord + @"(?![\p{L}\u200c])\s*[:،,]?\s*)?(?:" + Form + @"\s+)?(?:«\s*(?<q>[^«»\n]{2,60})\s*»)?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Opens();
+    [GeneratedRegex(@"^\s*(?:(?:است|هست|هم|نیز)(?![\p{L}\u200c])\s*)+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Is();
+    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:و\s+)?(?:هم\s+)?(?:یک\s+)?(?:فرم\s+)?(?:جداست|جداگانه(?:[\u200c ]?ا?ی)?(?:\s+است)?|جدا(?:\s+است)?|مجزاست|مجزا(?:\s+است)?|مستقل(?:\s+است)?)(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Apart();
     /// <summary>«فرم نیازسنجی توسط مدیر واحد (…)»: whoever it is, without a verb.</summary>
-    [GeneratedRegex(@"^\s*(?:[-–—،,]\s*)?(?:توسط|مسئول\s*:)\s+(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{2,60}?)\s*(?=\(|[:：]|\s(?:شامل|با)\s|$)")] private static partial Regex Through();
-    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:(?:که|و)\s+)?(?:(?:آن|اون|این)\s+را\s+)?(?:را\s+)?(?:توسط\s+)?(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{2,60}?)\s+(?:(?:آن|اون|این)\s+را\s+|باید\s+)*(?:" + Fills + "|" + Filled + @")(?![\p{L}\u200c])")] private static partial Regex By();
+    [GeneratedRegex(@"^\s*(?:[-–—،,]\s*)?(?:توسط|مسئول\s*:)\s+(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{2,60}?)\s*(?=\(|[:：]|\s(?:شامل|با)\s|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Through();
+    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:(?:که|و)\s+)?(?:(?:آن|اون|این)\s+را\s+)?(?:را\s+)?(?:توسط\s+)?(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{2,60}?)\s+(?:(?:آن|اون|این)\s+را\s+|باید\s+)*(?:" + Fills + "|" + Filled + @")(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex By();
     /// <summary>«فرم دوم مال کارشناس حقوقی است و …».</summary>
-    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:و\s+|که\s+)?(?:مال|متعلق\s+به|مربوط\s+به|مخصوص|برای)\s+(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{2,60}?)\s+(?:است|هست|می[\s\u200c]?باشد)(?![\p{L}\u200c])")] private static partial Regex Of0();
+    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:و\s+|که\s+)?(?:مال|متعلق\s+به|مربوط\s+به|مخصوص|برای)\s+(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{2,60}?)\s+(?:است|هست|می[\s\u200c]?باشد)(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Of0();
     /// <summary>A list up to whoever fills it in («نوع جایزه، ارزش جایزه و تاریخ اهدا | که مسئول تدارکات پر می‌کند»), up to «است», or to the end.</summary>
-    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:(?:و|که)\s+)?(?:(?:شامل|حاوی|دارای|با)(?=[\s:])|در\s+(?:آن|اون)|[:：]|(?=\())\s*[:：]?\s*" + Heads + @"?(?:\((?<b>(?:[^()]|\([^()]*\)){2,600})\)|(?<f>[^\s(][\s\S]{2,600}?)(?=\s+(?:است|هست|هستند|باشد|باشه|می[\s\u200c]?باشد)(?![\p{L}\u200c])|\s*[،,]?\s+(?:که|توسط)\s+[^،,\n]{2,60}\s(?:" + Fills + "|" + Filled + @")|\s*(?:[-–—،,]|\s)\s*(?:توسط|مسئول\s*:)\s+[^،,\n()]{2,60}\s*$|\s*$))")] private static partial Regex What();
+    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:(?:و|که)\s+)?(?:(?:شامل|حاوی|دارای|با)(?=[\s:])|در\s+(?:آن|اون)|[:：]|(?=\())\s*[:：]?\s*" + Heads + @"?(?:\((?<b>(?:[^()]|\([^()]*\)){2,600})\)|(?<f>[^\s(][\s\S]{2,600}?)(?=\s+(?:است|هست|هستند|باشد|باشه|می[\s\u200c]?باشد)(?![\p{L}\u200c])|\s*[،,]?\s+(?:که|توسط)\s+[^،,\n]{2,60}\s(?:" + Fills + "|" + Filled + @")|\s*(?:[-–—،,]|\s)\s*(?:توسط|مسئول\s*:)\s+[^،,\n()]{2,60}\s*$|\s*$))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex What();
 
     // What is told of a form after it is named, up to where its list ends.
-    [GeneratedRegex(@"^\s*[:：]\s*(?<f>[\s\S]+)$")] private static partial Regex AfterColon();
-    [GeneratedRegex(@"^\s*\((?<f>(?:[^()]|\([^()]*\)){2,600})\)\s*(?<t>[\s\S]*)$")] private static partial Regex InBrackets();
+    [GeneratedRegex(@"^\s*[:：]\s*(?<f>[\s\S]+)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex AfterColon();
+    [GeneratedRegex(@"^\s*\((?<f>(?:[^()]|\([^()]*\)){2,600})\)\s*(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InBrackets();
     /// <summary>«… پر کند؛ برآورد هزینه و مدت انجام کار در این فرم باشد».</summary>
-    [GeneratedRegex(@"^\s*(?:[؛،]\s*)?(?:و\s+)?(?<f>\S[^.؛\n]{2,600}?)\s+(?:(?:هم|باید|نیز)\s+)*(?:در|توی?|داخل)\s+(?:این|آن|همین|همان)\s+" + Form + @"\s+(?:(?:هم|باید|نیز)\s+)*" + Stands + @"(?<t>\s*)$")] private static partial Regex InThis();
+    [GeneratedRegex(@"^\s*(?:[؛،]\s*)?(?:و\s+)?(?<f>\S[^.؛\n]{2,600}?)\s+(?:(?:هم|باید|نیز)\s+)*(?:در|توی?|داخل)\s+(?:این|آن|همین|همان)\s+" + Form + @"\s+(?:(?:هم|باید|نیز)\s+)*" + Stands + @"(?<t>\s*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InThis();
     /// <summary>«فرم بازدید را کارشناس پر می‌کند؛ ارزش ملک و عکس‌ها».</summary>
-    [GeneratedRegex(@"^\s*؛\s*(?<f>\S[\s\S]{4,600})$")] private static partial Regex Beside();
-    [GeneratedRegex(@"^\s*(?:[،,]\s*)?" + Holds + @"\s*:?\s*" + Heads + @"?(?<f>\S[\s\S]{2,600}?)(?:\s+(?:است|هستند|هست|باشد|باشه|می[\s\u200c]?باشد|می[\s\u200c]?شود|بشود|می[\s\u200c]?شه))?(?<t>\s*(?:و\s+(?=[^،]{3,80}\s(?:می[\s\u200c]|تأیید|تایید))[\s\S]*)?)$")] private static partial Regex Containing();
-    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:(?:که|و)\s+)?(?:باید\s+)?(?:در\s+(?:آن|اون|این\s+فرم|آن\s+فرم)|توی?\s+(?:آن|اون|این\s+فرم)|توش|درش|داخلش|داخل\s+(?:آن|اون|این\s+فرم))\s*[،,]?\s*(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$")] private static partial Regex Inside();
+    [GeneratedRegex(@"^\s*؛\s*(?<f>\S[\s\S]{4,600})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Beside();
+    [GeneratedRegex(@"^\s*(?:[،,]\s*)?" + Holds + @"\s*:?\s*" + Heads + @"?(?<f>\S[\s\S]{2,600}?)(?:\s+(?:است|هستند|هست|باشد|باشه|می[\s\u200c]?باشد|می[\s\u200c]?شود|بشود|می[\s\u200c]?شه))?(?<t>\s*(?:و\s+(?=[^،]{3,80}\s(?:می[\s\u200c]|تأیید|تایید))[\s\S]*)?)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Containing();
+    // (the blanks after «توش» are taken once, Heads' with them, and f begins with what is not one: R7-COST-2)
+    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:(?:که|و)\s+)?(?:باید\s+)?(?:در\s+(?:آن|اون|این\s+فرم|آن\s+فرم)|توی?\s+(?:آن|اون|این\s+فرم)|توش|درش|داخلش|داخل\s+(?:آن|اون|این\s+فرم))(?>\s*(?:[،,]\s*)?)(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Inside();
     /// <summary>«… که فهرست حاضران و ساعت برگزاری در آن است».</summary>
-    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:که|و)\s+(?<f>\S[^.\n]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?(?:در|توی?|داخل)\s+(?:آن|اون)\s+(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$")] private static partial Regex Therein();
-    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:که\s+)?(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:دارن?د|داشته\s+باشن?د|داره|دارا\s+(?:است|باشد))(?<t>[\s\S]*)$")] private static partial Regex Having();
+    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:که|و)\s+(?<f>\S[^.\n]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?(?:در|توی?|داخل)\s+(?:آن|اون)\s+(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Therein();
+    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:که\s+)?(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:دارن?د|داشته\s+باشن?د|داره|دارا\s+(?:است|باشد))(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Having();
     /// <summary>«در این فرم | نام تجهیز، تعداد و فوریت باشد».</summary>
-    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)(?<!\s)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$")] private static partial Regex Standing();
-    [GeneratedRegex(@"^\s*(?:این|دارای\s+این)?\s*(?:فیلد|مورد|موارد|اطلاعات)(?:[\s\u200c]?ها)?(?:ی?\s+زیر)?\s*(?:(?:را|رو)\s+)?(?:دارد|داشته\s+باشد|داره|لازم\s+(?:دارد|است)|می[\s\u200c]?خواهد|باشد|باشه|هست|است|بیاید|وجود\s+(?:دارد|داشته\s+باشد)|(?:وارد|ثبت|پرسیده|نوشته|پر|تکمیل)\s+(?:می[\s\u200c]?شود|شود|بشود|می[\s\u200c]?شه|بشه))\s*[:：]\s*(?<f>[\s\S]+)$")] private static partial Regex These();
+    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)(?<!\s)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Standing();
+    [GeneratedRegex(@"^\s*(?:این|دارای\s+این)?\s*(?:فیلد|مورد|موارد|اطلاعات)(?:[\s\u200c]?ها)?(?:ی?\s+زیر)?\s*(?:(?:را|رو)\s+)?(?:دارد|داشته\s+باشد|داره|لازم\s+(?:دارد|است)|می[\s\u200c]?خواهد|باشد|باشه|هست|است|بیاید|وجود\s+(?:دارد|داشته\s+باشد)|(?:وارد|ثبت|پرسیده|نوشته|پر|تکمیل)\s+(?:می[\s\u200c]?شود|شود|بشود|می[\s\u200c]?شه|بشه))\s*[:：]\s*(?<f>[\s\S]+)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex These();
 
     /// <summary>«فیلدهای فرم ارزیابی: …»، «در فرم ارزیابی، … ثبت می‌شود»، «این فرم …»: what a form holds, said by itself.</summary>
-    [GeneratedRegex(@"^(?:و\s+)?(?:(?:فیلد|مورد|موارد|اطلاعات|مشخصات)(?:[\s\u200c]?های|ی)?\s+|(?:در|توی?|داخل)\s+)?(?:(?<this>(?:این|آن|همین|همان)\s+" + Form + @"|" + Form + @"(?=\s*$))|" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\n]+?)))\s*$")] private static partial Regex Subject();
+    [GeneratedRegex(@"^(?:و\s+)?(?:(?:فیلد|مورد|موارد|اطلاعات|مشخصات)(?:[\s\u200c]?های|ی)?\s+|(?:در|توی?|داخل)\s+)?(?:(?<this>(?:این|آن|همین|همان)\s+" + Form + @"|" + Form + @"(?=\s*$))|" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\n]+?)))\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Subject();
 
-    [GeneratedRegex(@"^(?:فرم[\s\u200c]?ها(?:ی?\s+(?:مورد\s+نیاز|لازم|این\s+فرایند|فرایند|ما|کار))?|فرم[\s\u200c]?های\s+[^:\n]{2,40})\s*(?:عبارتند\s+از|عبارت\s+است\s+از|این[\s\u200c]?ها\s+(?:است|هستند)|به\s+(?:این|شرح)\s+[^:\n]{2,12})?\s*[:：]\s*")] private static partial Regex Lists();
+    [GeneratedRegex(@"^(?:فرم[\s\u200c]?ها(?:ی?\s+(?:مورد\s+نیاز|لازم|این\s+فرایند|فرایند|ما|کار))?|فرم[\s\u200c]?های\s+[^:\n]{2,40})\s*(?:عبارتند\s+از|عبارت\s+است\s+از|این[\s\u200c]?ها\s+(?:است|هستند)|به\s+(?:این|شرح)\s+[^:\n]{2,12})?\s*[:：]\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Lists();
     /// <summary>One form of a list of them.</summary>
-    [GeneratedRegex(@"(?:^|(?<=[\s؛;،,.)]))(?:[-–•*]\s*|\(?[0-9۰-۹]{1,2}\s*[-–.)]\s*)?" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛;:()«»][^.،,؛;:()«»\n]{1,60}?))\s*(?:\((?<f>(?:[^()]|\([^()]*\)){2,600})\)|[:：]\s*(?<f>[^\n؛;]{2,600}?)(?=\s*(?:\n|؛|;|$|[0-9۰-۹]{1,2}\s*[-–)])))\s*[.؛;،,]?")] private static partial Regex Item();
+    [GeneratedRegex(@"(?:^|(?<=[\s؛;،,.)]))(?:[-–•*]\s*|\(?[0-9۰-۹]{1,2}\s*[-–.)]\s*)?" + Form + @"[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛;:()«»][^.،,؛;:()«»\n]{1,60}?))\s*(?:\((?<f>(?:[^()]|\([^()]*\)){2,600})\)|[:：]\s*(?<f>[^\n؛;]{2,600}?)(?=\s*(?:\n|؛|;|$|[0-9۰-۹]{1,2}\s*[-–)])))\s*[.؛;،,]?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Item();
     /// <summary>«دو فرم لازم است»، «این فرایند دو فرم دارد»: how many, before each of them.</summary>
-    [GeneratedRegex(@"^(?:[^.\n]{0,80}?\s)?(?:یک|دو|سه|چهار|پنج|شش|چند|[0-9۰-۹]{1,2})[\s\u200c]*(?:تا\s+|عدد\s+)?" + Form + @"[\s\u200c]*(?:داریم|دارد|دارند|داره|لازم\s+(?:است|داریم|دارد|داره|دارم)|نیاز\s+(?:است|داریم|دارد|دارم)|می[\s\u200c]?خواهیم|می[\s\u200c]?خواهم|می[\s\u200c]?خوام|می[\s\u200c]?خوایم|هست|وجود\s+دارد|باید\s+پر\s+شود)\s*(?:[:：]\s*(?:(?:[-–،,و]\s*)?" + Form + @"[\u200c ]*(?:«[^«»\n]{1,60}»|[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?)\s*(?=[،,]|\sو\s|$)[،,]?\s*){0,8})?$")] private static partial Regex HowMany();
+    [GeneratedRegex(@"^(?:[^.\n]{0,80}?\s)?(?:یک|دو|سه|چهار|پنج|شش|چند|[0-9۰-۹]{1,2})[\s\u200c]*(?:تا\s+|عدد\s+)?" + Form + @"[\s\u200c]*(?:داریم|دارد|دارند|داره|لازم\s+(?:است|داریم|دارد|داره|دارم)|نیاز\s+(?:است|داریم|دارد|دارم)|می[\s\u200c]?خواهیم|می[\s\u200c]?خواهم|می[\s\u200c]?خوام|می[\s\u200c]?خوایم|هست|وجود\s+دارد|باید\s+پر\s+شود)\s*(?:[:：]\s*(?:(?:[-–،,و]\s*)?" + Form + @"[\u200c ]*(?:«[^«»\n]{1,60}»|[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?)\s*(?=[،,]|\sو\s|$)[،,]?\s*){0,8})?$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex HowMany();
     /// <summary>What else than its name may be said of a form.</summary>
-    [GeneratedRegex(@"^(?:جداگانه|جدا|مجزا|مستقل|دیگر|دیگری|شروع|اول|دوم|سوم|خود|مربوطه|مربوط|زیر|بالا|فوق|مذکور|مورد\s+نظر|الکترونیکی?|کاغذی|خالی|ها|های|هایی|ی|یک|این|آن|همان|همین|آنلاین)(?:[\s\u200c]|$)")] private static partial Regex NoName();
-    [GeneratedRegex(@"^" + Heads)] private static partial Regex Head();
+    [GeneratedRegex(@"^(?:جداگانه|جدا|مجزا|مستقل|دیگر|دیگری|شروع|اول|دوم|سوم|خود|مربوطه|مربوط|زیر|بالا|فوق|مذکور|مورد\s+نظر|الکترونیکی?|کاغذی|خالی|ها|های|هایی|ی|یک|این|آن|همان|همین|آنلاین)(?:[\s\u200c]|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex NoName();
+    [GeneratedRegex(@"^" + Heads, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Head();
 
     /// <summary>How far into a sentence the name of a form may end.</summary>
     private const int LongestName = 110;
@@ -107,11 +108,11 @@ internal static partial class FormsText
     }
 
     /// <summary>«برای هر مرحله فرم جدا می‌خواهم»: whatever a step enters is a form of its own.</summary>
-    [GeneratedRegex(@"^(?:و\s+)?(?:(?:برای|در)\s+)?هر\s+(?:مرحله|گام|قسمت|نفر|کس)(?:[\u200c ]?ای)?\s+(?:باید\s+)?(?:یک\s+)?" + Form + @"\s+(?:جدا|جداگانه|مجزا|مستقل|(?:مخصوص\s+)?(?:به\s+)?خود(?:ش)?)(?:[\u200c ]?ا?ی)?\s*(?:(?:را|رو)\s+)?(?:می[\s\u200c]?خوا\p{L}+|دارد|دارند|داشته\s+باشد|داریم|لازم\s+(?:است|داریم|دارد)|باشد|باشه|است|بساز\p{L}*|طراحی\s+\p{L}+)\s*$")] private static partial Regex EachApart();
+    [GeneratedRegex(@"^(?:و\s+)?(?:(?:برای|در)\s+)?هر\s+(?:مرحله|گام|قسمت|نفر|کس)(?:[\u200c ]?ای)?\s+(?:باید\s+)?(?:یک\s+)?" + Form + @"\s+(?:جدا|جداگانه|مجزا|مستقل|(?:مخصوص\s+)?(?:به\s+)?خود(?:ش)?)(?:[\u200c ]?ا?ی)?\s*(?:(?:را|رو)\s+)?(?:می[\s\u200c]?خوا\p{L}+|دارد|دارند|داشته\s+باشد|داریم|لازم\s+(?:است|داریم|دارد)|باشد|باشه|است|بساز\p{L}*|طراحی\s+\p{L}+)\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex EachApart();
     /// <summary>«کارمند در فرم اول عنوان طرح را می‌نویسد»: a form that is only counted.</summary>
-    [GeneratedRegex(@"(?<=\s)(?:در|توی?|داخل)\s+" + Form + @"\s+" + OrdinalWord + @"(?![\p{L}\u200c])\s*[،,]?\s+(?=[^.\n]{2,300}\s(?:را|رو)\s)")] private static partial Regex InCounted();
+    [GeneratedRegex(@"(?<=\s)(?:در|توی?|داخل)\s+" + Form + @"\s+" + OrdinalWord + @"(?![\p{L}\u200c])\s*[،,]?\s+(?=[^.\n]{2,300}\s(?:را|رو)\s)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InCounted();
     /// <summary>«شروع کار با کارمند است که فرم ترک کار را پر می‌کند»: wherever that is said, it is what comes first.</summary>
-    [GeneratedRegex(@"^(?:شروع|آغاز)\s+(?:(?:این\s+)?(?:کار|فرایند|فرآیند|درخواست|پرونده|روال|گردش\s+کار|آن)\s+)?(?:هم\s+)?(?:با|توسط)\s+(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{1,60}?)\s+(?:است|هست|می[\s\u200c]?باشد)\s*(?:(?:که|و|؛|،)\s*)?(?<r>[\s\S]*)$")] private static partial Regex Begins();
+    [GeneratedRegex(@"^(?:شروع|آغاز)\s+(?:(?:این\s+)?(?:کار|فرایند|فرآیند|درخواست|پرونده|روال|گردش\s+کار|آن)\s+)?(?:هم\s+)?(?:با|توسط)\s+(?<p>[^\s.،,؛:()«»][^.،,؛:()«»\n]{1,60}?)\s+(?:است|هست|می[\s\u200c]?باشد)\s*(?:(?:که|و|؛|،)\s*)?(?<r>[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Begins();
 
     /// <summary>The text with every form told where it is filled in; null when it tells of none that way.</summary>
     /// <param name="each">Whether every step is to have a form of its own.</param>
@@ -162,10 +163,10 @@ internal static partial class FormsText
         return said == text ? null : said;
     }
 
-    [GeneratedRegex(@"^(?:و|،|,)\s*")] private static partial Regex Joins();
+    [GeneratedRegex(@"^(?:و|،|,)\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Joins();
 
     /// <summary>«این فرم را کارمند پر می‌کند»، «این فرم توسط کارگزینی تکمیل می‌شود»، «پرکننده: رئیس شعبه»: whose the form is that was told of right before.</summary>
-    [GeneratedRegex(@"^\s*(?:و\s+)?(?:(?:این|آن|همین)\s+" + Form + @"\s+(?:را\s+(?:هم\s+)?(?<p>[^.\n،:]{2,60}?)\s+(?:باید\s+)?" + Fills + @"|(?:هم\s+)?(?:توسط|به\s+وسیلهٔ?)\s+(?<p>[^.\n،:]{2,60}?)\s+" + Filled + @"|(?:مال|متعلق\s+به|مربوط\s+به|برای|با)\s+(?<p>[^.\n،:]{2,60}?)\s+(?:است|هست|می[\s\u200c]?باشد))|(?:پر[\s\u200c]?کننده|تکمیل[\s\u200c]?کننده)\s*[:：]\s*(?<p>[^.\n،:]{2,60}?))\s*$")] private static partial Regex Whom();
+    [GeneratedRegex(@"^\s*(?:و\s+)?(?:(?:این|آن|همین)\s+" + Form + @"\s+(?:را\s+(?:هم\s+)?(?<p>[^.\n،:]{2,60}?)\s+(?:باید\s+)?" + Fills + @"|(?:هم\s+)?(?:توسط|به\s+وسیلهٔ?)\s+(?<p>[^.\n،:]{2,60}?)\s+" + Filled + @"|(?:مال|متعلق\s+به|مربوط\s+به|برای|با)\s+(?<p>[^.\n،:]{2,60}?)\s+(?:است|هست|می[\s\u200c]?باشد))|(?:پر[\s\u200c]?کننده|تکمیل[\s\u200c]?کننده)\s*[:：]\s*(?<p>[^.\n،:]{2,60}?))\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Whom();
 
     /// <summary>What a form holds told first, and then who fills it in: one sentence of both.</summary>
     private static void ByWhom(List<Piece> pieces, IReadOnlyList<(string Kind, string Name)> names)
@@ -180,13 +181,13 @@ internal static partial class FormsText
         }
     }
 
-    [GeneratedRegex(@"^(?:(?:و|سپس|بعد|بعدش|بعداً|ابتدا|اول|در\s+(?:نهایت|پایان|آخر|ادامه)|آخر(?:ش|\s+کار)?|هم)[\s،,]+)+")] private static partial Regex Leads();
+    [GeneratedRegex(@"^(?:(?:و|سپس|بعد|بعدش|بعداً|ابتدا|اول|در\s+(?:نهایت|پایان|آخر|ادامه)|آخر(?:ش|\s+کار)?|هم)[\s،,]+)+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Leads();
 
     /// <summary>Between two things done, where a form is filled in and another is told of after it.</summary>
-    [GeneratedRegex(@"(?<=" + Form + @"[^.،,\n]{2,60}\s(?:را|رو)\s[^،,\n]{0,40}?" + Fills + @")(?:\s*[،,؛]\s*(?:و\s+)?(?:سپس\s+|بعد\s+)?|\s+و\s+(?:سپس\s+|بعد\s+)?)(?=[^.\n]{2,80}\s(?:می[\s\u200c]?|تأیید|تایید|را(?:\s|$)))")] private static partial Regex Next();
-    [GeneratedRegex(@"(?<=^|[\s:：])\(?(?<n>[0-9۰-۹]{1,2})\s*[)\-–]\s*(?=\p{L})")] private static partial Regex Counted();
-    [GeneratedRegex(@"^\S[^.،,\n]{1,60}?\s" + Form + @"\s[^.،,\n]{1,60}?\sرا\s*$")] private static partial Regex Silent();
-    [GeneratedRegex(Fills)] private static partial Regex Verb();
+    [GeneratedRegex(@"(?<=" + Form + @"[^.،,\n]{2,60}\s(?:را|رو)\s[^،,\n]{0,40}?" + Fills + @")(?:\s*[،,؛]\s*(?:و\s+)?(?:سپس\s+|بعد\s+)?|\s+و\s+(?:سپس\s+|بعد\s+)?)(?=[^.\n]{2,80}\s(?:می[\s\u200c]?|تأیید|تایید|را(?:\s|$)))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Next();
+    [GeneratedRegex(@"(?<=^|[\s:：])\(?(?<n>[0-9۰-۹]{1,2})\s*[)\-–]\s*(?=\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Counted();
+    [GeneratedRegex(@"^\S[^.،,\n]{1,60}?\s" + Form + @"\s[^.،,\n]{1,60}?\sرا\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Silent();
+    [GeneratedRegex(Fills, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Verb();
 
     /// <summary>The sentences and lines, each with what ends it.</summary>
     private static List<Piece> Pieces(string text)
@@ -256,7 +257,7 @@ internal static partial class FormsText
         return pieces;
     }
 
-    [GeneratedRegex(@"(?<=(?<![\p{L}\u200c])(?:توش|درش|داخلش|توی?\s+(?:اون|این\s+فرم|فرم))\s[^.\n]{3,600}?[\s\u200c])(?<w>\p{L}{2,})ه(?=\s*(?:$|[،,]\s*که\s|\sو\s[^.\n]{3,80}\s(?:می[\s\u200c]?|باید)))")] private static partial Regex Being();
+    [GeneratedRegex(@"(?<=(?<![\p{L}\u200c])(?:توش|درش|داخلش|توی?\s+(?:اون|این\s+فرم|فرم))\s[^.\n]{3,600}?[\s\u200c])(?<w>\p{L}{2,})ه(?=\s*(?:$|[،,]\s*که\s|\sو\s[^.\n]{3,80}\s(?:می[\s\u200c]?|باید)))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Being();
 
     /// <summary>«توش اسم تجهیز، تعداد و دلیل نیازه»: «… نیاز هست», where the word is one with «ه» alone.</summary>
     private static string Short(string said) => Being().Replace(said, m => ComposerText.Norm(m.Groups["w"].Value) is var bare && Known(bare) && !Known(bare + "ه") ? m.Groups["w"].Value + " هست" : m.Value);
@@ -395,21 +396,21 @@ internal static partial class FormsText
         }
     }
 
-    [GeneratedRegex(Form + @"[\u200c ]*" + OrdinalWord + @"\s*[:،,]?\s*$")] private static partial Regex Counting0();
+    [GeneratedRegex(Form + @"[\u200c ]*" + OrdinalWord + @"\s*[:،,]?\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Counting0();
 
     /// <summary>«… و شماره قرارداد و فایل قرارداد دارد».</summary>
-    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:(?:و|که)\s+)?" + Heads + @"?(?<f>[^\s:،؛(][^:؛\n]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:دارد|داشته\s+باشد|داره|دارا\s+است)(?![\p{L}\u200c])")] private static partial Regex Kept();
+    [GeneratedRegex(@"^\s*(?:[،؛,]\s*)?(?:(?:و|که)\s+)?" + Heads + @"?(?<f>[^\s:،؛(][^:؛\n]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:دارد|داشته\s+باشد|داره|دارا\s+است)(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Kept();
 
-    [GeneratedRegex(@"^(?:مرحله|مرحلهٔ|گام|قدم)[^:]*$")] private static partial Regex Stage();
-    [GeneratedRegex(@"^(?:و|،|؛)\s+\S")] private static partial Regex Goes();
+    [GeneratedRegex(@"^(?:مرحله|مرحلهٔ|گام|قدم)[^:]*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Stage();
+    [GeneratedRegex(@"^(?:و|،|؛)\s+\S", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Goes();
 
-    [GeneratedRegex(@"^(?:مرحله|مرحلهٔ|گام|قدم)[\s\u200c]*(?:ی[\s\u200c])?(?<n>" + OrdinalWord + @")$")] private static partial Regex StageNo();
-    [GeneratedRegex(@"^(?:مرحله|مرحلهٔ|گام|قدم|بخش|کار)\s+")] private static partial Regex StageOf();
-    [GeneratedRegex(@"^\s*(?:(?:مرحله|مرحلهٔ|گام|قدم)[\s\u200c]*(?<n>" + OrdinalWord + @")(?![\p{L}\u200c])\s*[:،,\-–]?|\(?(?<n>[0-9۰-۹]{1,2})\s*[-–.)])\s*")] private static partial Regex Numbered();
+    [GeneratedRegex(@"^(?:مرحله|مرحلهٔ|گام|قدم)[\s\u200c]*(?:ی[\s\u200c])?(?<n>" + OrdinalWord + @")$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex StageNo();
+    [GeneratedRegex(@"^(?:مرحله|مرحلهٔ|گام|قدم|بخش|کار)\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex StageOf();
+    [GeneratedRegex(@"^\s*(?:(?:مرحله|مرحلهٔ|گام|قدم)[\s\u200c]*(?<n>" + OrdinalWord + @")(?![\p{L}\u200c])\s*[:،,\-–]?|\(?(?<n>[0-9۰-۹]{1,2})\s*[-–.)])\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Numbered();
     /// <summary>«کارشناس بررسی می‌کند (فرم: نتیجه، مبلغ)».</summary>
-    [GeneratedRegex(@"\s*\(\s*(?:" + Form + @"(?:[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?)))?|فیلدها|فیلدهای\s+فرم)\s*(?:[:：]\s*(?<f>(?:[^()]|\([^()]*\)){2,600}))?\)\s*$")] private static partial Regex Bracketed();
+    [GeneratedRegex(@"\s*\(\s*(?:" + Form + @"(?:[\u200c ]*(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,60}?)))?|فیلدها|فیلدهای\s+فرم)\s*(?:[:：]\s*(?<f>(?:[^()]|\([^()]*\)){2,600}))?\)\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Bracketed();
     /// <summary>«ثبت شکایت توسط اپراتور، فرم: نام مشتری، شرح»، «… تأیید می‌کند - فرم نظر: …».</summary>
-    [GeneratedRegex(@"\s*(?:[،,؛]|\s[-–—])\s*(?:با\s+)?(?:" + Form + @"(?:[\u200c ]+(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,40}?)))?|فیلدها|فیلدهای\s+فرم)\s*[:：]\s*(?<f>\S[^\n]{2,600})$")] private static partial Regex Trailing();
+    [GeneratedRegex(@"\s*(?:[،,؛]|\s[-–—])\s*(?:با\s+)?(?:" + Form + @"(?:[\u200c ]+(?:«\s*(?<q>[^«»\n]{2,60})\s*»|(?<n>[^\s.،,؛:()«»][^.،,؛:()«»\n]{0,40}?)))?|فیلدها|فیلدهای\s+فرم)\s*[:：]\s*(?<f>\S[^\n]{2,600})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Trailing();
 
     private static readonly string[] Counting = ["", "اول", "دوم", "سوم", "چهارم", "پنجم", "ششم", "هفتم", "هشتم", "نهم", "دهم"];
     private static readonly string[] Cardinal = ["", "یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه", "ده"];
@@ -488,8 +489,8 @@ internal static partial class FormsText
     private static bool Ends(string said) => ComposerText.Words(said) is [.., var last] && Lexicon.Read(last) is var w && (Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.JoinedVerb(w));
 
     /// <summary>«بین فرم دوم و سوم مدیر مالی تأیید کند»، «بعد از فرم بررسی فنی، مدیر مالی …»، «قبل از فرم خرید …»: where among the forms that is.</summary>
-    [GeneratedRegex(@"^(?:و\s+)?(?:(?<p>بین|میان|مابین)|(?<a>بعد|پس)\s+از|(?<b>قبل|پیش)\s+از)\s+(?:پر\s+(?:شدن|کردن)\s+|تکمیل\s+|ثبت\s+)?" + Form + @"(?:[\s\u200c]*های)?[\u200c ]*(?<r>\S[\s\S]*)$")] private static partial Regex Beside0();
-    [GeneratedRegex(@"^(?<n>" + OrdinalWord + @")(?![\p{L}\u200c])\s*")] private static partial Regex Nth();
+    [GeneratedRegex(@"^(?:و\s+)?(?:(?<p>بین|میان|مابین)|(?<a>بعد|پس)\s+از|(?<b>قبل|پیش)\s+از)\s+(?:پر\s+(?:شدن|کردن)\s+|تکمیل\s+|ثبت\s+)?" + Form + @"(?:[\s\u200c]*های)?[\u200c ]*(?<r>\S[\s\S]*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Beside0();
+    [GeneratedRegex(@"^(?<n>" + OrdinalWord + @")(?![\p{L}\u200c])\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Nth();
 
     /// <summary>What is said to happen between two forms, or before or after one of them, put there.</summary>
     private static void Placed(List<Piece> pieces, List<Piece> uses, IReadOnlyList<(string Kind, string Name)> names)
@@ -532,7 +533,7 @@ internal static partial class FormsText
         }
     }
 
-    [GeneratedRegex(@"^" + Form + @"\s+")] private static partial Regex FormWord();
+    [GeneratedRegex(@"^" + Form + @"\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex FormWord();
 
     /// <summary>Whoever a sentence or an item of a list says does it; null for nobody.</summary>
     private static string? Doer(string said, IReadOnlyList<(string Kind, string Name)> names)
@@ -610,8 +611,8 @@ internal static partial class FormsText
         }
     }
 
-    [GeneratedRegex(@"^(?:و\s+)?(?:در|توی?|داخل)\s")] private static partial Regex Within();
-    [GeneratedRegex(@"^(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}\s*[.)\-–])\s*")] private static partial Regex Mark();
+    [GeneratedRegex(@"^(?:و\s+)?(?:در|توی?|داخل)\s", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Within();
+    [GeneratedRegex(@"^(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}\s*[.)\-–])\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Mark();
 
     private static void Put(Piece use, string holds)
     {
@@ -677,11 +678,11 @@ internal static partial class FormsText
         return items.Count > 1 || one || items.Count == 1 && (Lexicon.IsData([.. ComposerText.Words(Brackets().Replace(items[0], " ")).Select(Lexicon.Read)]) || LabelTypes.Of(Brackets().Replace(items[0], " ").Trim()) is not null) ? s : null;
     }
 
-    [GeneratedRegex(@"(?<=^|[،,]\s*|\sو\s)(?:فقط|تنها|صرفاً?)\s+")] private static partial Regex Only();
-    [GeneratedRegex(@"\([^()]*\)")] private static partial Regex Brackets();
-    [GeneratedRegex(@"^[^\n]{3,70}\s+یا\s+(?:نه|خیر)$")] private static partial Regex OrNot();
-    [GeneratedRegex(@"(?<=^|[،,]\s*|\sو\s)(?:موافق(?:ت|م)?|تأیید|تایید|قبول|بله)\s*/\s*(?:مخالف(?:ت|م)?|رد|عدم\s+(?:تأیید|تایید)|خیر|نه)(?:\s*/\s*[\p{L}\u200c]+)?(?=\s*(?:[،,]|$|\sو\s))")] private static partial Regex EitherOr();
-    [GeneratedRegex(@"(?<=^|[،,]\s*|\sو\s)(?<l>[^\s،,:()/][^،,:()/]{1,40}?)\s*(?::\s*|\s(?=\S+/))(?<o>[^\s،,:()/][^،,:()/]{0,30}(?:\s*/\s*[^\s،,:()/][^،,:()/]{0,30}){1,8})(?=\s*(?:[،,]|$|\sو\s))")] private static partial Regex Slashed();
+    [GeneratedRegex(@"(?<=^|[،,]\s*|\sو\s)(?:فقط|تنها|صرفاً?)\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Only();
+    [GeneratedRegex(@"\([^()]*\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Brackets();
+    [GeneratedRegex(@"^[^\n]{3,70}\s+یا\s+(?:نه|خیر)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex OrNot();
+    [GeneratedRegex(@"(?<=^|[،,]\s*|\sو\s)(?:موافق(?:ت|م)?|تأیید|تایید|قبول|بله)\s*/\s*(?:مخالف(?:ت|م)?|رد|عدم\s+(?:تأیید|تایید)|خیر|نه)(?:\s*/\s*[\p{L}\u200c]+)?(?=\s*(?:[،,]|$|\sو\s))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex EitherOr();
+    [GeneratedRegex(@"(?<=^|[،,]\s*|\sو\s)(?<l>[^\s،,:()/][^،,:()/]{1,40}?)\s*(?::\s*|\s(?=\S+/))(?<o>[^\s،,:()/][^،,:()/]{0,30}(?:\s*/\s*[^\s،,:()/][^،,:()/]{0,30}){1,8})(?=\s*(?:[،,]|$|\sو\s))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Slashed();
 
     /// <summary>The parts of a list between its commas and «و», none of them inside brackets.</summary>
     private static List<string> Items(string list)

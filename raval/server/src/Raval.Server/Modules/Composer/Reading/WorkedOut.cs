@@ -29,9 +29,9 @@ internal static partial class WorkedOut
     /// <summary>The most words of a sentence that says how a number is worked out.</summary>
     private const int Longest = 34;
 
-    [GeneratedRegex(@"[\p{L}\p{M}\p{N}٫٬]+|[=×*÷/+−–\-%٪،,()«»:]")] private static partial Regex Pieces();
-    [GeneratedRegex(@"[^.؛;\n!؟?]+(?:(?<=[0-9۰-۹])\.(?=[0-9۰-۹])[^.؛;\n!؟?]+)*")] private static partial Regex Sentences();
-    [GeneratedRegex(@"\s*\((?<x>[^()\n]{2,90})\)")] private static partial Regex Brackets();
+    [GeneratedRegex(@"[\p{L}\p{M}\p{N}٫٬]+|[=×*÷/+−–\-%٪،,()«»:]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Pieces();
+    [GeneratedRegex(@"[^.؛;\n!؟?]+(?:(?<=[0-9۰-۹])\.(?=[0-9۰-۹])[^.؛;\n!؟?]+)*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Sentences();
+    [GeneratedRegex(@"\s*\((?<x>[^()\n]{2,90})\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Brackets();
 
     private static readonly HashSet<string> Itself = Lexicon.Set("خودکار اتوماتیک سیستمی خودبخود محاسباتی محاسبهای"), System = Lexicon.Set("سیستم سامانه نرمافزار برنامه");
     /// <summary>Verbs and what stands before them: nothing of these is information.</summary>
@@ -88,7 +88,7 @@ internal static partial class WorkedOut
         return (Empties().Replace(text, m => m.Value.Contains('\n') ? "\n" : ""), found);
     }
 
-    [GeneratedRegex(@"(?<=[.؛;\n]|^)[ \t]*[.؛;]")] private static partial Regex Empties();
+    [GeneratedRegex(@"(?<=[.؛;\n]|^)[ \t]*[.؛;]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Empties();
 
     private static bool Speaks(string text) => ComposerText.Norm(text) is var n && (text.AsSpan().IndexOfAny("=×÷*") >= 0 || Hints.Any(h => n.Contains(h, StringComparison.Ordinal)));
     private static readonly string[] Hints = ["محاسب", "حساب", "خودکار", "اتوماتیک", "ضرب", "جمع", "مجموع", "تفاضل", "اختلاف", "تفاوت", "منهای", "تقسیم", "میانگین", "معدل", "درصد", "سیستمی", "به دست", "بدست"];

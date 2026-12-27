@@ -16,20 +16,20 @@ internal static partial class CasesText
     private const string If = @"(?:اگر|اگه|چنانچه|در\s+صورتی[\s\u200c]?که)";
     private const string Been = @"(?:بوده\s+باش(?:د|ه)|باشد|باشه|باشند|بود|است|هست)";
 
-    [GeneratedRegex(@"[^.؟?!\n؛;]+")] private static partial Regex Sentence();
-    [GeneratedRegex(@"(?:(?<=^\s{0,3}(?:(?:و|ولی|اما|حالا)\s{1,3})?)|[،,]\s{0,3}(?:و\s{1,3})?|\sو\s{1,3}|(?<=\s))(?=" + If + @"\s)")] private static partial Regex Before();
+    [GeneratedRegex(@"[^.؟?!\n؛;]+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Sentence();
+    [GeneratedRegex(@"(?:(?<=^\s{0,3}(?:(?:و|ولی|اما|حالا)\s{1,3})?)|[،,]\s{0,3}(?:و\s{1,3})?|\sو\s{1,3}|(?<=\s))(?=" + If + @"\s)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Before();
     /// <summary>One case: how it is, and what is done then.</summary>
-    [GeneratedRegex(@"^" + If + @"\s+(?<c>[^،,:()]{2,60}?\s(?:(?:نمی|می)[\s\u200c]?(?:شد|شود|کرد|کند|آمد|آید|خورد)|" + Been + @"|نبود|نباشد|نباشه|شد|نشد|کرد|نکرد|داشت|نداشت|داشته\s+باش(?:د|ه)|نداشته\s+باش(?:د|ه)|افتاد|نیفتاد|خورد|شکست|سوخت|ماند|نماند|آمد|نیامد|ریخت))\s*[،,]?\s+(?<a>\S.{3,220}?)\s*$")] private static partial Regex Case();
+    [GeneratedRegex(@"^" + If + @"\s+(?<c>[^،,:()]{2,60}?\s(?:(?:نمی|می)[\s\u200c]?(?:شد|شود|کرد|کند|آمد|آید|خورد)|" + Been + @"|نبود|نباشد|نباشه|شد|نشد|کرد|نکرد|داشت|نداشت|داشته\s+باش(?:د|ه)|نداشته\s+باش(?:د|ه)|افتاد|نیفتاد|خورد|شکست|سوخت|ماند|نماند|آمد|نیامد|ریخت))\s*[،,]?\s+(?<a>\S.{3,220}?)\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Case();
     /// <summary>Said of an amount, of an approval, of a length of time or of something the text has a name for.</summary>
-    [GeneratedRegex(@"[0-9۰-۹]|" + Begin + @"(?:بیشتر|کمتر|بالای|بالاتر|زیر|پایین|حداقل|حداکثر|بیش|از|تا|نوع|اولویت|وضعیت|سطح|درجه|مبلغ|نتیجه|نظر|رأی|رای|تأیید|تایید|تصویب|موافقت|موافق|مخالفت|مخالف|رد|قبول|کامل|ناقص|درست|صحیح|معتبر|موجود|آزاد|مثبت|منفی|سالم|معیوب|لازم|نیاز|متقاضی(?!\s+[\p{L}\u200c]+\s+(?:باش|بود))|مشتری(?!\s+[\p{L}\u200c]+\s+(?:باش|بود))(?!\s+(?:هم\s+)?(?:گیر|جا))|کارمند|مدیر|رئیس|کارشناس|مدارک|مهلت|موعد|پاسخ|جواب|کسی|یکی|هر|هیچ)" + End)] private static partial Regex Other();
+    [GeneratedRegex(@"[0-9۰-۹]|" + Begin + @"(?:بیشتر|کمتر|بالای|بالاتر|زیر|پایین|حداقل|حداکثر|بیش|از|تا|نوع|اولویت|وضعیت|سطح|درجه|مبلغ|نتیجه|نظر|رأی|رای|تأیید|تایید|تصویب|موافقت|موافق|مخالفت|مخالف|رد|قبول|کامل|ناقص|درست|صحیح|معتبر|موجود|آزاد|مثبت|منفی|سالم|معیوب|لازم|نیاز|متقاضی(?!\s+[\p{L}\u200c]+\s+(?:باش|بود))|مشتری(?!\s+[\p{L}\u200c]+\s+(?:باش|بود))(?!\s+(?:هم\s+)?(?:گیر|جا))|کارمند|مدیر|رئیس|کارشناس|مدارک|مهلت|موعد|پاسخ|جواب|کسی|یکی|هر|هیچ)" + End, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Other();
     /// <summary>Something is wrong.</summary>
-    [GeneratedRegex(Begin + @"(?<w>خرابی|مشکل|ایراد|نقص|حادثه|شکایت|خطا|عیب|اختلال|اشکال|قطعی|آسیب)(?:ات|ها|\s?ی?)?" + End)] private static partial Regex Trouble();
-    [GeneratedRegex(Begin + @"(?:خراب|قطع|گیر|تمام|تموم|کنده|شکسته|سوخته|نشتی|آسیب|روشن|باز|کار|وصل|هنگ|کند|قفل|گم|پاره)" + End)] private static partial Regex Wrong();
-    [GeneratedRegex(Begin + @"(?:تأیید|تایید|تصویب|موافقت|امضا|رد)" + End)] private static partial Regex Decides();
+    [GeneratedRegex(Begin + @"(?<w>خرابی|مشکل|ایراد|نقص|حادثه|شکایت|خطا|عیب|اختلال|اشکال|قطعی|آسیب)(?:ات|ها|\s?ی?)?" + End, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Trouble();
+    [GeneratedRegex(Begin + @"(?:خراب|قطع|گیر|تمام|تموم|کنده|شکسته|سوخته|نشتی|آسیب|روشن|باز|کار|وصل|هنگ|کند|قفل|گم|پاره)" + End, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Wrong();
+    [GeneratedRegex(Begin + @"(?:تأیید|تایید|تصویب|موافقت|امضا|رد)" + End, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Decides();
     /// <summary>Whoever says it looked at it.</summary>
-    [GeneratedRegex(Begin + @"(?:بررسی|کنترل|بازدید|عیب[\s\u200c]?یابی|ارزیابی|چک|نگاه|معاینه|تست|آزمایش|رسیدگی)\s+(?:می[\s\u200c]?|ب)?کن(?:د|ند|ه|ن)\s*$|" + Begin + @"(?:می[\s\u200c]?بین(?:د|ند|ه)|سر\s+می[\s\u200c]?زن(?:د|ه))\s*$")] private static partial Regex Looks();
-    [GeneratedRegex(@"^(?:هم\s+)?(?:کار|مال|وظیفه(?:ٔ|ی|\u200cی)?|(?:به|بر)\s+عهده(?:ٔ|ی|\u200cی)?|با)\s+(?<w>[^،,]{3,50}?)(?:\s+(?:است|هست)|[\u200c]?ه)$")] private static partial Regex Theirs();
-    [GeneratedRegex(@"^(?<w>[^،,]{3,50}?)\s+(?:باید\s+)?(?:بیاید|بیاد|بیایند|بیان|می[\s\u200c]?آید|میاد)$")] private static partial Regex Comes();
+    [GeneratedRegex(Begin + @"(?:بررسی|کنترل|بازدید|عیب[\s\u200c]?یابی|ارزیابی|چک|نگاه|معاینه|تست|آزمایش|رسیدگی)\s+(?:می[\s\u200c]?|ب)?کن(?:د|ند|ه|ن)\s*$|" + Begin + @"(?:می[\s\u200c]?بین(?:د|ند|ه)|سر\s+می[\s\u200c]?زن(?:د|ه))\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Looks();
+    [GeneratedRegex(@"^(?:هم\s+)?(?:کار|مال|وظیفه(?:ٔ|ی|\u200cی)?|(?:به|بر)\s+عهده(?:ٔ|ی|\u200cی)?|با)\s+(?<w>[^،,]{3,50}?)(?:\s+(?:است|هست)|[\u200c]?ه)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Theirs();
+    [GeneratedRegex(@"^(?<w>[^،,]{3,50}?)\s+(?:باید\s+)?(?:بیاید|بیاد|بیایند|بیان|می[\s\u200c]?آید|میاد)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Comes();
 
     /// <summary>What is of one kind or another from the beginning.</summary>
     private static readonly HashSet<string> Kinds = Lexicon.Set("درخواست تقاضا سفر مأموریت مرخصی خرید سفارش قرارداد پروژه نامه پرونده کالا خدمت وام تسهیلات ضمانت‌نامه حساب مشتری متقاضی مراجع حواله انتقال پرداخت سند قطعه تجهیزات آموزش دوره بازدید جلسه رویداد گزارش");
@@ -39,11 +39,11 @@ internal static partial class CasesText
     private const string Num = @"(?:[0-9۰-۹]+(?:[.,٫٬/][0-9۰-۹]+)*|(?:یک|یه|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|بیست|سی|چهل|پنجاه|شصت|هفتاد|هشتاد|نود|صد|دویست|سیصد|چهارصد|پانصد|ششصد|هفتصد|هشتصد|نهصد)(?:\s+و\s+(?:یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|نیم|ده|بیست|سی|چهل|پنجاه|شصت|هفتاد|هشتاد|نود))?)(?:\s+(?:هزار|میلیون|میلیارد))?(?:\s+(?:تومان|تومن|ریال))?(?![\p{L}\u200c])(?!\s+(?:و\s+\p{L}+\s+)?(?:روز|ساعت|هفته|ماه|سال|دقیقه|نفر|درصد|بار|قسط|برگ|عدد|مرحله)(?!\p{L}))";
     private const string Range = @"(?:(?:تا|زیر|کمتر\s+از|حداکثر)\s+(?:سقف\s+)?" + Num + @"|از\s+" + Num + @"\s+تا\s+" + Num + @"|بین\s+" + Num + @"\s+(?:و|تا)\s+" + Num + @"|(?:بیشتر|بالاتر|بیش)\s+از\s+(?:" + Num + @"|(?:آن|اون|این)(?!\p{L}))|بالای\s+" + Num + @"|(?:بیشتر|بالاتر)ش(?!\p{L}))";
     /// <summary>«اگر کم آمده باشد، تا دو میلیون تومان را تحویلدار واریز می‌کند»: an amount inside a case.</summary>
-    [GeneratedRegex(@"^(?<n>\s*(?:[0-9۰-۹]{1,2}\s*[-–.)]\s*|[-–•*]\s*)?(?:و\s+|ولی\s+)?)(?<if>" + If + @"\s+(?<c>[^،,:()\n]{2,60}?\s" + Been + @"))\s*[،,]?\s+(?<rest>" + Range + @"\s.+)$")] private static partial Regex Within();
-    [GeneratedRegex(@"^\s*(?:[0-9۰-۹]{1,2}\s*[-–.)]\s*|[-–•*]\s*)?(?:(?:و|ولی|اما)\s+)?(?<r>" + Range + @")\s*(?:[،,]\s*)?(?:(?:را|رو)\s+)?(?<a>\S.+?)\s*$")] private static partial Regex Rung();
-    [GeneratedRegex(@"(?<!\s)\s{0,3}[،,]\s{0,3}(?:و\s{1,3})?(?=" + Range + @"\s)|(?<!\s)\s{1,3}و\s{1,3}(?=" + Range + @"\s)")] private static partial Regex Rungs();
-    [GeneratedRegex(Num)] private static partial Regex Number();
-    [GeneratedRegex(@"(?:تومان|تومن|ریال)")] private static partial Regex Money();
+    [GeneratedRegex(@"^(?<n>\s*(?:[0-9۰-۹]{1,2}\s*[-–.)]\s*|[-–•*]\s*)?(?:و\s+|ولی\s+)?)(?<if>" + If + @"\s+(?<c>[^،,:()\n]{2,60}?\s" + Been + @"))\s*[،,]?\s+(?<rest>" + Range + @"\s.+)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Within();
+    [GeneratedRegex(@"^\s*(?:[0-9۰-۹]{1,2}\s*[-–.)]\s*|[-–•*]\s*)?(?:(?:و|ولی|اما)\s+)?(?<r>" + Range + @")\s*(?:[،,]\s*)?(?:(?:را|رو)\s+)?(?<a>\S.+?)\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Rung();
+    [GeneratedRegex(@"(?<!\s)\s{0,3}[،,]\s{0,3}(?:و\s{1,3})?(?=" + Range + @"\s)|(?<!\s)\s{1,3}و\s{1,3}(?=" + Range + @"\s)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Rungs();
+    [GeneratedRegex(Num, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Number();
+    [GeneratedRegex(@"(?:تومان|تومن|ریال)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Money();
 
     /// <summary>
     /// «اگر کم آمده باشد تا دو میلیون تومان را تحویلدار واریز می‌کند. از دو میلیون تا بیست میلیون رئیس شعبه … . بیشتر از بیست میلیون …»: the amounts are of that case alone, and each is said with it.
@@ -120,7 +120,7 @@ internal static partial class CasesText
             var list = $"{label} ({string.Join("، ", options)})";
             var made = new StringBuilder();
             // («میز خدمت نوع مشکل را مشخص می‌کند. اگر مشکل نرم‌افزاری بود …»: it is asked already, and these are its answers)
-            var asked = Regex.Matches(before, Begin + Regex.Escape(label) + @"(?=\s+(?!\()|\s*[،,])").LastOrDefault();
+            var asked = Patterns.Matches(before, Begin + Regex.Escape(label) + @"(?=\s+(?!\()|\s*[،,])").LastOrDefault();
             // whoever looks at it right before says which it is; else it is said where the case begins
             // (what kind of request it is, is said by whoever makes it)
             var looked = !(shared && !Trouble().IsMatch(of)) && k > 0 && sentences.Take(k - 1).Any(s => Lexicon.Finite.Overlaps(ComposerText.Words(s.Value).Select(Lexicon.Read))) && Looks().IsMatch(sentences[k - 1].Value.TrimEnd());
@@ -164,14 +164,14 @@ internal static partial class CasesText
     /// <summary>«قطعه خراب شده باشد»: what it is said of, and how that is («خراب شدن»).</summary>
     private static (string Subject, string Quality) Parted(string state)
     {
-        var w = Regex.Replace(state, @"\s+(?:هم|نیز|را|رو)(?=\s)", "").Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+        var w = Patterns.Replace(state, @"\s+(?:هم|نیز|را|رو)(?=\s)", "").Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
         var not = false;
         // «روشن نمی‌شد»، «باز نمی شد»
-        if (Regex.Match(w[^1], @"^(?<n>ن)?می\u200c?(?<v>\p{L}+)$") is { Success: true } goes) { not = goes.Groups["n"].Success; w[^1] = goes.Groups["v"].Value; }
+        if (Patterns.Match(w[^1], @"^(?<n>ن)?می\u200c?(?<v>\p{L}+)$") is { Success: true } goes) { not = goes.Groups["n"].Success; w[^1] = goes.Groups["v"].Value; }
         else if (w.Count > 2 && w[^2] is "نمی" or "می") { not = w[^2] == "نمی"; w.RemoveAt(w.Count - 2); }
         var verb = w[^1] switch { "شود" => "شد", "کند" => "کرد", "آید" => "آمد", var v => v };
         w.RemoveAt(w.Count - 1);
-        if (Regex.IsMatch(verb, "^" + Been + "$"))
+        if (Patterns.IsMatch(verb, "^" + Been + "$"))
         {
             // («بد بوده باشد»)
             if (w.Count > 1 && w[^1] == "بوده") w.RemoveAt(w.Count - 1);

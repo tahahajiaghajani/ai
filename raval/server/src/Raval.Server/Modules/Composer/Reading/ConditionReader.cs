@@ -402,7 +402,7 @@ internal static partial class ConditionReader
     }
 
     private static readonly HashSet<string> Measures = Lexicon.Set("مدت طول میزان مقدار سن سابقه سنوات فاصله زمان درصد سهم نرخ سود معدل حجم وزن متراژ مساحت حقوق درامد گردش تاخیر دیرکرد فروش سرمایه بدهی موجودی کسری مازاد مغایرت خسارت ضرر زیان تخفیف جریمه سقف جمع مجموع");
-    [GeneratedRegex(@"[\s\u200c]?(?:ها|های|هایی)$")] private static partial Regex Many();
+    [GeneratedRegex(@"[\s\u200c]?(?:ها|های|هایی)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Many();
 
     /// <summary>The words before a comparison, as a label («اگر برآورد قیمت» → «برآورد قیمت»).</summary>
     private static string? Phrase(ProcessText text, List<int> at)
@@ -594,7 +594,7 @@ internal static partial class ConditionReader
         else if ((at.Count > 1 || at.Count == 1 && text.Word(at[0]) is "حل" or "رفع" or "تعمیر" or "پیدا" or "تکمیل" or "تسویه" or "انجام" or "نصب" or "پرداخت" or "واریز" or "وصول" or "برگردانده" or "تحویل" or "ارسال" or "دریافت" or "فرستاده") && last is "شد" or "نشد" or "شود" or "نشود") raw += " شد";
         // the fact in the affirmative, whatever the condition asks
         foreach (var (no, yes) in new[] { ("نداشته است", "دارد"), ("داشته است", "دارد"), ("نشده", "شده"), ("نکرده", "کرده"), ("نداده", "داده"), ("نرسیده", "رسیده"), ("نداشت", "دارد"), ("ندارد", "دارد"), ("نداره", "دارد"), ("نکرد", "کرد"), ("نداد", "داد"), ("نپذیرفت", "پذیرفت"), ("داشت", "دارد") })
-            raw = System.Text.RegularExpressions.Regex.Replace(raw, $@"(?<!\p{{L}}){no}(?!\p{{L}})", yes);
+            raw = Patterns.Replace(raw, $@"(?<!\p{{L}}){no}(?!\p{{L}})", yes);
         // («تجهیزات تا فردا برنگشت»: «برگشت»)
         if (at.Count > 0 && Lexicon.Came.TryGetValue(text.Word(at[^1]), out var came) && text.Raw(at[^1], at[^1]) is var not && raw.EndsWith(not, StringComparison.Ordinal))
             // («برگشت» alone is a noun: «برگشته است»)

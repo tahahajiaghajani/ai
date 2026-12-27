@@ -87,9 +87,9 @@ internal sealed partial class WaysText
         On("{who} تا {num} را? خودش/خود {ok} <do> ،? و? بالاتر/بیشتر/بقیه/مابقی {x}? را? بفرستد/بفرسته/می_فرستد/میفرستد/میفرسته/ارجاع_دهد/بدهد/بده برای/به/پیش/واسه {who2} $", m => m.Words("x").Count() <= 2 ? $"تا {m["num"]} را {m["who"]} تأیید می‌کند و بیشتر از آن را {m["who2"]}" : null),
         // «جلسه‌ای با حضور منابع انسانی برگزار شود»: whoever is there holds it
         On("یک? {it} با_حضور {who} برگزار/تشکیل/انجام می? شود/بشود/گردد/میشود/میشه/بشه", m => m.Word("it") is "جلسه" or "جلسهای" or "نشست" or "نشستی" or "مصاحبه" or "ازمون" or "مراسم" or "بازدید" or "دوره" or "کارگاه" or "کمیسیون" or "کمیته" or "مناقصه" or "مزایده" && m.Words("it").Count() <= 5 && !m.Holds("it", "را", "که") && !m.More
-            ? $"{m["who"]} {Regex.Replace(m["it"], @"[\s\u200c]+ای(?=\s|$)", "")} را برگزار می‌کند" : null),
+            ? $"{m["who"]} {Patterns.Replace(m["it"], @"[\s\u200c]+ای(?=\s|$)", "")} را برگزار می‌کند" : null),
         On("یک? {it} با_حضور {who} و {who2} برگزار/تشکیل/انجام می? شود/بشود/گردد/میشود/میشه/بشه", m => m.Word("it") is "جلسه" or "جلسهای" or "نشست" or "نشستی" or "مصاحبه" or "ازمون" or "مراسم" or "بازدید" or "دوره" or "کارگاه" or "کمیسیون" or "کمیته" or "مناقصه" or "مزایده" && m.Words("it").Count() <= 5 && !m.Holds("it", "را", "که")
-            ? $"{m["who"]} و {m["who2"]} {Regex.Replace(m["it"], @"[\s\u200c]+ای(?=\s|$)", "")} را برگزار می‌کنند" : null),
+            ? $"{m["who"]} و {m["who2"]} {Patterns.Replace(m["it"], @"[\s\u200c]+ای(?=\s|$)", "")} را برگزار می‌کنند" : null),
         // «نامه به امضای مدیرعامل می‌رسد»، «نامه باید امضای مدیرعامل را داشته باشد»
         On("^ {x}? باید? به باید? امضا/امضای {who} هم/نیز? می? رسد/میرسد/برسد/میرسه/برسه/رسانده_شود/رسانده_میشود/رسانده_می_شود/رسانند/برسانند/رساند/برساند {y$}?", Signed),
         On("^ {x}? باید? به باید? امضا/امضای {who} هم/نیز? رسید/رسیده {y$}?", m => null),
@@ -107,7 +107,7 @@ internal sealed partial class WaysText
         // «مدیر مستقیم اگر موجه بداند تأیید می‌کند، اگر نه رد می‌کند و …»: that is what approving is
         On("^ {who} ،? <if> {x} بداند/بدونه/دانست/ببیند/ببینه/دید/دیدند/تشخیص_دهد/تشخیص_بدهد/تشخیص_داد/بود/باشد/باشه ،? {ok} <do> ،? و? <if> نه/نبود/نباشد/ندانست/نباشه ،? رد/مخالفت <do> و {y$}", m => Just(m) ? $"{m["who"]} تأیید می‌کند. در صورت رد {m["y"]}" : null),
         On("^ {who} ،? <if> {x} بداند/بدونه/دانست/ببیند/ببینه/دید/دیدند/تشخیص_دهد/تشخیص_بدهد/تشخیص_داد/بود/باشد/باشه ،? {ok} <do> ،? و? <if> نه/نبود/نباشد/ندانست/نباشه ،? رد/مخالفت <do> $", m => Just(m) ? $"{m["who"]} تأیید می‌کند" : null),
-        On("^ {who} ،? <if> {x} بداند/بدونه/دانست/ببیند/ببینه/دید/دیدند/تشخیص_دهد/تشخیص_بدهد/تشخیص_داد/بود/باشد/باشه ،? {ok} <do> ،? و? <else> ،? رد/مخالفت <do> {y$}?", m => Just(m) ? $"{m["who"]} تأیید می‌کند{(m.Has("y") ? ". در صورت رد " + Regex.Replace(m["y"], @"^\s*و\s+", "") : "")}" : null),
+        On("^ {who} ،? <if> {x} بداند/بدونه/دانست/ببیند/ببینه/دید/دیدند/تشخیص_دهد/تشخیص_بدهد/تشخیص_داد/بود/باشد/باشه ،? {ok} <do> ،? و? <else> ،? رد/مخالفت <do> {y$}?", m => Just(m) ? $"{m["who"]} تأیید می‌کند{(m.Has("y") ? ". در صورت رد " + Patterns.Replace(m["y"], @"^\s*و\s+", "") : "")}" : null),
         On("^ {who} ،? <if> {x} بداند/بدونه/دانست/ببیند/ببینه/دید/دیدند/تشخیص_دهد/تشخیص_بدهد/تشخیص_داد/بود/باشد/باشه ،? {ok} <do> $", m => Just(m) ? $"{m["who"]} تأیید می‌کند" : null),
 
         // «رئیس شعبه ظرف دو روز موافقت خودش را اعلام می‌کند»
@@ -553,7 +553,7 @@ internal sealed partial class WaysText
     {
         static bool Refused(IEnumerable<string> w) => w.Take(2).Any(x => x is "رد" or "نپذیرفت" or "نپذیرفتند" or "مخالفت" or "منفی");
         static bool Granted(IEnumerable<string> w) => w.Take(2).Any(x => x is "پذیرفته" or "پذیرفت" or "پذیرفتند" or "تایید" or "موافقت" or "قبول" or "مثبت");
-        static string After(string said) => Regex.Replace(said.Trim(), @"^(?:\S+\s+){1,2}?(?:شد|شود|کرد|کردند|کند|کنند|بود|باشد|پذیرفت|پذیرفتند)\s*[،,]?\s*", "");
+        static string After(string said) => Patterns.Replace(said.Trim(), @"^(?:\S+\s+){1,2}?(?:شد|شود|کرد|کردند|کند|کنند|بود|باشد|پذیرفت|پذیرفتند)\s*[،,]?\s*", "");
         var (no, yes) = (m.Words("no").ToList(), m.Words("yes").ToList());
         var turned = Granted(no);
         if (!(Refused(no) || turned) || yes.Count > 0 && !(turned ? Refused(yes) : Granted(yes))) return null;
@@ -628,7 +628,7 @@ internal sealed partial class WaysText
     /// <summary>«اگر تا ۳ روز جواب نداد خودکار تأیید شده حساب می‌شود»: the case goes on without them when the time is over.</summary>
     private static string? Silence(Said m)
     {
-        var time = m.Whole is var said && System.Text.RegularExpressions.Regex.Match(said, @"(?:تا|ظرف|طی|بعد\s+از|پس\s+از)\s+(?:حداکثر\s+)?(?<d>[\p{L}0-9۰-۹]+\s+(?:و\s+[\p{L}0-9۰-۹]+\s+)?(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+(?:کاری|اداری))?)") is { Success: true } t ? t.Groups["d"].Value : null;
+        var time = m.Whole is var said && Patterns.Match(said, @"(?:تا|ظرف|طی|بعد\s+از|پس\s+از)\s+(?:حداکثر\s+)?(?<d>[\p{L}0-9۰-۹]+\s+(?:و\s+[\p{L}0-9۰-۹]+\s+)?(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+(?:کاری|اداری))?)") is { Success: true } t ? t.Groups["d"].Value : null;
         return time is null ? "اگر مهلت گذشت بدون او به مرحله بعد می‌رود" : $"اگر تا {time} انجام نشد بدون او به مرحله بعد می‌رود";
     }
 
@@ -645,9 +645,9 @@ internal sealed partial class WaysText
         if (m.First || x.Count is 0 or > 2 || !x[^1].EndsWith('ی') || x.Any(w => w is "کسی" or "فردی" or "شخصی" or "همکاری" or "کارمندی" or "کسانی" or "افرادی" or "زمانی" or "هنگامی" or "صورتی" or "حالتی" or "شرطی" or "وقتی" or "جایی" or "روزی" or "مرحلهای" or "نامهای" or "فرمی" or "اونی" or "انی" or "انهایی" or "یکی" or "در" or "تا" or "به" or "از" or "با") || m.Named("x") is not null) return null;
         // («کارمندانی که شرایط را ندارند»; «مشتری‌ای که کارتش را ندارد، شماره کارت، … را وارد می‌کند» only says who it is)
         if (m.Words("cond").LastOrDefault() is "را" or "رو" && !(x[^1].EndsWith("انی", StringComparison.Ordinal) || x[^1].EndsWith("هایی", StringComparison.Ordinal))) return null;
-        var cond = m.Words("cond").LastOrDefault() is "را" or "رو" && m.Words("cond").Count() > 1 ? Regex.Replace(m["cond"].Trim(), @"\s+(?:را|رو)$", "") : m["cond"];
+        var cond = m.Words("cond").LastOrDefault() is "را" or "رو" && m.Words("cond").Count() > 1 ? Patterns.Replace(m["cond"].Trim(), @"\s+(?:را|رو)$", "") : m["cond"];
         if (m.Words("cond").Count() > 5 || ComposerText.Words(cond).Any(w => Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || w is "را" or "باید" or "که") || !m.Words("rest").Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w)) || m.Word("rest") is "و" or "یا" or "را" or "،") return null;
-        var thing = Regex.Replace(m["x"].Trim(), @"(?:[\u200c\s]*(?:هایی|های|ها)|ی)$", "");
+        var thing = Patterns.Replace(m["x"].Trim(), @"(?:[\u200c\s]*(?:هایی|های|ها)|ی)$", "");
         var verb = m.Whole.Contains("دار", StringComparison.Ordinal) && ComposerText.Words(m.Whole).Any(w => w is "دارد" or "دارند" or "داره" or "ندارد" or "ندارند" or "نداره") ? no ? "ندارد" : "دارد" : no ? "نباشد" : "باشد";
         // («متقاضیانی»)
         if (thing.EndsWith("ان", StringComparison.Ordinal) && ComposerText.Norm(thing[..^2]) is "کارمند" or "متقاضی" or "مشتری" or "همکار") thing = thing[..^2];
@@ -704,7 +704,7 @@ internal sealed partial class WaysText
         return $"{m["who"]} تأیید می‌کند. {(then.Length == 0 ? "در صورت رد پرونده بسته می‌شود" : "در صورت رد " + then)}";
     }
 
-    [GeneratedRegex(@"^\s*(?:(?:آن|درخواست|پرونده)\s+(?:را\s+)?)?(?:رد|مخالفت)\s+(?:می[\s\u200c]?)?(?:کنن?د|بکنن?د|کنه|بکنه|کنن|نماید|شود|بشود|شه|بشه|گردد)\s*(?:[،,]\s*)?(?:و\s+)?(?<y>.*)$", RegexOptions.Singleline)] private static partial Regex Denies();
+    [GeneratedRegex(@"^\s*(?:(?:آن|درخواست|پرونده)\s+(?:را\s+)?)?(?:رد|مخالفت)\s+(?:می[\s\u200c]?)?(?:کنن?د|بکنن?د|کنه|بکنه|کنن|نماید|شود|بشود|شه|بشه|گردد)\s*(?:[،,]\s*)?(?:و\s+)?(?<y>.*)$", RegexOptions.Singleline, ReadingTime.PatternMs)] private static partial Regex Denies();
 
     /// <summary>«پرونده به اداره مالی می‌رود و آن‌جا بررسی می‌شود»: the office does it.</summary>
     private static string? There0(Said m)
@@ -726,7 +726,7 @@ internal sealed partial class WaysText
     /// <summary>«نامه به امضای مدیرعامل می‌رسد»: the chief signs it.</summary>
     private static string? Signed(Said m) =>
         m.Words("x").Count() > 6 || m.Holds("x", "را", "که", "اگر", "پس", "بعد", "توسط") || m.Has("y") && !m.Holds("y", "و") ? null
-        : $"{Regex.Match(m["x"], @"^\s*(?:(?:و|سپس|بعد|در\s+پایان|در\s+نهایت|نهایتا|آخر)\s+)*").Value}{m["who"]}{(m.Has("who2") ? " و " + m["who2"] : "")} {(Regex.Replace(m["x"], @"^\s*(?:(?:و|سپس|بعد|در\s+پایان|در\s+نهایت|نهایتا|آخر)(?:\s+|$))*", "") is { Length: > 0 } x ? x + " را " : "")}امضا {(m.Has("who2") ? "می‌کنند" : "می‌کند")}{(m.Has("y") ? " " + m["y"] : "")}";
+        : $"{Patterns.Match(m["x"], @"^\s*(?:(?:و|سپس|بعد|در\s+پایان|در\s+نهایت|نهایتا|آخر)\s+)*").Value}{m["who"]}{(m.Has("who2") ? " و " + m["who2"] : "")} {(Patterns.Replace(m["x"], @"^\s*(?:(?:و|سپس|بعد|در\s+پایان|در\s+نهایت|نهایتا|آخر)(?:\s+|$))*", "") is { Length: > 0 } x ? x + " را " : "")}امضا {(m.Has("who2") ? "می‌کنند" : "می‌کند")}{(m.Has("y") ? " " + m["y"] : "")}";
 
     /// <summary>A verb of something still to be done («پاسخ بدهد»، «نظرش را بنویسد»).</summary>
     private static bool ToDo(IEnumerable<string> words) => words.Any(w => w is "پاسخ" or "جواب" or "نظر" or "نظرش" or "تماس" || w.Length > 2 && w[0] == 'ب' && Lexicon.Finite.Contains(w) && w is not ("باشد" or "باشند" or "باشه" or "بود" or "بودند" or "باید" or "بشود" or "بشه" or "بشوند" or "بشن" or "بازگردد" or "برگردد" or "برگرده"));
@@ -736,7 +736,7 @@ internal sealed partial class WaysText
 
     /// <summary>«سه تا پیش‌فاکتور» → «پیش‌فاکتور»: how many of them is no part of the name.</summary>
     private static string Counted(string s) => HowMany().Replace(s, "");
-    [GeneratedRegex(@"^\s*(?:[\d۰-۹]+|یک|یه|دو|سه|چهار|پنج|چند|حداقل|دست‌کم)(?:\s*(?:تا|عدد|فقره|برگ))?\s+(?:(?:دو|سه|چهار|پنج)\s*(?:تا)?\s+)?")] private static partial Regex HowMany();
+    [GeneratedRegex(@"^\s*(?:[\d۰-۹]+|یک|یه|دو|سه|چهار|پنج|چند|حداقل|دست‌کم)(?:\s*(?:تا|عدد|فقره|برگ))?\s+(?:(?:دو|سه|چهار|پنج)\s*(?:تا)?\s+)?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex HowMany();
 
     /// <summary>It comes to somebody again for work of theirs, no refusal.</summary>
     private static bool Again(Said m) => !m.Holds("rest", "اصلاح", "تکمیل", "ویرایش", "بازنگری", "تصحیح", "دوباره") && m.Named("rest") is null && Enters(m.Words("rest"));
@@ -744,7 +744,7 @@ internal sealed partial class WaysText
     /// <summary>«عادی و فوری» → «عادی یا فوری»: the choices of something, two at least.</summary>
     private static string? Several(Said m, string name)
     {
-        var words = m[name].Split(['،', ','], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).SelectMany(x => System.Text.RegularExpressions.Regex.Split(x, @"\s+(?:و|یا)\s+")).Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
+        var words = m[name].Split(['،', ','], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).SelectMany(x => Patterns.Split(x, @"\s+(?:و|یا)\s+")).Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
         return words.Count is >= 2 and <= 12 && words.All(w => w.Split(' ').Length <= 4) ? string.Join("، ", words.Take(words.Count - 1)) + " یا " + words[^1] : null;
     }
 

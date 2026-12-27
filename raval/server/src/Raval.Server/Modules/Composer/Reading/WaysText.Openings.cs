@@ -206,7 +206,7 @@ internal sealed partial class WaysText
         ? $"اگر {one} {m.Option("opt")} باشد {joined} {other} {m.Option("opt2")} باشد، {m["who"]} {m["rest"]}" : null;
 
     /// <summary>«… و بقیه را»: what is done with the others.</summary>
-    [GeneratedRegex(@"\s*(?:،|و|ولی|اما)\s+(?:بقیه|سایرین|سایر|مابقی|باقی)(?:ٔ|[\u200c\s]?ی)?(?:\s+(?:موارد|\p{L}+[\u200c]?ها(?:ی)?))?(?:\s+(?:را|رو))?\s+")] private static partial Regex TheOthers();
+    [GeneratedRegex(@"\s*(?:،|و|ولی|اما)\s+(?:بقیه|سایرین|سایر|مابقی|باقی)(?:ٔ|[\u200c\s]?ی)?(?:\s+(?:موارد|\p{L}+[\u200c]?ها(?:ی)?))?(?:\s+(?:را|رو))?\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex TheOthers();
 
     /// <summary>Two comparisons in one condition, each with a verb of its own («… خدمات باشد یا مبلغ بیشتر از … باشد»).</summary>
     private static bool TwoOf(Said m) => m.Named("y") is null && !m.Holds("x", "اگر", "باشد", "بود", "یا", "و") && !m.Holds("y", "اگر", "باشد", "بود") && m.Words("y").Any(w => w is "از" or "بالای" or "زیر" or "حداقل" or "حداکثر" or "تا");

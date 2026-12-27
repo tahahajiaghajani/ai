@@ -13,8 +13,8 @@ internal static partial class IfText
     private const string Begin = @"(?<![\p{L}\u200c])";
     private const string End = @"(?![\p{L}\u200c])";
 
-    [GeneratedRegex(@"[^.؟?!\n؛;]+")] private static partial Regex Sentence();
-    [GeneratedRegex(@"[\p{L}\p{M}\u200c]+|[0-9۰-۹]+(?:[.,/٫][0-9۰-۹]+)*|[^\s]")] private static partial Regex Bits();
+    [GeneratedRegex(@"[^.؟?!\n؛;]+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Sentence();
+    [GeneratedRegex(@"[\p{L}\p{M}\u200c]+|[0-9۰-۹]+(?:[.,/٫][0-9۰-۹]+)*|[^\s]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Bits();
 
     private static readonly HashSet<string> Past = Lexicon.Set("""
         بود نبود بودند نبودند شد نشد شدند نشدند کرد نکرد کردند نکردند داشت نداشت داشتند نداشتند گذشت نگذشت آمد نیامد آمدند نیامدند اومد نیومد اومدن نیومدن رسید نرسید رسیدند نرسیدند داد نداد دادند ندادند
@@ -33,21 +33,21 @@ internal static partial class IfText
     private static readonly HashSet<string> Yes = Lexicon.Set("تأیید تایید تصویب موافقت امضا قبول پذیرفته پذیرش");
 
     /// <summary>How long somebody has was said.</summary>
-    [GeneratedRegex(@"(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+کاری)?\s+(?:وقت|فرصت|مهلت|زمان)\s+(?:دار[هد]|دارند|دارن|داده)|(?:وقت|فرصت|مهلت)\s?[^،,]{0,24}?(?:روز|ساعت|هفته|ماه)")] private static partial Regex TimeGiven();
-    [GeneratedRegex(@"^(?:هر\s+(?:دو|سه|چهار|پنج)(?:\s?تا(?:یشان|شون)?)?|هردو|همه(?:\s?شان|\s?شون|\s?ی?\s+آن[\s\u200c]?ها|\s?ی?\s+این[\s\u200c]?ها)?|کار\s+(?:هر\s+(?:دو|سه|چهار)|همه))(?:\s+که)?\s+(?:تمام|تموم|انجام|آماده|حاضر)\s+(?:شد|شدند|کرد|کردند)$")] private static partial Regex AllDone();
-    [GeneratedRegex(@"^(?<w>هر\s?(?:کدام|کدوم|یک|کس|کی)(?:\s?شان|\s?شون)?(?:\s+از\s+(?:آن|این)[\s\u200c]?ها)?)\s+(?:که\s+)?(?:کار(?:ش|شان|شون)?\s+(?:را\s+|رو\s+)?(?:که\s+)?)?(?:تمام|تموم|انجام)\s+(?:شد|کرد|کردند|داد)$")] private static partial Regex EachDone();
-    [GeneratedRegex(@"^(?<w>هر\s?(?:کدام|کدوم|یک|کس|کی)(?:\s?شان|\s?شون)?(?:\s+از\s+(?:(?:این|آن)\s+(?:دو|سه|چهار|پنج|افراد|مراجع|مراحل)|(?:این|آن)[\s\u200c]?ها))?|یکی(?:\s+از\s+(?:این|آن)[\s\u200c]?ها)?)\s+(?:که\s+)?(?:مخالفت\s+کرد|مخالف\s+(?:بود|باشد|باشه)|رد\s+کرد|تأیید\s+نکرد|تایید\s+نکرد|موافقت\s+نکرد|قبول\s+نکرد|امضا\s+نکرد)$")] private static partial Regex AnyRefused();
+    [GeneratedRegex(@"(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+کاری)?\s+(?:وقت|فرصت|مهلت|زمان)\s+(?:دار[هد]|دارند|دارن|داده)|(?:وقت|فرصت|مهلت)\s?[^،,]{0,24}?(?:روز|ساعت|هفته|ماه)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex TimeGiven();
+    [GeneratedRegex(@"^(?:هر\s+(?:دو|سه|چهار|پنج)(?:\s?تا(?:یشان|شون)?)?|هردو|همه(?:\s?شان|\s?شون|\s?ی?\s+آن[\s\u200c]?ها|\s?ی?\s+این[\s\u200c]?ها)?|کار\s+(?:هر\s+(?:دو|سه|چهار)|همه))(?:\s+که)?\s+(?:تمام|تموم|انجام|آماده|حاضر)\s+(?:شد|شدند|کرد|کردند)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex AllDone();
+    [GeneratedRegex(@"^(?<w>هر\s?(?:کدام|کدوم|یک|کس|کی)(?:\s?شان|\s?شون)?(?:\s+از\s+(?:آن|این)[\s\u200c]?ها)?)\s+(?:که\s+)?(?:کار(?:ش|شان|شون)?\s+(?:را\s+|رو\s+)?(?:که\s+)?)?(?:تمام|تموم|انجام)\s+(?:شد|کرد|کردند|داد)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex EachDone();
+    [GeneratedRegex(@"^(?<w>هر\s?(?:کدام|کدوم|یک|کس|کی)(?:\s?شان|\s?شون)?(?:\s+از\s+(?:(?:این|آن)\s+(?:دو|سه|چهار|پنج|افراد|مراجع|مراحل)|(?:این|آن)[\s\u200c]?ها))?|یکی(?:\s+از\s+(?:این|آن)[\s\u200c]?ها)?)\s+(?:که\s+)?(?:مخالفت\s+کرد|مخالف\s+(?:بود|باشد|باشه)|رد\s+کرد|تأیید\s+نکرد|تایید\s+نکرد|موافقت\s+نکرد|قبول\s+نکرد|امضا\s+نکرد)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex AnyRefused();
     /// <summary>«هر جا رد شد علتش را می‌نویسند …»: at whichever of them.</summary>
-    [GeneratedRegex(@"^(?:(?:در\s+)?هر\s?(?:جا|کجا|مرحله|مرحله[\s\u200c]?ای)(?:یی)?|هر\s?(?:وقت|موقع))\s+(?:که\s+)?(?:(?:رد|مخالفت)\s+(?:شد|کرد|کردند)|تأیید\s+نشد|تایید\s+نشد)$")] private static partial Regex Wherever();
-    [GeneratedRegex(@"^(?:هر\s?(?:کس|کسی|کی|کدام|کدوم))\s+(?:که\s+)?(?:(?:این|آن)\s+کار\s+(?:را|رو)|این\s+(?:را|رو)|انجام)\s+(?:نکرد|نداد|انجام\s+نداد)$")] private static partial Regex AnyLate();
+    [GeneratedRegex(@"^(?:(?:در\s+)?هر\s?(?:جا|کجا|مرحله|مرحله[\s\u200c]?ای)(?:یی)?|هر\s?(?:وقت|موقع))\s+(?:که\s+)?(?:(?:رد|مخالفت)\s+(?:شد|کرد|کردند)|تأیید\s+نشد|تایید\s+نشد)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Wherever();
+    [GeneratedRegex(@"^(?:هر\s?(?:کس|کسی|کی|کدام|کدوم))\s+(?:که\s+)?(?:(?:این|آن)\s+کار\s+(?:را|رو)|این\s+(?:را|رو)|انجام)\s+(?:نکرد|نداد|انجام\s+نداد)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex AnyLate();
 
-    [GeneratedRegex(@"^(?:هر\s+)?(?<n>(?!(?:همان|همون|همین|این|آن|ان|در|به|از|با|برای|تا|بر|هنگام|زمان|وقت|صورت|توسط|و)\s)[\p{L}]{2,}(?:\s(?!صورت)[\p{L}]+)?)(?:[\u200c\s]?ها(?:یی|ئی)|[\u200c\s]?ای|\u200cی|ی)\s+که\s+(?<c>[^،,()]{2,70}?\s(?:باشد|باشه|باشند|نباشد|نباشه|نباشند))$")] private static partial Regex OneThat();
+    [GeneratedRegex(@"^(?:هر\s+)?(?<n>(?!(?:همان|همون|همین|این|آن|ان|در|به|از|با|برای|تا|بر|هنگام|زمان|وقت|صورت|توسط|و)\s)[\p{L}]{2,}(?:\s(?!صورت)[\p{L}]+)?)(?:[\u200c\s]?ها(?:یی|ئی)|[\u200c\s]?ای|\u200cی|ی)\s+که\s+(?<c>[^،,()]{2,70}?\s(?:باشد|باشه|باشند|نباشد|نباشه|نباشند))$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex OneThat();
     /// <summary>«… کافی است مگر دسته‌چک ۵۰ برگی باشد که سرپرستی هم باید امضا کند».</summary>
-    [GeneratedRegex(@"\s*[،,]?\s+مگر\s+(?:(?:این|آن)[\s\u200c]?که\s+|در\s+صورتی[\s\u200c]?که\s+)?(?<c>[^.؛\n،,]{3,80}?\s(?:باشد|باشه|باشند|بود|شد|کرد|داشت))\s*[،,]?\s*(?:که\s+(?:در\s+آن\s+صورت\s+)?|در\s+آن\s+صورت\s+)(?<r>[^.؛\n]{4,200})")] private static partial Regex Unless();
+    [GeneratedRegex(@"\s*[،,]?\s+مگر\s+(?:(?:این|آن)[\s\u200c]?که\s+|در\s+صورتی[\s\u200c]?که\s+)?(?<c>[^.؛\n،,]{3,80}?\s(?:باشد|باشه|باشند|بود|شد|کرد|داشت))\s*[،,]?\s*(?:که\s+(?:در\s+آن\s+صورت\s+)?|در\s+آن\s+صورت\s+)(?<r>[^.؛\n]{4,200})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Unless();
 
-    [GeneratedRegex(@"(?<![\p{L}\u200c])(?:هم|نیز)(?![\p{L}\u200c])")] private static partial Regex Too();
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?:هم|نیز)(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Too();
 
-    [GeneratedRegex(@"(?<=^|[.؛\n]\s{0,3})(?:فقط\s+|تنها\s+|همان\s+)?(?:موافقت|تأیید|تایید|امضای|نظر|تصویب)\s+(?<w>[\p{L}\u200c]+(?:\s[\p{L}\u200c]+){0,4}?)\s+(?:کافی\s?(?:است|ه|هست)|بس\s+است|کفایت\s+می[\s\u200c]?کند)\s*(?:[.؛]\s*|$)")] private static partial Regex Enough();
+    [GeneratedRegex(@"(?<=^|[.؛\n]\s{0,3})(?:فقط\s+|تنها\s+|همان\s+)?(?:موافقت|تأیید|تایید|امضای|نظر|تصویب)\s+(?<w>[\p{L}\u200c]+(?:\s[\p{L}\u200c]+){0,4}?)\s+(?:کافی\s?(?:است|ه|هست)|بس\s+است|کفایت\s+می[\s\u200c]?کند)\s*(?:[.؛]\s*|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Enough();
 
     private readonly record struct Bit(string Text, string Word, int From, int To, bool Inside);
     private enum Verb { None, Main, Past }
@@ -60,7 +60,7 @@ internal static partial class IfText
         // (only of somebody who does it too: «… تأیید می‌کند مگر مبلغ بیشتر باشد که کمیته تأیید می‌کند» is one or the other, and read as such)
         text = Unless().Replace(text, m => Too().IsMatch(m.Groups["r"].Value) ? $". اگر {m.Groups["c"].Value}، {m.Groups["r"].Value}" : m.Value);
         // «موافقت رئیس شعبه کافی است»: told before it, or told by it
-        text = Enough().Replace(text, m => !StagesText.Whole(m.Groups["w"].Value, names) ? m.Value : Regex.IsMatch(text[..m.Index], Regex.Escape(m.Groups["w"].Value) + @"\s[^.\n]{0,160}?(?:تأیید|تایید|موافقت|رد|امضا|تصویب|قبول)") ? "" : $"{m.Groups["w"].Value} تأیید می‌کند. ");
+        text = Enough().Replace(text, m => !StagesText.Whole(m.Groups["w"].Value, names) ? m.Value : Patterns.IsMatch(text[..m.Index], Regex.Escape(m.Groups["w"].Value) + @"\s[^.\n]{0,160}?(?:تأیید|تایید|موافقت|رد|امضا|تصویب|قبول)") ? "" : $"{m.Groups["w"].Value} تأیید می‌کند. ");
         var made = new StringBuilder();
         var done = 0;
         foreach (Match s in Sentence().Matches(text))
@@ -84,8 +84,8 @@ internal static partial class IfText
         return $"{text[..m.Index]}{m.Groups["w"].Value} تأیید یا رد می‌کند. {m.Groups["i"].Value} {outcome}{text[(m.Index + m.Length)..]}";
     }
 
-    [GeneratedRegex(@"^(?:(?<y>موافق)|مخالف)\s+(?<b>\p{L}+)$")] private static partial Regex Agrees();
-    [GeneratedRegex(@"(?<=^|[.؛\n]\s{0,3})(?<i>(?:اگر|اگه|چنانچه|در\s+صورتی[\s\u200c]?که))\s+(?<w>[\p{L}\u200c]+(?:\s[\p{L}\u200c]+){0,4}?)\s+(?<d>(?:رد|مخالفت|قبول|موافقت)\s+(?:کرد|کند|کنه|بکند|نکرد|نکند|نکنه)|(?:موافق|مخالف)\s+(?:بود|نبود|باشد|باشه|نباشد)|(?:ن?پذیرفت|بپذیرد|نپذیرد))(?![\p{L}\u200c])")] private static partial Regex Decides();
+    [GeneratedRegex(@"^(?:(?<y>موافق)|مخالف)\s+(?<b>\p{L}+)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Agrees();
+    [GeneratedRegex(@"(?<=^|[.؛\n]\s{0,3})(?<i>(?:اگر|اگه|چنانچه|در\s+صورتی[\s\u200c]?که))\s+(?<w>[\p{L}\u200c]+(?:\s[\p{L}\u200c]+){0,4}?)\s+(?<d>(?:رد|مخالفت|قبول|موافقت)\s+(?:کرد|کند|کنه|بکند|نکرد|نکند|نکنه)|(?:موافق|مخالف)\s+(?:بود|نبود|باشد|باشه|نباشد)|(?:ن?پذیرفت|بپذیرد|نپذیرد))(?![\p{L}\u200c])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Decides();
 
     private static string? One(string said, IReadOnlyList<(string Kind, string Name)> names)
     {
@@ -261,6 +261,6 @@ internal static partial class IfText
         return $"وقتی {what} {(rest.Length > 0 ? rest + " " : "")}{said[bits[end].From..bits[end].To]}، ";
     }
 
-    [GeneratedRegex(@"^(?<n>\p{L}{2,}(?:\s\p{L}+)?)(?:[\u200c\s]ای|\u200cی)$")] private static partial Regex Some();
-    [GeneratedRegex(@"ها(?:یی|ئی|ی)?$")] private static partial Regex Many();
+    [GeneratedRegex(@"^(?<n>\p{L}{2,}(?:\s\p{L}+)?)(?:[\u200c\s]ای|\u200cی)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Some();
+    [GeneratedRegex(@"ها(?:یی|ئی|ی)?$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Many();
 }

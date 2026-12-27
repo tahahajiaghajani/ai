@@ -19,11 +19,14 @@ internal sealed partial class Bands
     private const string Of = @"(?:مبلغ|بودجه|ارزش|قیمت|هزینه|رقم|سقف|اعتبار|مدت|تعداد|متراژ|سابقه)";
 
     private const string Are = @"(?:است|هست|هستند)(?![\p{L}\u200c])";
+    /// <summary>Blanks of any kind, given back only before a line break: what may end a sentence in them is only a line break (R7-COST-1).</summary>
+    private const string Blanks = @"(?>[^\S\n]*)(?:\n(?>[^\S\n]*))*";
 
     /// <summary>«کوچک (زیر ۵۰۰ میلیون)».</summary>
     [GeneratedRegex(Begin + @"(?<n>" + Word + @")(?<s>\s*)\(\s*(?<r>" + Range + @")\s*\)")] private static partial Regex Named();
     /// <summary>«تسهیلات تا ۲۰۰ میلیون تومان خرد، بین ۲۰۰ تا ۵۰۰ میلیون متوسط و بالاتر از آن کلان است»، «تا ۲۰۰ میلیون خرد است و بالاتر از آن کلان».</summary>
-    [GeneratedRegex(@"(?:^|(?<=[.؛\n]))\s*(?:(?<x>(?!" + Compares + End + ")" + Word + @"(?:\s+(?!" + Compares + End + ")" + Word + @")?)\s+)?(?:(?:و|،)?\s*(?<r>" + Compares + @"(?:(?:\s+" + Amount + @"){1,10}?|\s+(?:آن|ان|این)))\s+(?:را\s+)?(?<n>(?!(?:تا|از|و|میلیون|میلیارد|هزار|تومان|تومن|ریال|درصد|روز|ماه|سال|نفر)" + End + ")" + Word + @")(?:\s+" + Are + @")?\s*(?:[،,]\s*)?(?:و\s+)?){2,5}(?:" + Are + @"|حساب\s+می[\s\u200c]?(?:شود|شوند|کنیم)|محسوب\s+می[\s\u200c]?(?:شود|شوند)|می[\s\u200c]?(?:دانیم|گوییم|نامیم)|در\s+نظر\s+می[\s\u200c]?گیریم)?\s*(?=[.؛\n]|$)")] private static partial Regex Said();
+    // (one start for a run of blanks and line breaks, the first it may start at, and its blanks taken once: R7-COST-1)
+    [GeneratedRegex(@"(?:^|(?<=[.؛\n]))(?<!(?:^|[.؛\n])\s*?\n)(?>\s*)(?:(?<x>(?!" + Compares + End + ")" + Word + @"(?:\s+(?!" + Compares + End + ")" + Word + @")?)\s+)?(?:(?:(?:و|،)\s*)?(?<r>" + Compares + @"(?:(?:\s+" + Amount + @"){1,10}?|\s+(?:آن|ان|این)))\s+(?:را\s+)?(?<n>(?!(?:تا|از|و|میلیون|میلیارد|هزار|تومان|تومن|ریال|درصد|روز|ماه|سال|نفر)" + End + ")" + Word + @")(?:\s+" + Are + @")?" + Blanks + @"(?:[،,]" + Blanks + @")?(?:و" + Blanks + @"(?<=\s))?){2,5}(?:" + Are + @"|حساب\s+می[\s\u200c]?(?:شود|شوند|کنیم)|محسوب\s+می[\s\u200c]?(?:شود|شوند)|می[\s\u200c]?(?:دانیم|گوییم|نامیم)|در\s+نظر\s+می[\s\u200c]?گیریم)?\s*(?=[.؛\n]|$)")] private static partial Regex Said();
     [GeneratedRegex(@"[^.؟!\n؛;]+")] private static partial Regex Sentence();
     [GeneratedRegex(Begin + @"(?:بر[\s\u200c]?اساس|از\s+نظر|از\s+لحاظ|به\s+لحاظ|بر[\s\u200c]?حسب|با\s+توجه\s+به)\s+(?<y>" + Of + @"(?:\s+(?!(?:به|دسته|طبقه|تقسیم|سه|دو|چهار|چند|می)" + End + ")" + Word + @")?)")] private static partial Regex By();
     [GeneratedRegex(Begin + @"(?<y>" + Of + @")(?:\s+(?!(?:و|را|رو|یا|است|باشد|زیر|تا|بالای|بیش|بین|کمتر)" + End + ")" + Word + @")?(?=\s*(?:[،,.]|$)|\s+(?:و|را|رو|ثبت|وارد)" + End + ")")] private static partial Regex Entered();

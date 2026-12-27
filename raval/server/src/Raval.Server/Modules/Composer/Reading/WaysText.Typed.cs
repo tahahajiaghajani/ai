@@ -124,12 +124,12 @@ internal sealed partial class WaysText
     /// <summary>A mark for each of several things («به کیفیت کار، نظم و همکاری خود»); null where it is one thing, or people.</summary>
     private static string? MarkedEach(Said m)
     {
-        if (m.Bracketed || m.Words("x").Count() > 30 || m.Holds("x", "را", "که", "تا", "باید") || System.Text.RegularExpressions.Regex.IsMatch(m["x"], @"(?<!\p{L})به\s")) return null;
-        var said = System.Text.RegularExpressions.Regex.Replace(m["x"], @"^(?:هر\s*یک|هر\s*کدام|همه|تمام|موارد)\s+(?:از\s+)?(?:موارد\s+)?", "");
+        if (m.Bracketed || m.Words("x").Count() > 30 || m.Holds("x", "را", "که", "تا", "باید") || Patterns.IsMatch(m["x"], @"(?<!\p{L})به\s")) return null;
+        var said = Patterns.Replace(m["x"], @"^(?:هر\s*یک|هر\s*کدام|همه|تمام|موارد)\s+(?:از\s+)?(?:موارد\s+)?", "");
         var things = said.Split(['،', ','], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
         if (things.Count == 0) return null;
         things = [.. things.SkipLast(1), .. things[^1].Split(" و ", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)];
-        things = [.. things.Select(x => System.Text.RegularExpressions.Regex.Replace(x.StartsWith("و ", StringComparison.Ordinal) ? x[2..] : x, @"\s+(?:خود|خودش|او|وی|کارمند|متقاضی)$", ""))];
+        things = [.. things.Select(x => Patterns.Replace(x.StartsWith("و ", StringComparison.Ordinal) ? x[2..] : x, @"\s+(?:خود|خودش|او|وی|کارمند|متقاضی)$", ""))];
         // («به خرید و انبار نمره می‌دهند»: offices, not what is judged of them)
         if (things.Count is < 2 or > 12 || things.Any(x => ComposerText.Words(x) is { Length: 0 or > 5 } or ["درخواست" or "پرونده" or "طرح" or "پیشنهاد", ..]) || m.Named("x") is { Guess: false }) return null;
         var limits = m.Has("num") && m.Has("num2") ? $" ({m["num"]} تا {m["num2"]})" : "";

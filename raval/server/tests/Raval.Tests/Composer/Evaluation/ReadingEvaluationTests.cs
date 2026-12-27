@@ -144,15 +144,15 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [Fact]
     public void No_pattern_tries_a_long_run_every_way()
     {
-        var patterns = typeof(StagesText).Assembly.GetTypes().Where(t => t.Namespace?.StartsWith("Raval.Modules.Composer", StringComparison.Ordinal) == true)
-            .SelectMany(t => t.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.DeclaredOnly)
-                .Where(m => m.ReturnType == typeof(System.Text.RegularExpressions.Regex) && m.GetParameters().Length == 0)
-                .Select(m => (Name: $"{t.Name}.{m.Name}", Made: (System.Text.RegularExpressions.Regex)m.Invoke(null, null)!))).ToList();
+        var patterns = Composer();
         Assert.True(patterns.Count > 150, $"{patterns.Count}");
         const int most = ComposerService.MaxDescription;
         string[] runs = [new(' ', most), new('\t', most), new('\u00a0', most), new('ا', most), new('۱', most), new('\u200c', most), .. new[] { "ثبت درخواست", "کارمند، ", "مبلغ (", "" }.Select(x => x + new string(' ', most - 20) + "تأیید")];
         var slow = new ConcurrentBag<string>();
-        Parallel.ForEach(patterns, x =>
+        // (line breaks however written, as no reading gives them — it folds them, PlainText.Fold — but a pattern of its own may meet them)
+        runs = [.. runs, new('\n', most), string.Concat(Enumerable.Repeat("\r\n", most / 2)), "۱. ثبت درخواست" + new string('\n', most - 20), "و" + new string('\n', most - 20)];
+        // (half the processors: the suite's other tests go on beside it)
+        Parallel.ForEach(patterns, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, x =>
         {
             var own = System.Text.RegularExpressions.Regex.Matches(x.Made.ToString(), @"\p{L}+").Select(m => m.Value).Where(w => w.Length > 1 && w[0] > 0x600).Concat(["می‌شود", "→", "۵ و", "کلمه‌ها", ":", "(", "- "]).Distinct();
             // (the pattern itself with a limit of time: some seconds are the suite's other tests on every processor)
@@ -162,6 +162,73 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
                 catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { slow.Add($"{x.Name} on «{text[..Math.Min(40, text.Length)]}…»"); break; }
         });
         Assert.True(slow.IsEmpty, string.Join("\n", slow));
+    }
+
+    /// <summary>Every pattern of the composer on line breaks, blank lines and blanks of every kind with what lists and joins things («- »، «۱. »،
+    /// «و »، «، »), over and over and folded as the reading folds them (<see cref="PlainText.Fold"/>), on half the longest text and on the longest:
+    /// none takes much more than twice as long on twice the text, as a pattern that tries a run every way would (R7-COST-1…5). The patterns
+    /// of those findings read such runs as they are written too, a run as long as the text after their own words: they take a run once.</summary>
+    [Fact]
+    public void No_pattern_grows_faster_than_its_text()
+    {
+        var patterns = Composer();
+        const int most = ComposerService.MaxDescription;
+        string[] units = ["\n", "\r\n", "\n\n- ", "\n- ", "\n۱. ", "\n۲- ", "\n• ", "- \n", "۱. \n", "و ", "و\n", "و  ", "، ", "،\n", "؛ ", ". ", ".\n", ": ", ":\n", "یا ", "سپس \n", "\t", "\u00a0", "\u200c ", " \u200c", " \n \n", "  "];
+        List<Func<int, string>> folded = [.. units.Select(u => (Func<int, string>)(n => PlainText.Fold(string.Concat(Enumerable.Repeat(u, n / u.Length)))))];
+        string[] heads = ["کارمند درخواست را ثبت می‌کند.", "فرم درخواست توش", "فرم درخواست داخلش", "کارمند و", "مرحله اول:", "مرحله ۱:", "مرحله اول", "- مرحله ۲", "کارمند درخواست را ثبت می‌کند. آغازگر", "ضمنا", "درخواست را", "ثبت درخواست با", "فرم درخواست شامل", "تا ۲۰۰ میلیون خرد، بالای ۲۰۰ میلیون کلان", "- ", "۱.", "و", "،"];
+        string[] tails = ["مدیر تأیید می‌کند.", "x", "", "را ثبت می‌کند"];
+        string[] blanks = ["\n", "\r\n", " ", "\t", "\u00a0", "\u200c", "\n ", " \n"];
+        List<Func<int, string>> written = [.. heads.SelectMany(h => blanks.SelectMany(b => tails.Select(t => (Func<int, string>)(n => h + string.Concat(Enumerable.Repeat(b, Math.Max(0, n - h.Length - t.Length) / b.Length)) + t))))];
+        string[] findings = ["Bands.Said", "FormsText.Inside", "WhoseText.Brings", "WhoseText.Quoted", "StartText.Starter", "StartText.Told", "StartText.By", "StartText.Registered"];
+        Assert.All(findings, f => Assert.Contains(patterns, x => x.Name == f));
+        var slow = new ConcurrentBag<string>();
+        // (half the processors: the suite's other tests go on beside it)
+        Parallel.ForEach(patterns, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, x =>
+        {
+            // (a pattern without a limit of its own is tried with one)
+            var made = x.Made.MatchTimeout == System.Text.RegularExpressions.Regex.InfiniteMatchTimeout ? new System.Text.RegularExpressions.Regex(x.Made.ToString(), x.Made.Options, TimeSpan.FromSeconds(5)) : x.Made;
+            foreach (var make in findings.Contains(x.Name) ? folded.Concat(written) : folded)
+                if (Grows(made, make(most / 2), make(most)) is { } grows) { slow.Add($"{x.Name}: {grows} on «{Shown(make(most))}»"); break; }
+        });
+        Assert.True(slow.IsEmpty, string.Join("\n", slow));
+    }
+
+    private static string Shown(string text) => (text.Length <= 60 ? text : text[..30] + "…" + text[^20..]).Replace("\r", "\\r", StringComparison.Ordinal).Replace("\n", "\\n", StringComparison.Ordinal);
+
+    /// <summary>The composer's patterns, by their names.</summary>
+    internal static List<(string Name, System.Text.RegularExpressions.Regex Made)> Composer() =>
+        [.. typeof(StagesText).Assembly.GetTypes().Where(t => t.Namespace?.StartsWith("Raval.Modules.Composer", StringComparison.Ordinal) == true)
+            .SelectMany(t => t.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.DeclaredOnly)
+                .Where(m => m.ReturnType == typeof(System.Text.RegularExpressions.Regex) && m.GetParameters().Length == 0)
+                .Select(m => (Name: $"{t.Name}.{m.Name}", Made: (System.Text.RegularExpressions.Regex)m.Invoke(null, null)!)))];
+
+    /// <summary>How a pattern takes longer on a text than on its half, where that is more than three times as long and more than a few
+    /// milliseconds; null where it is not. The best of three of each, one after the other, and of five more where it seems to grow: what
+    /// the other tests take is in both.</summary>
+    private static string? Grows(System.Text.RegularExpressions.Regex made, string half, string whole)
+    {
+        if (Took(made, whole) is not { } once) return "past its time";
+        if (once.TotalMilliseconds < 10) return null;
+        foreach (var times in new[] { 3, 5 })
+        {
+            double a = double.MaxValue, b = double.MaxValue;
+            for (var i = 0; i < times; i++)
+            {
+                if (Took(made, half) is not { } h || Took(made, whole) is not { } w) return "past its time";
+                (a, b) = (Math.Min(a, h.TotalMilliseconds), Math.Min(b, w.TotalMilliseconds));
+            }
+            if (b <= 3 * a || b <= 20) return null;
+            if (times == 5) return $"{a:0.0} ms, then {b:0.0} ms on twice the text";
+        }
+        return null;
+    }
+
+    private static TimeSpan? Took(System.Text.RegularExpressions.Regex made, string text)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        try { _ = made.Matches(text).Count; }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { return null; }
+        return watch.Elapsed;
     }
 
     private static string Spoil(string text, Random rnd)

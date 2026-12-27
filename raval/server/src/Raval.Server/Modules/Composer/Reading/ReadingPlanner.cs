@@ -1798,14 +1798,14 @@ internal sealed partial class ReadingPlanner
     private const string NameEnds = @"(?=\s*[،,؛.:!؟\n]|\s+(?:یک|یه|این|دو|سه|چهار|پنج|هر\s+(?:بار|دفعه|روز|ماه|هفته)|همیشه|خیلی|کلی|معمولا\p{M}*|مشکل|به\s+شرح|به\s+ترتیب|به\s+این|بدین|از\s+تاریخ|از\s+این|درخواست|درخواستی|درخواستش|در\s+سامانه|گردش|روال|فرایند|فرآیند|نامه|باید|الان|می[\s\u200c]\p{L}+|میخوا\p{L}+|را|رو|فرم|مورد\s+نیاز|پیشنهاد\s+می|لازم|به\s+صورت|" + Modern + @"|بساز\p{L}*|درست\s+کن\p{L}*|طراحی\s+کن\p{L}*|ایجاد\s+کن\p{L}*|تعریف\s+کن\p{L}*)(?!\p{L}))";
     private const string Modern = @"(?:اتوماتیک|مکانیزه|سیستمی|خودکار|الکترونیکی?|دیجیتالی?|آنلاین|اینترنتی|غیر\s?حضوری|یکپارچه|هوشمند)";
     /// <summary>«گردش کار رسیدگی به پیشنهاد کارکنان را بساز»، «یک روال برای بازدید مدرسه‌ها می‌خواهم».</summary>
-    [GeneratedRegex(@"(?<!\p{L})" + Flow + @"(?:\s+(?:ساده|کامل|جدید|مناسب|ما))*\s+(?:برای\s+|جهت\s+)?(?!(?:داشته|لازم|نیاز|درست|بساز\p{L}*|طراحی|تعریف|ایجاد|می[\s\u200c]?\p{L}+)\s)(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{3,69}?)" + NameEnds)] private static partial Regex FlowOf();
+    [GeneratedRegex(@"(?<!\p{L})" + Flow + @"(?:\s+(?:ساده|کامل|جدید|مناسب|ما))*\s+(?:برای\s+|جهت\s+)?(?!(?:داشته|لازم|نیاز|درست|بساز\p{L}*|طراحی|تعریف|ایجاد|می[\s\u200c]?\p{L}+)\s)(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{3,69}?)" + NameEnds, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex FlowOf();
     /// <summary>«برای رزرو ویلای بانک در شمال یک فرایند می‌خواهم»، «کارکنان برای اجارهٔ ویلا درخواست می‌دهند».</summary>
-    [GeneratedRegex(@"(?<!\p{L})(?:برای|واسه|جهت|به[\s\u200c]منظور)\s+(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{3,69}?)" + NameEnds)] private static partial Regex ForWhat();
+    [GeneratedRegex(@"(?<!\p{L})(?:برای|واسه|جهت|به[\s\u200c]منظور)\s+(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{3,69}?)" + NameEnds, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex ForWhat();
     /// <summary>«موضوع پیشنهادهای کارمندهاست»، «امحای کارتن‌های بایگانی به ترتیب زیر انجام می‌شود»، «می‌خواهم سوخت‌رسانی به ژنراتورها نظم بگیرد».</summary>
-    [GeneratedRegex(@"^\s*موضوع\s+(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{3,59}?)(?:ست|\s+است|ه)?\s*[.\n]|(?:^|[.\n؛،])\s*(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{5,69}?)\s+(?:به\s+(?:شرح|ترتیب)\s+زیر|به\s+این\s+(?:ترتیب|شکل|صورت)|بدین\s+(?:ترتیب|شکل|صورت)|این[\s\u200c]?(?:طور|طوری|جوری|گونه))\s|(?:نیاز\s+داریم|می[\s\u200c]?خواهیم|می[\s\u200c]?خواهم|می[\s\u200c]?خوام|می[\s\u200c]?خوایم|قرار\s+است)\s+(?:که\s+)?(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{5,59}?)\s+(?:را\s+|رو\s+)?(?:(?:به\s+صورت\s+)?" + Modern + @"\s+(?:انجام\s+)?(?:شود|بشه|بشود|کنیم|کنم|باشد|بشن))|می[\s\u200c]?خواهم\s+(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{5,59}?)\s+(?:نظم|سر\s+و\s+سامان|سامان)\s+بگیر")] private static partial Regex Subject();
+    [GeneratedRegex(@"^\s*موضوع\s+(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{3,59}?)(?:ست|\s+است|ه)?\s*[.\n]|(?:^|[.\n؛،])\s*(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{5,69}?)\s+(?:به\s+(?:شرح|ترتیب)\s+زیر|به\s+این\s+(?:ترتیب|شکل|صورت)|بدین\s+(?:ترتیب|شکل|صورت)|این[\s\u200c]?(?:طور|طوری|جوری|گونه))\s|(?:نیاز\s+داریم|می[\s\u200c]?خواهیم|می[\s\u200c]?خواهم|می[\s\u200c]?خوام|می[\s\u200c]?خوایم|قرار\s+است)\s+(?:که\s+)?(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{5,59}?)\s+(?:را\s+|رو\s+)?(?:(?:به\s+صورت\s+)?" + Modern + @"\s+(?:انجام\s+)?(?:شود|بشه|بشود|کنیم|کنم|باشد|بشن))|می[\s\u200c]?خواهم\s+(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{5,59}?)\s+(?:نظم|سر\s+و\s+سامان|سامان)\s+بگیر", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Subject();
     /// <summary>«کارمندی که گواهی اشتغال به کار لازم دارد»: what they want.</summary>
-    [GeneratedRegex(@"(?<!\p{L})(?:کارمندی|کارمندانی|همکاری|همکارانی|مشتری|کسی|هرکی|هر\s+کی|هرکس|هر\s+کس|هر\s+کسی|شخصی|کارکنانی)[\s\u200c]+(?:که\s+)?(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{3,49}?)\s+(?:لازم\s+(?:دارد|دارند|داره|دارن|داشت)|می[\s\u200c]?خواهد|می[\s\u200c]?خواهند|می[\s\u200c]?خواد|می[\s\u200c]?خوان|نیاز\s+دار\p{L}+)(?!\p{L})")] private static partial Regex Wanted();
-    [GeneratedRegex(@"^(?:(?:راه[\s\u200c]?اندازی\s+)?(?:فرایند|فرآیند|روال|گردش[\s\u200c]*کار)|یکسان[\s\u200c]?سازی|ساماندهی|سامان[\s\u200c]?دادن\s+به|بهبود|تسریع(?:\s+در)?|انجام|ثبت\s+و\s+پیگیری)\s+")] private static partial Regex Purpose();
+    [GeneratedRegex(@"(?<!\p{L})(?:کارمندی|کارمندانی|همکاری|همکارانی|مشتری|کسی|هرکی|هر\s+کی|هرکس|هر\s+کس|هر\s+کسی|شخصی|کارکنانی)[\s\u200c]+(?:که\s+)?(?<n>[^\s،,؛.:!؟«»()][^،,؛.:!؟\n«»()]{3,49}?)\s+(?:لازم\s+(?:دارد|دارند|داره|دارن|داشت)|می[\s\u200c]?خواهد|می[\s\u200c]?خواهند|می[\s\u200c]?خواد|می[\s\u200c]?خوان|نیاز\s+دار\p{L}+)(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Wanted();
+    [GeneratedRegex(@"^(?:(?:راه[\s\u200c]?اندازی\s+)?(?:فرایند|فرآیند|روال|گردش[\s\u200c]*کار)|یکسان[\s\u200c]?سازی|ساماندهی|سامان[\s\u200c]?دادن\s+به|بهبود|تسریع(?:\s+در)?|انجام|ثبت\s+و\s+پیگیری)\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Purpose();
 
     /// <summary>What the text asks the process for, in its opening words.</summary>
     private string? AskedFor()
@@ -1828,16 +1828,16 @@ internal sealed partial class ReadingPlanner
     private static string? Fits(string words)
     {
         var name = Purpose().Replace(PersianText.Clean(words).Trim(), "");
-        name = Regex.Replace(name, @"\s+(?:ما|خود|خودش|هم|نیز|زیر|یک|بانک\s+ما)$", "");
+        name = Patterns.Replace(name, @"\s+(?:ما|خود|خودش|هم|نیز|زیر|یک|بانک\s+ما)$", "");
         // («هزینه‌هایش»: whose they are is no name)
-        name = Regex.Replace(name, @"(?<=\p{L}[\u200c]?ها)(?:ی?(?:ش|شان|شون))$", "");
+        name = Patterns.Replace(name, @"(?<=\p{L}[\u200c]?ها)(?:ی?(?:ش|شان|شون))$", "");
         var said = ComposerText.Words(name).Select(Lexicon.Read).ToList();
         if (said.Count(w => w is not ("ها" or "های" or "هایی" or "ی")) is < 2 or > 10) return null;
         // («تأیید پوستر تبلیغاتی شعبه‌ها», but not «تأیید مدیر مالی»)
         if (said is ["تایید" or "بررسی", var of, _, ..] && !Lexicon.Jobs.Contains(of) && !Lexicon.Work.Contains(of) && of is not ("ان" or "این" or "درخواست" or "پرونده" or "نهایی" or "اولیه" or "مدارک") && !said.Any(w => Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "را" or "که" or "به" or "از" or "توسط")) return PlanParser.Short(name, 120);
         if (said[0] is "هر" or "شامل" or "دارای" or "همه" or "این" or "ان" or "من" or "ما" or "خود" or "کسی" or "بقیه" or "سایر" or "مرحله" or "تایید" or "بررسی" or "اطلاع" or "تک" or "وقتی" or "اگر" or "کار" or "کارها" or "چی" or "چه" or "چیست" or "همین" or "همان" or "مثال" or "اینکه" or "انکه" or "کارهای" or "از" or "به" or "در" or "با" or "تا" or "یک" or "برای" or "بین" or "نفر" or "زیر" or "ذیل" or "ان‌ها") return null;
         // «نامه‌ای خطاب به …»، «حساب‌هایی که …»: one of them, not the name of all
-        if (Regex.IsMatch(name, @"^\p{L}+(?:\u200cای|\u200c?هایی)(?:\s|$)")) return null;
+        if (Patterns.IsMatch(name, @"^\p{L}+(?:\u200cای|\u200c?هایی)(?:\s|$)")) return null;
         if (said.Any(w => Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "را" or "که" or "باید")) return null;
         if (said[^1] is "به" or "از" or "در" or "با" or "و" or "برای" or "تا" or "یا") return null;
         // «برای مشتری …»: for whom
@@ -1894,7 +1894,7 @@ internal sealed partial class ReadingPlanner
             if (words.Count >= 2) return PlanParser.Short(text.Raw(words), 120);
             // «شکایت خود را»: whose it is («درخواست متقاضی» says nothing)
             if (words.Count == 1 && text.Word(words[0]) is not ("درخواست" or "فرم" or "تقاضا" or "اطلاعات") && start.Who.FirstOrDefault()?.Actor is { Kind: ActorKinds.Initiator } who)
-                return PlanParser.Short((text.Tokens[words[0]].Ending is { } own ? text.Source[text.Tokens[words[0]].Start..(text.Tokens[words[0]].End - own.Length)].TrimEnd('\u200c') : text.Raw(words)) + " " + Regex.Replace(who.Text, @"^(?:هر\s+یک\s+از|هریک\s+از|یکی\s+از|هر)\s+", ""), 120);
+                return PlanParser.Short((text.Tokens[words[0]].Ending is { } own ? text.Source[text.Tokens[words[0]].Start..(text.Tokens[words[0]].End - own.Length)].TrimEnd('\u200c') : text.Raw(words)) + " " + Patterns.Replace(who.Text, @"^(?:هر\s+یک\s+از|هریک\s+از|یکی\s+از|هر)\s+", ""), 120);
         }
         // «کارمند قرارداد را ثبت می‌کند»، «کارمند کالا را سفارش می‌دهد»: what is done with it
         foreach (var c in start.Clauses.Where(c => c.HasVerb && start.Who is [_]))

@@ -23,26 +23,26 @@ public static partial class HeuristicPlanner
     private const int MaxParts = 15;
     private const int NameLength = 60;
 
-    [GeneratedRegex(@"\n+|(?:^|\s)(?:[0-9۰-۹]+[\.\)\-])\s+|\s(?:سپس|بعد از آن|پس از آن|و بعد|در نهایت|و در پایان|و سپس)\s|[.؛;]\s*")]
+    [GeneratedRegex(@"\n+|(?:^|\s)(?:[0-9۰-۹]+[\.\)\-])\s+|\s(?:سپس|بعد از آن|پس از آن|و بعد|در نهایت|و در پایان|و سپس)\s|[.؛;]\s*", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex StepSplit();
 
-    [GeneratedRegex(@"^\s*(?:و\s+)?(?:اگر|در\s+صورتی\s*که|درصورتی[\u200c ]?که|چنانچه|هرگاه|در\s+صورت|در\s+غیر\s+این\s+صورت)(?=\s|$)")]
+    [GeneratedRegex(@"^\s*(?:و\s+)?(?:اگر|در\s+صورتی\s*که|درصورتی[\u200c ]?که|چنانچه|هرگاه|در\s+صورت|در\s+غیر\s+این\s+صورت)(?=\s|$)", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex ConditionLead();
 
     // (the field is words — up to twelve — between runs of space, so a run is read once: a field of any letters, spaces
     // included, had the text tried every way of cutting a run of spaces in three, minutes for one long run after «اگر»)
-    [GeneratedRegex(@"(?:^|\s)(?:اگر|در\s+صورتی\s*که|درصورتی[\u200c ]?که|چنانچه|هرگاه)\s+(?<field>[^\s،,]+(?:\s+[^\s،,]+){0,11}?)\s+(?<op>بیش\s+از|بیشتر\s+از|بالاتر\s+از|بالای|فراتر\s+از|کم[\u200c ]?تر\s+از|پایین[\u200c ]?تر\s+از|زیر|حداقل|دست[\u200c ]?کم|حداکثر|برابر\s+با|برابر|مساوی\s+با|مساوی)\s+(?<value>[0-9۰-۹][0-9۰-۹٬,\.]*(?:\s*(?:هزار|میلیون|میلیارد))*(?:\s*(?:ریال|تومان|روز|ماه|سال|درصد))?)(?:\s+(?:بود|باشد|شد|است|بشود|گردد|باشند))?")]
+    [GeneratedRegex(@"(?:^|\s)(?:اگر|در\s+صورتی\s*که|درصورتی[\u200c ]?که|چنانچه|هرگاه)\s+(?<field>[^\s،,]+(?:\s+[^\s،,]+){0,11}?)\s+(?<op>بیش\s+از|بیشتر\s+از|بالاتر\s+از|بالای|فراتر\s+از|کم[\u200c ]?تر\s+از|پایین[\u200c ]?تر\s+از|زیر|حداقل|دست[\u200c ]?کم|حداکثر|برابر\s+با|برابر|مساوی\s+با|مساوی)\s+(?<value>[0-9۰-۹][0-9۰-۹٬,\.]*(?:\s*(?:هزار|میلیون|میلیارد))*(?:\s*(?:ریال|تومان|روز|ماه|سال|درصد))?)(?:\s+(?:بود|باشد|شد|است|بشود|گردد|باشند))?", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex AmountCondition();
 
-    [GeneratedRegex(@"^\s*(?:و\s+)?(?:در\s+صورت\s+(?:تأیید|تایید|موافقت)|اگر\s+(?:تأیید|تایید|موافقت)\s+(?:شد|کرد|کند|شود))(?=\s|$|،|,)")]
+    [GeneratedRegex(@"^\s*(?:و\s+)?(?:در\s+صورت\s+(?:تأیید|تایید|موافقت)|اگر\s+(?:تأیید|تایید|موافقت)\s+(?:شد|کرد|کند|شود))(?=\s|$|،|,)", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex OnApproval();
 
-    [GeneratedRegex(@"^\s*(?:و\s+)?(?:در\s+صورت\s+(?:رد|عدم\s+(?:تأیید|تایید|موافقت))|اگر\s+رد\s+(?:شد|کرد|کند|شود)|در\s+غیر\s+این\s+صورت)(?=\s|$|،|,)")]
+    [GeneratedRegex(@"^\s*(?:و\s+)?(?:در\s+صورت\s+(?:رد|عدم\s+(?:تأیید|تایید|موافقت))|اگر\s+رد\s+(?:شد|کرد|کند|شود)|در\s+غیر\s+این\s+صورت)(?=\s|$|،|,)", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex OnRejection();
 
-    [GeneratedRegex(@"\((?<l>[^()]{2,300})\)")] private static partial Regex Parenthesised();
+    [GeneratedRegex(@"\((?<l>[^()]{2,300})\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Parenthesised();
 
-    [GeneratedRegex(@"(?:شامل|با\s+فیلدهای|با\s+موارد|دارای|با\s+اطلاعات|اطلاعاتی\s+(?:مانند|مثل|چون)|مانند|مثل)\s*[:：]?\s*(?<l>[^.؛;\n()]+)")]
+    [GeneratedRegex(@"(?:شامل|با\s+فیلدهای|با\s+موارد|دارای|با\s+اطلاعات|اطلاعاتی\s+(?:مانند|مثل|چون)|مانند|مثل)\s*[:：]?\s*(?<l>[^.؛;\n()]+)", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Introduced();
 
     private static readonly HashSet<string> Verbs =
@@ -64,6 +64,14 @@ public static partial class HeuristicPlanner
     /// <summary>The steps (and a name) from the description and the person's later instructions, which are read as more
     /// sentences.</summary>
     public static ComposerPlan Plan(string description, IReadOnlyList<string> instructions, CatalogSnapshot? catalog, string? name, CancellationToken ct = default)
+    {
+        // (what says nothing is folded first, as for the rules; a text that takes a pattern past its time gives no steps, and the person
+        // writes it again: nothing is thrown at them)
+        try { return Sentences(Reading.PlainText.Fold(description), [.. instructions.Select(Reading.PlainText.Fold)], catalog, name, ct); }
+        catch (RegexMatchTimeoutException) { return new ComposerPlan { Name = Clean(name) ?? "فرایند پیشنهادی" }; }
+    }
+
+    private static ComposerPlan Sentences(string description, IReadOnlyList<string> instructions, CatalogSnapshot? catalog, string? name, CancellationToken ct)
     {
         var (title, body) = Title(description);
         var text = string.Join("\n", new[] { body }.Concat(instructions));

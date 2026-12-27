@@ -58,6 +58,10 @@ internal sealed class ActorReader
 
     /// <summary>The words read only name people («مسئول: مالی»).</summary>
     private bool _labelled;
+    /// <summary>How the last reading left <see cref="_labelled"/>, which the next one may go by: kept and set again by whoever keeps what a clause gave (<see cref="WaysText"/>).</summary>
+    internal bool Labelled { get => _labelled; set => _labelled = value; }
+    /// <summary>How many other words for somebody the readings have learnt («متقاضی (کارمند گزارش‌دهنده)»): only ever more.</summary>
+    internal int Learned => _aliases.Count;
     /// <summary>A short name is being looked for in what was said before it.</summary>
     private bool _shortened;
 
