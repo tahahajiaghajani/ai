@@ -22,7 +22,7 @@ internal static partial class KindsText
     [GeneratedRegex(Begin + @"(?:(?<all>انواع|اقسام)|(?<many>سطوح|درجات))(?>\s+)(?<x>" + Word + @"(?:(?>\s+)(?!(?:به|است|عبارت|شامل|و|در)" + End + ")" + Word + "){0,2})")] private static partial Regex AllKinds();
     [GeneratedRegex(Begin + "(?<l>" + Typed + @"(?:[\s\u200c]?های)?(?>\s+)(?!(?:به|است|و|در|بر)" + End + ")" + Word + @"(?:(?>\s+)(?!(?:به|است|و|در|بر|این|متفاوت|فرق|جدا)" + End + ")" + Word + ")?)")] private static partial Regex ByKind();
     [GeneratedRegex(@"^(?>\s*)(?:اگر|اگه|چنانچه|در(?>\s+)صورتی(?>[\s\u200c]*)که)(?>\s+)")] private static partial Regex If1();
-    [GeneratedRegex(@"(?>[\s،,]+)(?:و(?>\s+))?(?=(?:اگر|اگه|چنانچه)\s)")] private static partial Regex AndIf();
+    [GeneratedRegex(@"(?<![\s،,])(?>[\s،,]+)(?:و(?>\s+))?(?=(?:اگر|اگه|چنانچه)\s)")] private static partial Regex AndIf();
     [GeneratedRegex(Begin + @"(?:وگرنه|و(?>\s+)گرنه|در(?>\s+)غیر(?>\s+)(?:این|اینصورت|آن))")] private static partial Regex Else1();
     /// <summary>Words before several names that are no thing of kinds: stages, offices, days.</summary>
     private static readonly HashSet<string> NoSort = Lexicon.Set("مرحله گام قدم بخش قسمت فرم روز ماه هفته نوبت بار شعبه واحد اداره معاونت دایره کمیته مدیریت آقای خانم");

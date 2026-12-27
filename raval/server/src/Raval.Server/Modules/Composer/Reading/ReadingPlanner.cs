@@ -1627,8 +1627,9 @@ internal sealed partial class ReadingPlanner
             var about = new Clause { At = [.. clause.At.TakeWhile(i => _reading.Text.Word(i) is not ("نیازی" or "نیاز"))] };
             var said = p.When is { } when ? ConditionReader.Read(_reading, when, _labels) : ConditionReader.Read(_reading, about, _labels);
             if (said is not { OnOutcome: false, Fact: null } || PlanParser.Opposite(said.Condition) is not { } needed) continue;
-            // («… نیازی به تأیید ندارد», after «مدیر مستقیم تأیید می‌کند. اگر … بیشتر از ۵ روز باشد مدیر منابع انسانی هم …»: no approval at all; one that is asked for more than that anyway stays as it is)
-            foreach (var free in p.Who.Count == 0 && target.Step.Kind == StepKinds.Approval ? steps.Where(s => s.Step.Kind == StepKinds.Approval) : [target])
+            // («… نیازی به تأیید ندارد», after «مدیر مستقیم تأیید می‌کند. اگر … بیشتر از ۵ روز باشد مدیر منابع انسانی هم …»: no approval at all, not only «بررسی حقوقی»; one that is asked for more than that anyway stays as it is)
+            var any = p.Who.Count == 0 && target.Step.Kind == StepKinds.Approval && clause.At.Select(_reading.Text.Word).SkipWhile(w => w is not ("نیازی" or "نیاز")).Skip(2).TakeWhile(w => !Lexicon.Negative.Contains(w)).All(Lexicon.Approve.Contains);
+            foreach (var free in any ? steps.Where(s => s.Step.Kind == StepKinds.Approval) : [target])
                 // (in a way of a decision that such a case never goes)
                 if (free != target && PlanParser.Flatten(Plan.Steps).SelectMany(s => s.Branches).FirstOrDefault(b => b.Steps.Contains(free.Step))?.When is { } way && ConditionRanges.Of(way, said.Condition) == ConditionRelation.Apart) continue;
                 else if (free.Step.OnlyIf is not { } has) free.Step.OnlyIf = needed;

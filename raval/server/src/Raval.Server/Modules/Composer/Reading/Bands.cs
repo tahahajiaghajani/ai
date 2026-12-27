@@ -26,11 +26,13 @@ internal sealed partial class Bands
     /// <summary>What says that an amount is called so.</summary>
     private const string IsCalled = @"(?:" + Are + @"|(?:محسوب|تلقی|نامیده|گفته|(?:به(?>\s+))?حساب)(?>\s+)می[\s\u200c]?(?:شود|شوند|شه|شن|آید|آیند|کنیم)" + End + @"|می[\s\u200c]?(?:دانیم|گوییم|نامیم|گیم)" + End + @"|در(?>\s+)نظر(?>\s+)می[\s\u200c]?گیریم" + End + ")";
     /// <summary>A word for a kind, or for what it is a kind of: none of an amount, and none that joins.</summary>
-    private const string Name = @"(?!(?:" + Compares + @"|و|یا|را|رو|به|با|در|که|هم|باید|ن?می(?:\u200c?(?:گوییم|گیم|نامیم|دانیم|گیریم|شود|شوند|شه|شن|آید|آیند|کنیم))?|آن|ان|این|اون|اگر|اگه|چنانچه|یعنی|همان|محسوب|تلقی|نامیده|گفته|حساب|هزار|میلیون|میلیارد|تومان|تومن|ریال|یورو|دلار|درصد|دقیقه|روز|هفته|ماه|سال|ساعت|نفر|است|هست|هستند|باشد|باشه|بود)" + End + ")" + Word;
-    private const string If = @"(?:اگر|اگه|چنانچه)";
+    private const string Name = @"(?!(?:" + Compares + @"|و|یا|را|رو|به|با|در|که|هم|باید|ن?می(?:\u200c?(?:گوییم|گیم|نامیم|دانیم|گیریم|شود|شوند|شه|شن|آید|آیند|کنیم))?|آن|ان|این|اون|اگر|اگه|چنانچه|صورتی|صورت|غیر|وگرنه|بقیه|مابقی|یعنی|همان|محسوب|تلقی|نامیده|گفته|حساب|هزار|میلیون|میلیارد|تومان|تومن|ریال|یورو|دلار|درصد|دقیقه|روز|هفته|ماه|سال|ساعت|نفر|است|هست|هستند|باشد|باشه|بود)" + End + ")" + Word;
+    private const string If = @"(?:اگر|اگه|چنانچه|در(?>\s+)صورتی(?>[\s\u200c]*)که)";
+    /// <summary>What is left: «در غیر این صورت»، «بقیه».</summary>
+    private const string Rest = @"(?:در(?>\s+)غیر(?>\s+)این(?>[\s\u200c]*)صورت|و(?>\s*)گرنه|بقیه|مابقی)";
     private const string Be = @"(?:باشد|باشه|باشند|بود)" + End;
     /// <summary>How much in such a sentence: «تا ۲۰۰ میلیون تومان»، «بالاتر از آن».</summary>
-    private const string Much = @"(?<r>" + Compares + @"(?:(?:(?>\s+)" + Amount + @"){1,10}?|(?>\s+)(?:آن|ان|این|اون))|(?:بیشتر|بالاتر|کمتر)(?=\s" + Be + "))";
+    private const string Much = @"(?<r>" + Compares + @"(?:(?:(?>\s+)" + Amount + @"){1,10}?|(?>\s+)(?:آن|ان|این|اون))|(?:بیشتر|بالاتر|کمتر)(?=\s" + Be + ")|" + Rest + ")";
     /// <summary>What stands between two of them, a full stop too.</summary>
     private const string Then = @"(?>\s*)(?:[،,.؛](?>\s*))?(?:(?:و|ولی|اما)(?>\s+))?" + Begin;
     private const string First = @"(?:^|(?<=[.؛\n]))(?![^\S\n]*\n)(?>\s*)";
@@ -48,7 +50,7 @@ internal sealed partial class Bands
     [GeneratedRegex(@"[^.؟!\n؛;]+")] private static partial Regex Sentence();
     [GeneratedRegex(Begin + @"(?:بر[\s\u200c]?اساس|از(?>\s+)نظر|از(?>\s+)لحاظ|به(?>\s+)لحاظ|بر[\s\u200c]?حسب|با(?>\s+)توجه(?>\s+)به)(?>\s+)(?<y>" + Of + @"(?:(?>\s+)(?!(?:به|دسته|طبقه|تقسیم|سه|دو|چهار|چند|می)" + End + ")" + Word + @")?)")] private static partial Regex By();
     /// <summary>What somebody enters that has an amount, by its whole name: «تعداد همراهان»، «مدت سفر».</summary>
-    [GeneratedRegex(Begin + @"(?<y>" + Measured + @"(?:(?>\s+)(?!(?:و|را|رو|یا|هم|است|باشد|به|با|از|که|زیر|تا|بالای|بیش|بیشتر|بین|کمتر|ثبت|وارد|پر|تکمیل|درخواست(?>\s+)(?:را|می)|اعلام|مشخص|تعیین|انتخاب|می)" + End + ")" + Word + @"){0,3}?)(?=(?>\s*)(?:[،,.؛:()]|$)|(?>\s*)\n|(?>\s+)(?:و|را|رو|هم|ثبت|وارد|پر|تکمیل|درخواست|اعلام|مشخص|تعیین|انتخاب|می)" + End + ")")] private static partial Regex Entered();
+    [GeneratedRegex(Begin + @"(?<y>" + Measured + @"(?:(?>\s+)(?!(?:و|را|رو|یا|هم|است|باشد|به|با|از|که|زیر|تا|بالای|بیش|بیشتر|بین|کمتر|ثبت|وارد|پر|تکمیل|درخواست(?>\s+)(?:را|می)|اعلام|مشخص|تعیین|انتخاب|می)" + End + ")" + Word + @"){0,3}?)(?=(?>[^\S\n]*)(?:[،,.؛:()\n]|$)|(?>\s+)(?:و|را|رو|هم|ثبت|وارد|پر|تکمیل|درخواست|اعلام|مشخص|تعیین|انتخاب|می)" + End + ")")] private static partial Regex Entered();
     [GeneratedRegex(@"[0-9۰-۹]")] private static partial Regex Digit();
     [GeneratedRegex(@"\s(?:" + IsCalled + "|یعنی" + End + ")")] private static partial Regex IsSo();
 
@@ -111,7 +113,11 @@ internal sealed partial class Bands
         for (var k = 0; k < kinds.Count; k++)
         {
             // («بالاتر از آن»: of the last amount before it)
-            if (!Digit().IsMatch(ranges[k])) { if (last is null) { _of.Clear(); return null; } ranges[k] = (Below().IsMatch(ranges[k]) ? "زیر " : "بالای ") + last; }
+            if (!Digit().IsMatch(ranges[k]))
+            {
+                if (last is null) { _of.Clear(); return null; }
+                ranges[k] = (Below().IsMatch(ranges[k]) || Left().IsMatch(ranges[k]) && Above().IsMatch(ranges[k - 1]) ? "تا " : "بالای ") + last;
+            }
             last = Last().Match(ranges[k]) is { Success: true } amount ? amount.Value.Trim() : last;
             Add(kinds[k], ranges[k]);
         }
@@ -153,6 +159,7 @@ internal sealed partial class Bands
     [GeneratedRegex(@"[0-9۰-۹](?:(?!\s(?:تا|الی|و)\s)[^،,()])*$")] private static partial Regex Last();
     [GeneratedRegex("تومان|تومن|ریال")] private static partial Regex Currency();
     [GeneratedRegex(@"(?:هزار|میلیون|میلیارد)$")] private static partial Regex Scaled();
+    [GeneratedRegex("^" + Rest)] private static partial Regex Left();
     [GeneratedRegex(@"^(?:بالای|بیش\s+از|(?:بیشتر|بالاتر)(?:\s+از)?|حداقل)" + End)] private static partial Regex Above();
     [GeneratedRegex(@"^(?:زیر|کمتر(?:\s+از)?|پایین[\s\u200c]?تر\s+از|تا|حداکثر)" + End)] private static partial Regex Below();
 

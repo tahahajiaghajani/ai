@@ -162,7 +162,10 @@ Commit runs in the person's own request.
      told in a note and never stays among the words of what is entered: an hour of the day («تا ساعت ۱۴» is the end of that day, «تا ظهر روز بعد» a working day), a day of the calendar («تا آخر هفته»، «تا پنجم هر ماه»:
      none), a time before the case begins («حداکثر تا ظهر روز کاری قبل»).
    - `StartText`: the start told after what follows it («مدیر مستقیم تأیید می‌کند … درخواست را خود کارمند ثبت می‌کند»، «ثبت درخواست با کارشناس هر واحد است»، «شروع‌کننده کارمند است») goes before the first
-     sentence that says what is done; read where it stands it would be the last step, and somebody else would begin the case. Whoever asks begins it even where a review is told before. Registered in an office («نامه دادگاه در دبیرخانه ثبت می‌شود با شماره و تاریخ نامه») is begun by that office, and so a fault somebody reports
+     sentence that says what is done; read where it stands it would be the last step, and somebody else would begin the case. Whoever asks begins it even where a review is told before, after somebody else has registered what was approved, and
+     with what they enter between who and the verb («درخواست را کارمند با مقصد و تاریخ ثبت می‌کند»، «این فرایند با ثبت درخواست توسط کارمند … شروع می‌شود»، «ابتدا کارمند …»). What is only decided before («اگر مبلغ … مدیر مالی تأیید می‌کند
+     وگرنه رئیس شعبه»، a list of amounts and who approves each) begins nothing: whoever enters what is compared does. A report the employee writes at the end, where nobody says how it began, stays the end. «ثبت … توسط کارمند با مبلغ و شرح است» gives
+     the first form its fields. Registered in an office («نامه دادگاه در دبیرخانه ثبت می‌شود با شماره و تاریخ نامه») is begun by that office, and so a fault somebody reports
      («سرایدار خرابی ساختمان را گزارش می‌دهد»).
    - `KindsText`: **the kinds of a thing, however they are told**. They are choices of a piece of information — «نوع مرخصی (استحقاقی، استعلاجی، بدون حقوق)» —, and what becomes of each is read after them (`ChoiceText`).
      Three things say what they are, in this order:
@@ -172,12 +175,18 @@ Commit runs in the person's own request.
        نگهبانی …»). At least two are told of, or one and «بقیه را …». This is the way that needs no form of words, and it is why a list of fields or of papers is no list of kinds;
      - nothing but that («کارمند درخواست خرید می‌دهد. خرید جزئی را رئیس واحد و خرید عمده را کمیسیون معاملات تأیید می‌کند»): two cases of the thing that is asked for. What a thing is found to be («موجود بود … ناموجود بود»،
        «مدارک کامل باشد») and when it came are no kinds.
+     Told one to a line after a colon («وام ضروری: رئیس شعبه تأیید می‌کند.»، «۱- عادی: …»، «برای وام مسکن: …»; `KindsText.Lines`), under a heading («انواع وام:»، «سطوح دسترسی:»), after the information they are of or for the thing that is asked
+     for, they are the ways of one decision and no steps in a row; the name of a kind is nobody («مدیر سیستم: مدیر فناوری اطلاعات …»). Offices, stages and remarks before a colon stay what they are. A way that parts again in itself
+     («… مدیر مالی، وگرنه رئیس شعبه») is doubted.
      The choices stand beside the information they are of where it is entered already, by whatever name («نوع وام»، «طبقه‌بندی»، «شدت»، «کاربری ملک»; «سطحش» and «نوع آن» are of what was just spoken of); else whoever starts
      enters them, in a sentence before anything is told of one kind. How much one of them says of itself in the list («وام ضروری تا سقف ۵۰ میلیون») is no part of its name, and a note says where to put it.
      Kinds told one by one («یکی تازه می‌خواهد اجاره کند، یکی کلیدش را گم کرده، یکی هم وارث صاحب صندوق است») are named by what each is («اجاره»، «گم کردن کلید»، …), and «اولی»، «دومی»، «نوع سوم» are said by those names. People are kinds
      of people («نوع متقاضی») only where what is told later goes by them. **What one kind alone must bring** («از دومی تعهدنامه می‌گیریم، رئیس شعبه …»، «استعلاجی گواهی پزشک می‌خواهد»، «و برای شرکت‌ها تصویر آگهی تغییرات») is asked of
      whoever begins, in that case; two kinds that need the same thing share its condition («[نوع مشتری] = گم کردن کلید یا وارث»), and what somebody else enters by the same name in another case is a field of its own.
    - `Bands`: kinds that are only amounts («خریدها سه دسته‌اند: کوچک (زیر ۵۰۰ میلیون)، متوسط (…) و بزرگ (…)»، «تا ۲۰۰ میلیون خرد است و بالاتر از آن کلان») are asked of nobody: what is told of «خرید کوچک» is said of its amount.
+     So with the thing between the amount and the kind («تا ۵۰ میلیون خرید جزئی است و بالاتر از آن عمده»), the kind first («خرید جزئی یعنی تا …»), each in a sentence of its own, or with «اگر». «وام ضروری تا ۵۰ میلیون است و وام مسکن تا ۵۰۰ میلیون»
+     says how much each may be, and those are chosen. What is compared is the information entered whose unit fits («تا ۳ روز»: «مدت سفر»، not «تعداد همراهان»), of several the one of that thing or the whole («مبلغ کل»); where none or more than
+     one is left the sentence stays as it is and the reading is not sure. An amount of money nobody enters is «مبلغ», asked at the start with a note.
      «اگر مبلغ ۲۰۰ تا ۵۰۰ میلیون باشد» is «بین ۲۰۰ تا ۵۰۰».
    - `Moments`: **a time that is a day the case knows** — «تا تاریخ بازگشت»، «سه روز قبل از تاریخ سفر»، «در تاریخ شروع دسترسی را باز می‌کند»، «تا آن تاریخ»، «باید همان روز بررسی کند» — where that
      day stands among what somebody enters. Every pass of the reading knows how long somebody has, so such a time is written over as a length nobody says («۸۷۰۱ روز»), read as any other, and stands in
@@ -188,7 +197,7 @@ Commit runs in the person's own request.
      فرم: …»، «مرحله «ثبت سفارش»: نقش فروشنده، …»)، arrows («تأیید → مدیر مالی»)، notes of somebody and what they do and enter («کارشناس امنیت: ارزیابی ریسک (کم، متوسط، زیاد)، نظر»)، stages
      counted first and given to people by their number after it («چهار مرحله دارد: … . مسئول مرحله اول کارمند، …»)، and roles told of before anything is done («سه نقش داریم: …»). Each becomes
      what that somebody does («مدیر مالی تأیید می‌کند»), said where the step is told: at the stage of the list, at the sentence that tells the work without a doer, else where it stood.
-     Works given to several people one after another are each their own, though it is said once that they are («بررسی مدارک با کارشناس حقوقی است، صدور قرارداد با مسئول قراردادها و پرداخت با صندوق»).
+     Works given to several people one after another are each their own, though it is said once that they are («مسئول مرحله اول کارمند، مرحله دوم مسئول تدارکات و … است»، «بررسی مدارک با کارشناس حقوقی است، صدور قرارداد با مسئول قراردادها و پرداخت با صندوق»).
      Somebody found for a work («یک نفر را برای بازدید تعیین کند. آن شخص …») is «مسئول بازدید», a person who is picked there and does what is said of «آن شخص». A condition said without «اگر» gets
      one («بودجه بالای ۲۰۰ میلیون تومان باید مدیر مالی هم تأیید کند»، «اختلاف نظر اگر بود …»، «هر شعبه‌ای خرابی داشت …»).
      Stages may be counted from the second or the third on, the request standing for the first («رئیس شعبه در فرم اول … . فرم دوم مخصوص اداره پشتیبانی است: …»، «مرحله چهارم هم مال واحد … است که …»),
@@ -234,7 +243,8 @@ Commit runs in the person's own request.
      مدیرعامل هم لازم دارد»، «وام مسکن باید سه استعلام قیمت داشته باشد»، «سفر خارجی فقط با تأیید مدیرعامل ممکن است»), and the others by how many they are («بقیه»، «دو نوع دیگر»). Whoever is named by a choice does it in that case
      («بسته به نوع پیشنهاد، کارشناس فنی یا کارشناس مالی آن را ارزیابی می‌کند»). «هم» in a case is besides whoever approved before it. It is read before `WaysText` and once more after it, since what a way writes over may be a case.
    - `LadderText`: whose approval how much needs («تا ۵۰ میلیون … رئیس شعبه، تا ۲۰۰ میلیون … مدیر مالی و بالاتر از آن …»), in one
-     sentence or as a list, becomes one whole sentence per rung. Lengths of time are compared in days.
+     sentence or as a list, becomes one whole sentence per rung. Lengths of time are compared in days. «خرید کمتر از ۱۰ میلیون نیازی به تأیید رئیس واحد ندارد» is no rung: it takes that approval away below the amount, and without a name
+     every approval told before it; where nobody of that name approves, it is doubted.
    - `SpokenText`: a wish in speech («می‌خوام خودم بنویسم …، بعد مدیرم تأیید کنه»).
    - `NotesText`: tables, arrows, «کارمند: …» lines, headings with keys.
 2. **Words, sentences, clauses** (`ProcessText`): Persian ends a clause with its verb. Each clause is a statement, a condition

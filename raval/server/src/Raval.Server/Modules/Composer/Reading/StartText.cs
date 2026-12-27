@@ -180,7 +180,8 @@ internal static partial class StartText
 
         string Moved(List<Match> before, Match s, string? told = null, string? then = null)
         {
-            if (told is null) (told, then) = Parts(s.Value);
+            // (put first, it needs no «البته اول از همه»)
+            if (told is null) (told, then) = Parts(s.Value[Opening().Match(s.Value).Length..]);
             // (before the first sentence, not before the title; of a list without verbs, before the heading over it: «تأیید بر اساس مبلغ:»)
             var theirs = before.FindIndex(x => Theirs(x.Value));
             while (theirs > 0 && before[theirs - 1].Value.TrimEnd().EndsWith(':')) theirs--;

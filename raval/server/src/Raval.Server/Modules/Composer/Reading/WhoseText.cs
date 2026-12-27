@@ -109,8 +109,8 @@ internal static partial class WhoseText
     /// <summary>«درخواست بررسی می‌شود»: something done, by nobody named.</summary>
     [GeneratedRegex(@"\s(?<v>\S+\s+(?:می[\s\u200c]?)?(?:شود|گردد|شه|شوند|گیرد))$")] private static partial Regex Passive();
     /// <summary>The same anywhere in a sentence, what is done together with it too («بررسی و تأیید می‌شود»).</summary>
-    [GeneratedRegex(@"(?>\s+)(?<v>(?:(?:بررسی|کنترل|ارزیابی|بازبینی|رسیدگی|تأیید|تایید)(?>\s+)و(?>\s+))?(?<n>[\p{L}\u200c]+)(?>\s+)(?:می[\s\u200c]?)?(?:شود|گردد|شه|شوند|گیرد))(?=(?>\s*)(?:$|[،,])|(?>\s+)و(?>\s))")] private static partial Regex PassiveIn();
-    [GeneratedRegex(@"[،,](?>\s*)(?:و(?>\s+))?|(?>\s+)و(?>\s+)(?=(?:سپس|بعد|پس(?>\s+)از|در(?>\s+)نهایت|در(?>\s+)پایان)\s)")] private static partial Regex Parts();
+    [GeneratedRegex(@"(?<!\s)(?>\s+)(?<v>(?:(?:بررسی|کنترل|ارزیابی|بازبینی|رسیدگی|تأیید|تایید)(?>\s+)و(?>\s+))?(?<n>[\p{L}\u200c]+)(?>\s+)(?:می[\s\u200c]?)?(?:شود|گردد|شه|شوند|گیرد))(?=(?>\s*)(?:$|[،,])|(?>\s+)و(?>\s))")] private static partial Regex PassiveIn();
+    [GeneratedRegex(@"[،,](?>\s*)(?:و(?>\s+))?|(?<!\s)(?>\s+)و(?>\s+)(?=(?:سپس|بعد|پس(?>\s+)از|در(?>\s+)نهایت|در(?>\s+)پایان)\s)")] private static partial Regex Parts();
     /// <summary>«فرایند چهار مرحله دارد: ثبت درخواست، بررسی مدارک، تأیید و پرداخت», «مراحل: …».</summary>
     [GeneratedRegex(@"^(?<i>[^:\n]{0,80}?(?:مراحل|مرحله|گام)[^:\n]{0,40})[:：][ \t]*(?<l>[^\n.]{8,600})(?<e>\.?)[ \t]*(?=$|\s)", RegexOptions.Multiline)] private static partial Regex Told();
     [GeneratedRegex(@"(?<=^|[\s:：.،؛])\(?(?<n>[0-9۰-۹]{1,2})\s*[)\-–.]\s*(?=\p{L})")] private static partial Regex Counted();
@@ -499,18 +499,26 @@ internal static partial class WhoseText
     {
         var s = said.Trim();
         if (s.Length is < 6 or > 700 || !Any().IsMatch(s) || When().IsMatch(s)) return null;
-        if (One(s, null, names) is { } one) return [one];
+        // («مسئول تأیید رئیس شعبه، بررسی کارشناس حقوقی و پرداخت مدیر مالی است»: whose it is, said once for all of them)
+        var once = Regex.Match(s, "^" + Head + @"(?>\s+)").Value;
+        if (once.Length > 0 && Each(s, once, names) is { } several) return several;
+        return One(s, null, names) is { } one ? [one] : Each(s, once, names);
+    }
+
+    /// <summary>Several of them in one sentence.</summary>
+    /// <param name="once">«مسئول», where it is said of the first alone.</param>
+    private static List<Given>? Each(string s, string once, IReadOnlyList<(string Kind, string Name)> names)
+    {
         // («مسئول مرحله اول کارمند، مسئول مرحله دوم کارشناس و … است»، «تأیید را به مدیر مالی بسپار و خرید را به کارپردازان»: the verb is said once)
         var cuts = Between().Matches(s).ToList();
         if (cuts.Count is 0 or > 24) return null;
         var found = new List<Given>();
         var from = 0;
         string? verb = null;
-        // («مسئول مرحله اول کارمند، | مرحله دوم مسئول تدارکات، | … و مرحله چهارم کارپردازان است»: whose it is, said once for all of them)
-        var once = Regex.Match(s, "^" + Head + @"(?>\s+)").Value;
         for (var i = 0; i <= cuts.Count; i++)
         {
             var part = s[from..(i < cuts.Count ? cuts[i].Index : s.Length)];
+            // («… | مرحله دوم مسئول تدارکات، | … و مرحله چهارم کارپردازان است»)
             var given = One(part, verb, names) ?? (found.Count > 0 && once.Length > 0 ? One(once + part.TrimStart(), verb, names) : null);
             if (given is null) continue;
             if (Regex.Match(part, @"\s(?<v>" + Gives + @")\s*$", RegexOptions.IgnoreCase) is { Success: true } gives) verb = gives.Groups["v"].Value;
