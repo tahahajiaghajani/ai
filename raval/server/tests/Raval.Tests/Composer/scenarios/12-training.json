@@ -1,0 +1,166 @@
+{
+  "name": "12-training",
+  "title": "دورهٔ آموزشی (سمت در ستاد، فرم مرحله)",
+  "description": "کارمند درخواست شرکت در دورهٔ آموزشی را با نام دوره، برگزارکننده، هزینه و تاریخ شروع ثبت می‌کند. مدیر مستقیم تأیید می‌کند. کارشناس منابع انسانی ثبت‌نام را انجام می‌دهد. پس از پایان دوره، کارمند فرم ارزیابی دوره را با امتیاز و نظر خود جداگانه پر می‌کند.",
+  "answers": {
+    "structure": {
+      "name": "درخواست شرکت در دوره آموزشی",
+      "summary": "تأیید مدیر مستقیم، ثبت‌نام در منابع انسانی و ارزیابی دوره پس از پایان آن",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "تأیید مدیر مستقیم",
+          "kind": "approval",
+          "actor": {
+            "text": "مدیر مستقیم",
+            "kind": "initiatorManager"
+          }
+        },
+        {
+          "id": "s2",
+          "name": "ثبت‌نام در دوره",
+          "kind": "task",
+          "actor": {
+            "text": "کارشناس منابع انسانی",
+            "kind": "role",
+            "name": "کارشناس منابع انسانی"
+          },
+          "fills": [
+            "وضعیت ثبت‌نام"
+          ]
+        },
+        {
+          "id": "s3",
+          "name": "ارزیابی دوره",
+          "kind": "task",
+          "actor": {
+            "text": "کارمند",
+            "kind": "initiator"
+          },
+          "fills": [
+            "امتیاز دوره",
+            "نظر درباره دوره"
+          ]
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "درخواست دوره آموزشی",
+          "role": "case",
+          "sections": [
+            {
+              "title": "دوره",
+              "fields": [
+                {
+                  "label": "نام دوره",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "برگزارکننده",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "هزینه دوره",
+                  "type": "currency",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "تاریخ شروع",
+                  "type": "date",
+                  "required": true,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "ثبت‌نام",
+              "fields": [
+                {
+                  "label": "وضعیت ثبت‌نام",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "ref": "evaluation",
+          "title": "ارزیابی دوره",
+          "role": "step",
+          "step": "s3",
+          "sections": [
+            {
+              "title": "ارزیابی",
+              "fields": [
+                {
+                  "label": "امتیاز دوره",
+                  "type": "rating",
+                  "required": true,
+                  "step": "s3"
+                },
+                {
+                  "label": "نظر درباره دوره",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s3"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "approval",
+        "rule": "initiatorManager"
+      },
+      {
+        "id": "s2",
+        "kind": "task",
+        "rule": "candidates",
+        "role": "کارشناس منابع انسانی",
+        "unit": "اداره منابع انسانی",
+        "fills": [
+          "وضعیت ثبت‌نام"
+        ]
+      },
+      {
+        "id": "s3",
+        "kind": "task",
+        "rule": "initiator",
+        "fills": [
+          "امتیاز دوره",
+          "نظر درباره دوره"
+        ]
+      }
+    ],
+    "fields": [
+      "نام دوره",
+      "برگزارکننده",
+      "هزینه دوره",
+      "تاریخ شروع",
+      "وضعیت ثبت‌نام",
+      "امتیاز دوره",
+      "نظر درباره دوره"
+    ],
+    "stepForms": 1
+  }
+}

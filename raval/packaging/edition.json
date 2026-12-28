@@ -1,0 +1,42 @@
+{
+  "$comment": "The ONE place for the Windows-facing names of Raval's installation. Read by the installer build (build-installer.ps1 passes them to Inno Setup), the CI scripts (smoke-test.ps1) and, copied next to raval.exe, by `raval setup/uninstall/status` (App/Cli/InstallNames.cs keeps the same values as defaults; tests/Raval.Tests/Packaging/EditionTests.cs checks they agree, and that the service names equal App/AppInfo.cs). Never change appId: it ties every later installer (upgrade in place) to the installed product. Internal identifiers (schemas, settings keys, RAVAL_* variables) never derive from these names.",
+  "product": "Raval",
+  "productFa": "روال",
+  "publisher": "Raval",
+  "appId": "{16394A07-5290-48D3-B712-77258F311E6B}",
+  "setupFilePrefix": "Raval-Setup",
+  "exe": "raval.exe",
+  "installDir": "C:\\Program Files\\Raval",
+  "dataDir": "C:\\ProgramData\\Raval",
+  "configFile": "raval.json",
+  "dataMarker": ".raval-data",
+  "registryKey": "SOFTWARE\\Raval",
+  "startMenuShortcut": "Raval.url",
+  "services": {
+    "app": {
+      "name": "Raval",
+      "displayName": "Raval Application Server",
+      "description": "Raval (process, form, document and AI platform): web server, API and background jobs. Depends on RavalDB."
+    },
+    "db": {
+      "name": "RavalDB",
+      "displayName": "Raval Database (PostgreSQL 17)",
+      "description": "PostgreSQL 17 + pgvector of Raval. Listens on 127.0.0.1 only."
+    }
+  },
+  "firewallRule": "Raval web server",
+  "database": {
+    "name": "raval",
+    "appRole": "raval_app",
+    "superuser": "raval_admin",
+    "port": 5432,
+    "extensions": ["vector", "pg_trgm", "citext", "pgcrypto", "pg_stat_statements"]
+  },
+  "folders": {
+    "pgsql": "pgsql",
+    "llama": "llama",
+    "web": "wwwroot",
+    "licenses": "licenses"
+  },
+  "dataFolders": ["db", "blobs", "backups", "logs", "tls", "models", "tmp", "keys"]
+}

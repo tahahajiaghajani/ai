@@ -9,14 +9,14 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const font = (f) => `url("data:font/woff2;base64,${readFileSync(path.join(root, "public/fonts", f.replace(/\.woff2$/, ".v1.woff2"))).toString("base64")}") format("woff2")`;
+const font = (f) => `url("data:font/woff2;base64,${readFileSync(path.join(root, "public/fonts", f)).toString("base64")}") format("woff2")`;
 const logo = readFileSync(path.join(root, "public/brand/logo.svg"), "utf8");
 const icon = readFileSync(path.join(root, "src/app/icon.svg"), "utf8");
 
 const og = `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><style>
-@font-face { font-family: Markazi; src: ${font("markazi-arabic.woff2")}; font-weight: 400 700; }
-@font-face { font-family: Nahid; src: ${font("nahid.woff2")}; }
-@font-face { font-family: Courier; src: ${font("courier.woff2")}; }
+@font-face { font-family: Markazi; src: ${font("markazi-arabic.v2.woff2")}; font-weight: 400 700; }
+@font-face { font-family: Nahid; src: ${font("nahid.v1.woff2")}; }
+@font-face { font-family: Courier; src: ${font("courier.v1.woff2")}; }
 * { box-sizing: border-box; margin: 0; }
 body { width: 1200px; height: 630px; background: #fff; color: #151514; font-family: Markazi, serif; position: relative; overflow: hidden; }
 .frame { position: absolute; inset: 34px; border: 1px solid #dcdad5; }

@@ -1,0 +1,157 @@
+{
+  "name": "11-mission",
+  "title": "مأموریت اداری (مدیر واحد، منابع انسانی، همان انجام‌دهنده)",
+  "description": "کارمند درخواست مأموریت را با مقصد، مدت و هدف مأموریت ثبت می‌کند. مدیر واحد تأیید می‌کند و منابع انسانی حکم مأموریت را صادر می‌کند. پس از بازگشت، همان کارمند گزارش مأموریت را ثبت می‌کند و همان مدیری که تأیید کرده بود گزارش را تأیید می‌کند.",
+  "answers": {
+    "structure": {
+      "name": "درخواست مأموریت اداری",
+      "summary": "تأیید مدیر واحد، صدور حکم در منابع انسانی و گزارش پس از بازگشت",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "تأیید مدیر واحد",
+          "kind": "approval",
+          "actor": {
+            "text": "مدیر واحد",
+            "kind": "unitManager"
+          }
+        },
+        {
+          "id": "s2",
+          "name": "صدور حکم مأموریت",
+          "kind": "task",
+          "actor": {
+            "text": "منابع انسانی",
+            "kind": "unit",
+            "name": "اداره منابع انسانی"
+          },
+          "fills": [
+            "حکم مأموریت"
+          ]
+        },
+        {
+          "id": "s3",
+          "name": "ثبت گزارش مأموریت",
+          "kind": "task",
+          "actor": {
+            "text": "همان کارمند",
+            "kind": "initiator"
+          },
+          "fills": [
+            "گزارش مأموریت"
+          ]
+        },
+        {
+          "id": "s4",
+          "name": "تأیید گزارش مأموریت",
+          "kind": "approval",
+          "actor": {
+            "text": "همان مدیری که تأیید کرده بود",
+            "kind": "sameAs",
+            "step": "s1"
+          }
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "درخواست مأموریت",
+          "role": "case",
+          "sections": [
+            {
+              "title": "مأموریت",
+              "fields": [
+                {
+                  "label": "مقصد",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "مدت مأموریت",
+                  "type": "number",
+                  "required": true,
+                  "step": "start",
+                  "min": 1
+                },
+                {
+                  "label": "هدف مأموریت",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "حکم",
+              "fields": [
+                {
+                  "label": "حکم مأموریت",
+                  "type": "file",
+                  "required": true,
+                  "step": "s2"
+                }
+              ]
+            },
+            {
+              "title": "گزارش",
+              "fields": [
+                {
+                  "label": "گزارش مأموریت",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s3"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "approval",
+        "rule": "unitManager"
+      },
+      {
+        "id": "s2",
+        "kind": "task",
+        "rule": "candidates",
+        "unit": "اداره منابع انسانی",
+        "fills": [
+          "حکم مأموریت"
+        ]
+      },
+      {
+        "id": "s3",
+        "kind": "task",
+        "rule": "initiator",
+        "fills": [
+          "گزارش مأموریت"
+        ]
+      },
+      {
+        "id": "s4",
+        "kind": "approval",
+        "rule": "sameAs",
+        "sameAs": "s1"
+      }
+    ],
+    "fields": [
+      "مقصد",
+      "مدت مأموریت",
+      "هدف مأموریت",
+      "حکم مأموریت",
+      "گزارش مأموریت"
+    ]
+  }
+}

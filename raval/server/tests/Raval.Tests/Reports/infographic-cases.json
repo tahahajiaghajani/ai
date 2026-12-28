@@ -1,0 +1,1084 @@
+{
+ "_": "The rules of an infographic's number widgets and of the texts typed on it (typed: no number but a year), read by the server (tests/Reports/InfographicTests.cs) and the web (src/modules/reports/figures.test.ts). Made by a script; the expected texts are typed, not computed.",
+ "icons": [
+  "user",
+  "team",
+  "man",
+  "woman",
+  "file",
+  "done",
+  "home",
+  "bank",
+  "shop",
+  "car",
+  "truck",
+  "medicine",
+  "heart",
+  "money",
+  "wallet",
+  "card",
+  "check",
+  "close",
+  "clock",
+  "calendar",
+  "bolt",
+  "trophy",
+  "star",
+  "flag",
+  "location",
+  "phone",
+  "mail",
+  "tool",
+  "shield",
+  "book",
+  "rocket",
+  "smile",
+  "alert",
+  "gift"
+ ],
+ "iconCounts": [
+  10,
+  20,
+  50,
+  100
+ ],
+ "maxText": 1000,
+ "placeholders": [
+  [
+   "value",
+   true
+  ],
+  [
+   "total",
+   false
+  ],
+  [
+   "share",
+   true
+  ],
+  [
+   "prev",
+   true
+  ],
+  [
+   "change",
+   true
+  ],
+  [
+   "period",
+   false
+  ],
+  [
+   "prevPeriod",
+   false
+  ],
+  [
+   "count",
+   false
+  ],
+  [
+   "top",
+   false
+  ],
+  [
+   "top.value",
+   false
+  ],
+  [
+   "bottom",
+   false
+  ],
+  [
+   "bottom.value",
+   false
+  ]
+ ],
+ "canvases": [
+  {
+   "name": "a4-portrait",
+   "label": "A4 ایستاده",
+   "width": 210,
+   "height": 297,
+   "px": [
+    794,
+    1123
+   ]
+  },
+  {
+   "name": "a4-landscape",
+   "label": "A4 خوابیده",
+   "width": 297,
+   "height": 210,
+   "px": [
+    1123,
+    794
+   ]
+  },
+  {
+   "name": "wide",
+   "label": "۱۶:۹ (ارائه)",
+   "width": 338.67,
+   "height": 190.5,
+   "px": [
+    1280,
+    720
+   ]
+  }
+ ],
+ "results": {
+  "byBranch": {
+   "columns": [
+    {
+     "key": "d0",
+     "label": "شعبه",
+     "role": "dimension",
+     "type": "text",
+     "masked": false
+    },
+    {
+     "key": "m0",
+     "label": "تعداد وام",
+     "role": "measure",
+     "type": "number",
+     "masked": false,
+     "agg": "count",
+     "format": "integer"
+    },
+    {
+     "key": "m1",
+     "label": "مجموع مبلغ وام",
+     "role": "measure",
+     "type": "number",
+     "masked": false,
+     "agg": "sum",
+     "format": "currency"
+    }
+   ],
+   "rows": [
+    {
+     "d0": "tehran",
+     "d0Label": "تهران",
+     "m0": 120,
+     "m1": 12500000000
+    },
+    {
+     "d0": "isfahan",
+     "d0Label": "اصفهان",
+     "m0": 80,
+     "m1": 4200000000
+    },
+    {
+     "d0": "karaj",
+     "d0Label": "کرج",
+     "m0": 40,
+     "m1": 950000000
+    },
+    {
+     "d0": "qom",
+     "d0Label": "قم",
+     "m0": 40,
+     "m1": 600000000
+    },
+    {
+     "d0": null,
+     "d0Label": "سایر",
+     "isOther": true,
+     "m0": 10,
+     "m1": 150000000
+    }
+   ],
+   "totals": {
+    "m0": 290,
+    "m1": 18400000000
+   },
+   "period": {
+    "from": "2026-03-20T20:30:00Z",
+    "to": "2027-03-20T20:30:00Z",
+    "label": "سال جاری (۱۴۰۵)"
+   }
+  },
+  "compared": {
+   "columns": [
+    {
+     "key": "d0",
+     "label": "شعبه",
+     "role": "dimension",
+     "type": "text",
+     "masked": false
+    },
+    {
+     "key": "m0",
+     "label": "تعداد وام",
+     "role": "measure",
+     "type": "number",
+     "masked": false,
+     "agg": "count",
+     "format": "integer"
+    }
+   ],
+   "rows": [
+    {
+     "d0": "tehran",
+     "d0Label": "تهران",
+     "m0": 120,
+     "m0Prev": 100,
+     "m0Change": 0.2
+    },
+    {
+     "d0": "isfahan",
+     "d0Label": "اصفهان",
+     "m0": 80,
+     "m0Prev": 60,
+     "m0Change": 0.3333
+    }
+   ],
+   "totals": {
+    "m0": 200,
+    "m0Prev": 160,
+    "m0Change": 0.25
+   },
+   "period": {
+    "from": "2026-11-21T20:30:00Z",
+    "to": "2026-12-21T20:30:00Z",
+    "label": "ماه جاری (آذر ۱۴۰۵)"
+   },
+   "comparePeriod": {
+    "from": "2026-10-22T20:30:00Z",
+    "to": "2026-11-21T20:30:00Z",
+    "label": "ماه گذشته (آبان ۱۴۰۵)"
+   }
+  },
+  "single": {
+   "columns": [
+    {
+     "key": "m0",
+     "label": "میانگین مبلغ وام",
+     "role": "measure",
+     "type": "number",
+     "masked": false,
+     "agg": "avg",
+     "format": "currency"
+    },
+    {
+     "key": "m1",
+     "label": "نرخ تأیید",
+     "role": "measure",
+     "type": "number",
+     "masked": false,
+     "agg": "avg",
+     "format": "percent"
+    }
+   ],
+   "rows": [
+    {
+     "m0": 1234567890,
+     "m1": 0.375
+    }
+   ],
+   "totals": {
+    "m0": 1234567890,
+    "m1": 0.375
+   }
+  },
+  "byYear": {
+   "columns": [
+    {
+     "key": "d0",
+     "label": "سال",
+     "role": "dimension",
+     "type": "text",
+     "masked": false
+    },
+    {
+     "key": "m0",
+     "label": "تعداد پرونده",
+     "role": "measure",
+     "type": "number",
+     "masked": false,
+     "agg": "count",
+     "format": "integer"
+    }
+   ],
+   "rows": [
+    {
+     "d0": 1403,
+     "m0": 15
+    },
+    {
+     "d0": 1404,
+     "m0": 25
+    }
+   ],
+   "totals": {
+    "m0": 40
+   }
+  },
+  "twoGroupings": {
+   "columns": [
+    {
+     "key": "d0",
+     "label": "شعبه",
+     "role": "dimension",
+     "type": "text",
+     "masked": false
+    },
+    {
+     "key": "d1",
+     "label": "نوع وام",
+     "role": "dimension",
+     "type": "text",
+     "masked": false
+    },
+    {
+     "key": "m0",
+     "label": "تعداد وام",
+     "role": "measure",
+     "type": "number",
+     "masked": false,
+     "agg": "count",
+     "format": "integer"
+    }
+   ],
+   "rows": [
+    {
+     "d0": "tehran",
+     "d0Label": "تهران",
+     "d1": "home",
+     "d1Label": "مسکن",
+     "m0": 6
+    },
+    {
+     "d0": "tehran",
+     "d0Label": "تهران",
+     "d1": "car",
+     "d1Label": "خودرو",
+     "m0": 4
+    }
+   ],
+   "totals": {
+    "m0": 10
+   }
+  },
+  "empty": {
+   "columns": [
+    {
+     "key": "d0",
+     "label": "شعبه",
+     "role": "dimension",
+     "type": "text",
+     "masked": false
+    },
+    {
+     "key": "m0",
+     "label": "تعداد وام",
+     "role": "measure",
+     "type": "number",
+     "masked": false,
+     "agg": "count",
+     "format": "integer"
+    }
+   ],
+   "rows": [],
+   "totals": {
+    "m0": 0
+   }
+  }
+ },
+ "numbers": [
+  [
+   250,
+   "integer",
+   null,
+   "۲۵۰"
+  ],
+  [
+   3,
+   "integer",
+   "نفر",
+   "۳ نفر"
+  ],
+  [
+   1234.5,
+   null,
+   "نفر",
+   "۱٬۲۳۵ نفر"
+  ],
+  [
+   12.3456,
+   null,
+   null,
+   "۱۲٫۳۵"
+  ],
+  [
+   0.375,
+   "percent",
+   null,
+   "۳۷٫۵٪"
+  ],
+  [
+   1.5,
+   "percent",
+   null,
+   "۱۵۰٪"
+  ],
+  [
+   -0.2,
+   "percent",
+   null,
+   "-۲۰٪"
+  ],
+  [
+   12500000000,
+   "currency",
+   null,
+   "۱۲٫۵ میلیارد ریال"
+  ],
+  [
+   2500000000000,
+   "currency",
+   null,
+   "۲٫۵ هزار میلیارد ریال"
+  ],
+  [
+   3400000,
+   "currency",
+   null,
+   "۳٫۴ میلیون ریال"
+  ],
+  [
+   950000,
+   "currency",
+   null,
+   "۹۵۰٬۰۰۰ ریال"
+  ],
+  [
+   36,
+   "hours",
+   null,
+   "۳۶ ساعت"
+  ],
+  [
+   72,
+   "hours",
+   null,
+   "۳ روز"
+  ],
+  [
+   2.25,
+   "days",
+   null,
+   "۲٫۳ روز"
+  ],
+  [
+   12,
+   "seconds",
+   null,
+   "۱۲ ثانیه"
+  ],
+  [
+   1500,
+   "mb",
+   null,
+   "۱٬۵۰۰ مگابایت"
+  ]
+ ],
+ "changes": [
+  [
+   0.25,
+   "۲۵٪ افزایش"
+  ],
+  [
+   -0.125,
+   "۱۲٫۵٪ کاهش"
+  ],
+  [
+   1.5,
+   "۱۵۰٪ افزایش"
+  ]
+ ],
+ "fills": [
+  {
+   "result": "byBranch",
+   "text": "{value} وام در {period}",
+   "expected": "۲۹۰ وام در سال جاری (۱۴۰۵)"
+  },
+  {
+   "result": "byBranch",
+   "row": "تهران",
+   "text": "{value} وام در تهران، {share} از {total}",
+   "expected": "۱۲۰ وام در تهران، ۴۱٫۴٪ از ۲۹۰"
+  },
+  {
+   "result": "byBranch",
+   "measure": "m1",
+   "row": "اصفهان",
+   "text": "مبلغ وام‌های اصفهان {value} است",
+   "expected": "مبلغ وام‌های اصفهان ۴٫۲ میلیارد ریال است"
+  },
+  {
+   "result": "byBranch",
+   "text": "{value:كرج} در كرج و {value: اصفهان } در اصفهان",
+   "expected": "۴۰ در كرج و ۸۰ در اصفهان",
+   "note": "a group however it is typed (Arabic kaf, spaces)"
+  },
+  {
+   "result": "byBranch",
+   "text": "بیشترین: {top} با {top.value}؛ کمترین: {bottom} با {bottom.value}؛ {count} شعبه",
+   "expected": "بیشترین: تهران با ۱۲۰؛ کمترین: کرج با ۴۰؛ ۴ شعبه",
+   "note": "«سایر» is no group; of a tie the first"
+  },
+  {
+   "result": "byBranch",
+   "text": "{value:شیراز} در شیراز",
+   "expected": "— در شیراز",
+   "note": "a group the result has not"
+  },
+  {
+   "result": "byBranch",
+   "text": "{prev} و {change} و {prevPeriod}",
+   "expected": "— و — و —",
+   "note": "a report that does not compare"
+  },
+  {
+   "result": "byBranch",
+   "measure": "m1",
+   "text": "{share:تهران} مبلغ",
+   "expected": "۶۷٫۹٪ مبلغ"
+  },
+  {
+   "result": "byBranch",
+   "row": "سایر",
+   "text": "{value} در سایر",
+   "expected": "۱۰ در سایر"
+  },
+  {
+   "result": "byBranch",
+   "text": "{ value }",
+   "expected": "۲۹۰"
+  },
+  {
+   "result": "byBranch",
+   "row": "تهران",
+   "text": "{value:} کل",
+   "expected": "۱۲۰ کل",
+   "note": "an empty group is none"
+  },
+  {
+   "result": "byBranch",
+   "measure": "m5",
+   "text": "{value} و {total}",
+   "expected": "— و —",
+   "note": "a measure the report no longer has"
+  },
+  {
+   "result": "byBranch",
+   "text": "{amount} وام",
+   "expected": "{amount} وام",
+   "note": "an unknown name stays as written"
+  },
+  {
+   "result": "compared",
+   "text": "{value} در {period}، {prev} در {prevPeriod} ({change})",
+   "expected": "۲۰۰ در ماه جاری (آذر ۱۴۰۵)، ۱۶۰ در ماه گذشته (آبان ۱۴۰۵) (۲۵٪ افزایش)"
+  },
+  {
+   "result": "compared",
+   "row": "اصفهان",
+   "text": "{change} در اصفهان؛ {change:تهران} در تهران",
+   "expected": "۳۳٫۳٪ افزایش در اصفهان؛ ۲۰٪ افزایش در تهران"
+  },
+  {
+   "result": "single",
+   "measure": "m1",
+   "text": "{value} درخواست‌ها تأیید شد",
+   "expected": "۳۷٫۵٪ درخواست‌ها تأیید شد"
+  },
+  {
+   "result": "single",
+   "text": "میانگین {value}",
+   "expected": "میانگین ۱٫۲ میلیارد ریال"
+  },
+  {
+   "result": "single",
+   "text": "{share} / {count} / {top}",
+   "expected": "— / — / —"
+  },
+  {
+   "result": "byYear",
+   "text": "{value:1404} و {value:۱۴۰۳}؛ بیشترین در {top}",
+   "expected": "۲۵ و ۱۵؛ بیشترین در ۱۴۰۴",
+   "note": "a grouping without labels: its values, in Persian digits"
+  },
+  {
+   "result": "twoGroupings",
+   "text": "{value} در کل، {value:تهران} در تهران، {count} گروه",
+   "expected": "۱۰ در کل، — در تهران، — گروه",
+   "note": "a group is of a single grouping"
+  },
+  {
+   "result": "empty",
+   "text": "{top} {count} {value}",
+   "expected": "— ۰ ۰"
+  }
+ ],
+ "problems": [
+  {
+   "text": "{value} وام",
+   "expected": null
+  },
+  {
+   "text": "",
+   "expected": "متن را بنویسید؛ عددهای آن با جای‌نگهدار از نتیجهٔ گزارش می‌آیند، مانند {value}."
+  },
+  {
+   "text": "   ",
+   "expected": "متن را بنویسید؛ عددهای آن با جای‌نگهدار از نتیجهٔ گزارش می‌آیند، مانند {value}."
+  },
+  {
+   "text": "در سال ۱۴۰۴ {value} وام",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: به‌جای «۱۴۰۴» جای‌نگهداری مانند {value} بگذارید."
+  },
+  {
+   "text": "{value:1404} وام",
+   "expected": null
+  },
+  {
+   "text": "{amount} وام",
+   "expected": "جای‌نگهدار «{amount}» شناخته نیست؛ این‌ها هستند: {value}، {total}، {share}، {prev}، {change}، {period}، {prevPeriod}، {count}، {top}، {top.value}، {bottom}، {bottom.value}."
+  },
+  {
+   "text": "{total:تهران} وام",
+   "expected": "«{total}» گروه نمی‌گیرد؛ گروه را به {value}، {share}، {prev} یا {change} بدهید، مانند {value:تهران}."
+  },
+  {
+   "text": "{value} وام 24/7",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: به‌جای «24» جای‌نگهداری مانند {value} بگذارید."
+  },
+  {
+   "text": "{ value } وام",
+   "expected": null
+  },
+  {
+   "text": "{} وام",
+   "expected": "جای‌نگهدار «{}» شناخته نیست؛ این‌ها هستند: {value}، {total}، {share}، {prev}، {change}، {period}، {prevPeriod}، {count}، {top}، {top.value}، {bottom}، {bottom.value}."
+  },
+  {
+   "text": "{value وام",
+   "expected": null
+  },
+  {
+   "text": "ووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووووو",
+   "expected": "متن حداکثر ۱٬۰۰۰ نویسه است."
+  },
+  {
+   "text": "٣ {value}",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: به‌جای «٣» جای‌نگهداری مانند {value} بگذارید."
+  },
+  {
+   "text": "{Value}",
+   "expected": "جای‌نگهدار «{Value}» شناخته نیست؛ این‌ها هستند: {value}، {total}، {share}، {prev}، {change}، {period}، {prevPeriod}، {count}، {top}، {top.value}، {bottom}، {bottom.value}."
+  },
+  {
+   "text": "{amount} و ۲۴",
+   "expected": "جای‌نگهدار «{amount}» شناخته نیست؛ این‌ها هستند: {value}، {total}، {share}، {prev}، {change}، {period}، {prevPeriod}، {count}، {top}، {top.value}، {bottom}، {bottom.value}.",
+   "note": "the first problem"
+  }
+ ],
+ "typed": [
+  {
+   "text": "وام‌های ۱۴۰۵",
+   "where": "برچسب",
+   "expected": null,
+   "note": "a year stays"
+  },
+  {
+   "text": "عملکرد 2026 و ۱۴۰۴-۱۴۰۵",
+   "where": "عنوان",
+   "expected": null,
+   "note": "years, Latin or Persian, and a range of them"
+  },
+  {
+   "text": "سال ١٤٠٥",
+   "where": "عنوان",
+   "expected": null,
+   "note": "Arabic-Indic digits"
+  },
+  {
+   "text": "۱۳۹۹ تا ۲۰۹۹",
+   "where": "عنوان",
+   "expected": null
+  },
+  {
+   "text": "شعب برتر تهران",
+   "where": "عنوان",
+   "expected": null
+  },
+  {
+   "text": "",
+   "where": "عنوان",
+   "expected": null
+  },
+  {
+   "text": null,
+   "where": "عنوان",
+   "expected": null
+  },
+  {
+   "text": "رضایت ۹۹٪",
+   "where": "برچسب",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۹۹٪» را از برچسب بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a stat's label above its real number"
+  },
+  {
+   "text": "۹۸٪ مشتریان راضی‌اند",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۹۸٪» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "۹۸٪ مشتریان از وام‌های ما راضی‌اند و ۱۲۰۰ وام در ماه پرداخت می‌شود.",
+   "where": "متن",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۹۸٪» را از متن بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "the first number typed"
+  },
+  {
+   "text": "۱۲۰۰ وام در ماه",
+   "where": "متن",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۲۰۰» را از متن بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "four digits, but no year"
+  },
+  {
+   "text": "سال ۱۴۰۵٫۵",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۴۰۵٫۵» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a fraction is no year"
+  },
+  {
+   "text": "۱۴۰۰٪ رشد",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۴۰۰٪» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a percentage is no year"
+  },
+  {
+   "text": "۱٬۴۰۰ وام",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱٬۴۰۰» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a grouped number is no year"
+  },
+  {
+   "text": "1,400 loans",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «1,400» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "آذر ۱۴۰۵/۰۹",
+   "where": "زیرعنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۴۰۵/۰۹» را از زیرعنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a date: the month in words"
+  },
+  {
+   "text": "ساعت ۸:۳۰",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۸:۳۰» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "COVID-19",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «19» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "هدف ۲۱۰۰",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۲۱۰۰» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "1299",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «1299» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "۱۰ شعبهٔ برتر",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۰» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "in words: «ده شعبهٔ برتر»"
+  }
+ ],
+ "stats": [
+  {
+   "result": "byBranch",
+   "expected": {
+    "label": "تعداد وام",
+    "text": "۲۹۰",
+    "change": null
+   }
+  },
+  {
+   "result": "byBranch",
+   "row": "تهران",
+   "expected": {
+    "label": "تعداد وام · تهران",
+    "text": "۱۲۰",
+    "change": null
+   }
+  },
+  {
+   "result": "byBranch",
+   "row": "كرج",
+   "expected": {
+    "label": "تعداد وام · کرج",
+    "text": "۴۰",
+    "change": null
+   },
+   "note": "the group's label as the result writes it"
+  },
+  {
+   "result": "compared",
+   "title": "وام‌های این ماه",
+   "expected": {
+    "label": "وام‌های این ماه",
+    "text": "۲۰۰",
+    "change": "۲۵٪ افزایش"
+   }
+  },
+  {
+   "result": "byBranch",
+   "measure": "m1",
+   "expected": {
+    "label": "مجموع مبلغ وام",
+    "text": "۱۸٫۴ میلیارد ریال",
+    "change": null
+   }
+  },
+  {
+   "result": "byBranch",
+   "row": "شیراز",
+   "expected": {
+    "label": "تعداد وام · شیراز",
+    "text": "—",
+    "change": null
+   }
+  },
+  {
+   "result": "single",
+   "measure": "m1",
+   "expected": {
+    "label": "نرخ تأیید",
+    "text": "۳۷٫۵٪",
+    "change": null
+   }
+  },
+  {
+   "result": "twoGroupings",
+   "row": "تهران",
+   "expected": {
+    "label": "تعداد وام · تهران",
+    "text": "—",
+    "change": null
+   }
+  },
+  {
+   "result": "byBranch",
+   "measure": "m5",
+   "expected": null,
+   "note": "a measure the report no longer has"
+  }
+ ],
+ "pictograms": [
+  {
+   "result": "byBranch",
+   "row": "تهران",
+   "icons": 10,
+   "expected": {
+    "filled": 4,
+    "of": 10,
+    "share": "۴۱٫۴٪",
+    "caption": "۴ از هر ۱۰"
+   }
+  },
+  {
+   "result": "byBranch",
+   "row": "کرج",
+   "icons": 20,
+   "expected": {
+    "filled": 3,
+    "of": 20,
+    "share": "۱۳٫۸٪",
+    "caption": "۳ از هر ۲۰"
+   }
+  },
+  {
+   "result": "byBranch",
+   "measure": "m1",
+   "row": "اصفهان",
+   "icons": 50,
+   "expected": {
+    "filled": 11,
+    "of": 50,
+    "share": "۲۲٫۸٪",
+    "caption": "۱۱ از هر ۵۰"
+   }
+  },
+  {
+   "result": "byBranch",
+   "icons": 10,
+   "expected": null,
+   "note": "a share is of a group"
+  },
+  {
+   "result": "single",
+   "measure": "m1",
+   "icons": 100,
+   "expected": {
+    "filled": 38,
+    "of": 100,
+    "share": "۳۷٫۵٪",
+    "caption": "۳۸ از هر ۱۰۰"
+   },
+   "note": "a percentage is its own share"
+  },
+  {
+   "result": "single",
+   "icons": 10,
+   "expected": null,
+   "note": "an average is no share"
+  },
+  {
+   "result": "byBranch",
+   "row": "شیراز",
+   "icons": 10,
+   "expected": {
+    "filled": 0,
+    "of": 10,
+    "share": "—",
+    "caption": "—"
+   }
+  },
+  {
+   "result": "byBranch",
+   "row": "تهران",
+   "icons": 7,
+   "expected": {
+    "filled": 4,
+    "of": 10,
+    "share": "۴۱٫۴٪",
+    "caption": "۴ از هر ۱۰"
+   },
+   "note": "a count of icons not offered is ten"
+  }
+ ],
+ "compares": [
+  {
+   "result": "byBranch",
+   "row": "تهران",
+   "other": "اصفهان",
+   "expected": {
+    "a": [
+     "تهران",
+     "۱۲۰"
+    ],
+    "b": [
+     "اصفهان",
+     "۸۰"
+    ],
+    "sentence": "تهران ۵۰٪ بیشتر از اصفهان"
+   }
+  },
+  {
+   "result": "byBranch",
+   "row": "كرج",
+   "other": "تهران",
+   "expected": {
+    "a": [
+     "کرج",
+     "۴۰"
+    ],
+    "b": [
+     "تهران",
+     "۱۲۰"
+    ],
+    "sentence": "کرج ۶۶٫۷٪ کمتر از تهران"
+   }
+  },
+  {
+   "result": "byBranch",
+   "row": "کرج",
+   "other": "قم",
+   "expected": {
+    "a": [
+     "کرج",
+     "۴۰"
+    ],
+    "b": [
+     "قم",
+     "۴۰"
+    ],
+    "sentence": "کرج و قم برابرند"
+   }
+  },
+  {
+   "result": "byBranch",
+   "other": "تهران",
+   "expected": {
+    "a": [
+     "تعداد وام",
+     "۲۹۰"
+    ],
+    "b": [
+     "تهران",
+     "۱۲۰"
+    ],
+    "sentence": "تعداد وام ۱۴۲٪ بیشتر از تهران"
+   }
+  },
+  {
+   "result": "compared",
+   "expected": {
+    "a": [
+     "ماه جاری (آذر ۱۴۰۵)",
+     "۲۰۰"
+    ],
+    "b": [
+     "ماه گذشته (آبان ۱۴۰۵)",
+     "۱۶۰"
+    ],
+    "sentence": "ماه جاری (آذر ۱۴۰۵) ۲۵٪ بیشتر از ماه گذشته (آبان ۱۴۰۵)"
+   }
+  },
+  {
+   "result": "compared",
+   "row": "تهران",
+   "expected": {
+    "a": [
+     "ماه جاری (آذر ۱۴۰۵)",
+     "۱۲۰"
+    ],
+    "b": [
+     "ماه گذشته (آبان ۱۴۰۵)",
+     "۱۰۰"
+    ],
+    "sentence": "ماه جاری (آذر ۱۴۰۵) ۲۰٪ بیشتر از ماه گذشته (آبان ۱۴۰۵)"
+   }
+  },
+  {
+   "result": "byBranch",
+   "row": "تهران",
+   "expected": null,
+   "note": "no second group and no previous period"
+  },
+  {
+   "result": "byBranch",
+   "row": "تهران",
+   "other": "شیراز",
+   "expected": {
+    "a": [
+     "تهران",
+     "۱۲۰"
+    ],
+    "b": [
+     "شیراز",
+     "—"
+    ],
+    "sentence": null
+   }
+  }
+ ]
+}

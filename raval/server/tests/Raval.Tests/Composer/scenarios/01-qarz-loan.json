@@ -1,0 +1,51 @@
+{
+  "name": "01-qarz-loan",
+  "title": "وام قرض‌الحسنه (تأیید با آستانهٔ مبلغ، بازگشت برای اصلاح)",
+  "description": "متقاضی فرم درخواست وام قرض‌الحسنه را با نام و نام خانوادگی، کد ملی، شماره همراه، مبلغ وام، تعداد اقساط و علت درخواست پر می‌کند. کارشناس اعتبارات شعبه مدارک را بررسی می‌کند و نظر کارشناسی و مبلغ پیشنهادی را ثبت می‌کند. اگر مبلغ وام بیش از ۵۰۰ میلیون ریال باشد رئیس شعبه باید تأیید کند. در صورت رد، درخواست برای اصلاح به متقاضی برمی‌گردد. در پایان به متقاضی پیامک نتیجه ارسال شود. هر مرحله حداکثر ۲ روز کاری مهلت دارد.",
+  "answers": {
+    "structure": {
+      "name": "درخواست وام قرض‌الحسنه",
+      "summary": "بررسی کارشناس اعتبارات شعبه و تأیید رئیس شعبه برای وام‌های بزرگ",
+      "steps": [
+        { "id": "s1", "name": "بررسی کارشناس اعتبارات", "kind": "task", "actor": { "text": "کارشناس اعتبارات شعبه", "kind": "role", "name": "کارشناس اعتبارات", "unit": "شعبه" },
+          "fills": ["نظر کارشناسی", "مبلغ پیشنهادی"], "due": "P2D" },
+        { "id": "s2", "name": "تأیید رئیس شعبه", "kind": "approval", "actor": { "text": "رئیس شعبه", "kind": "role", "name": "رئیس شعبه" },
+          "onlyIf": { "text": "مبلغ وام بیش از ۵۰۰ میلیون ریال", "field": "مبلغ وام", "op": "gt", "value": "۵۰۰ میلیون ریال" },
+          "onReject": "initiator", "due": "P2D" },
+        { "id": "s3", "name": "پیامک نتیجه به متقاضی", "kind": "notify", "notice": { "to": { "text": "متقاضی", "kind": "initiator" }, "message": "نتیجهٔ درخواست وام شما ثبت شد.", "channel": "sms" } }
+      ]
+    },
+    "forms": {
+      "forms": [
+        { "ref": "case", "title": "درخواست وام قرض‌الحسنه", "role": "case", "sections": [
+          { "title": "اطلاعات متقاضی", "fields": [
+            { "label": "نام و نام خانوادگی", "type": "text", "required": true, "step": "start" },
+            { "label": "کد ملی", "type": "nationalCode", "required": true, "step": "start", "existing": "کد ملی" },
+            { "label": "شماره همراه", "type": "mobile", "required": true, "step": "start", "existing": "شماره همراه" }
+          ] },
+          { "title": "درخواست", "fields": [
+            { "label": "مبلغ وام", "type": "currency", "required": true, "step": "start", "existing": "مبلغ وام" },
+            { "label": "تعداد اقساط", "type": "number", "required": true, "step": "start", "min": 1, "max": 120 },
+            { "label": "علت درخواست", "type": "textarea", "required": true, "step": "start" }
+          ] },
+          { "title": "بررسی کارشناس", "fields": [
+            { "label": "نظر کارشناسی", "type": "textarea", "required": true, "step": "s1" },
+            { "label": "مبلغ پیشنهادی", "type": "currency", "required": true, "step": "s1" }
+          ] }
+        ] }
+      ]
+    },
+    "review": { "issues": [] }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      { "id": "s1", "kind": "task", "rule": "roleInUnit", "role": "کارشناس اعتبارات", "unitKind": "branch", "fills": ["نظر کارشناسی", "مبلغ پیشنهادی"], "due": "۲ روز کاری" },
+      { "id": "s2", "kind": "approval", "rule": "initiatorRole|roleInUnit", "role": "رئیس شعبه", "condition": ["loanAmount", "500000000"] },
+      { "id": "s3", "notify": true }
+    ],
+    "fields": ["نام و نام خانوادگی|نام خانوادگی", "کد ملی", "شماره همراه", "مبلغ وام", "تعداد اقساط", "علت درخواست", "نظر کارشناسی", "مبلغ پیشنهادی"],
+    "reused": ["کد ملی", "شماره همراه", "مبلغ وام"],
+    "warnings": ["پیامک"]
+  }
+}

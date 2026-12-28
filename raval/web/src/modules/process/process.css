@@ -1,0 +1,50 @@
+/* Process module: diagram highlights (bpmn-js keeps its bpmn.io watermark; the diagrams' own look is bpmn/diagram.css),
+   timeline and designer layout. Accents are the theme's (AntD's CSS variables of app/theme.ts, its values as fallbacks);
+   the diagram's SVG inherits them. */
+/* the canvas keeps diagram-js's own LTR layout (palette, context pad, label editing); Persian labels still render RTL */
+.bpmn-host { direction: ltr; position: relative; background: var(--ant-color-bg-container, #ffffff); border: 1px solid var(--ant-color-border-secondary, #f0f0f0); border-radius: 8px; overflow: hidden; }
+.raval-designer { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 12px; height: calc(100vh - 170px); min-height: 560px; }
+.raval-designer .bpmn-host { height: 100%; min-height: 0; }
+.raval-props { background: var(--ant-color-bg-container, #ffffff); border: 1px solid var(--ant-color-border-secondary, #f0f0f0); border-radius: 8px; overflow: auto; padding: 12px; }
+.raval-props .ant-form-item { margin-bottom: 10px; }
+.raval-viewer { height: 460px; }
+@media (max-width: 1100px) { .raval-designer { grid-template-columns: 1fr; height: auto; } .raval-designer .bpmn-host { height: 520px; } }
+
+/* Highlights go on a step's figure: the first drawing of its visual, or the one over the shade the diagrams' look puts
+   under steps (bpmn/renderer.ts). Lint marks are dashed, so that they read as marks over any kind's colour (an end event
+   is red, a gateway orange); a case's diagram is drawn quiet (the status tone), its done, current and failed steps in the
+   theme's colours, the current and failed ones with a halo (their shade, widened). */
+.raval-lint-error:not(.djs-connection) .djs-visual > :first-child:not(.raval-shadow),
+.raval-lint-error:not(.djs-connection) .djs-visual > .raval-shadow + * { stroke: var(--ant-color-error, #e03131) !important; stroke-width: 3px !important; stroke-dasharray: 7 4 !important; }
+.raval-lint-warning:not(.djs-connection):not(.raval-lint-error) .djs-visual > :first-child:not(.raval-shadow),
+.raval-lint-warning:not(.djs-connection):not(.raval-lint-error) .djs-visual > .raval-shadow + * { stroke: var(--ant-color-warning, #f59f00) !important; stroke-width: 2.5px !important; stroke-dasharray: 7 4 !important; }
+.raval-done:not(.djs-connection) .djs-visual > :first-child:not(.raval-shadow),
+.raval-done:not(.djs-connection) .djs-visual > .raval-shadow + * { fill: var(--ant-color-success-bg, #dff7ec) !important; stroke: var(--ant-color-success, #12b886) !important; }
+.raval-active:not(.djs-connection) .djs-visual > :first-child:not(.raval-shadow),
+.raval-active:not(.djs-connection) .djs-visual > .raval-shadow + * { fill: var(--ant-color-primary-bg, #f0f5ff) !important; stroke: var(--ant-color-primary, #4263eb) !important; stroke-width: 3px !important; }
+.raval-incident:not(.djs-connection) .djs-visual > :first-child:not(.raval-shadow),
+.raval-incident:not(.djs-connection) .djs-visual > .raval-shadow + * { fill: var(--ant-color-error-bg, #fff2f0) !important; stroke: var(--ant-color-error, #e03131) !important; stroke-width: 3px !important; }
+.raval-active:not(.djs-connection) > .djs-visual > .raval-shadow { stroke: var(--ant-color-primary-border, #c2d4ff) !important; stroke-opacity: 1 !important; stroke-width: 10px !important; transform: none; }
+.raval-incident:not(.djs-connection) > .djs-visual > .raval-shadow { stroke: var(--ant-color-error-border, #ffbab3) !important; stroke-opacity: 1 !important; stroke-width: 10px !important; transform: none; }
+
+.raval-margin-note { margin-top: 4px; padding: 4px 8px; border-inline-start: 3px solid var(--ant-purple-4, #b37feb); background: var(--ant-purple-1, #f9f0ff); border-radius: 4px; white-space: pre-wrap; }
+.raval-timeline { margin-top: 8px; }
+.raval-matrix td, .raval-matrix th { white-space: nowrap; }
+.raval-rules .ant-input { font-family: inherit; }
+.raval-task-row-overdue td { background: var(--ant-color-error-bg, #fff2f0) !important; }
+.raval-task-row-unseen td:first-child { font-weight: 600; }
+.raval-rule-hit td { background: var(--ant-color-success-bg, #dff7ec) !important; }
+.raval-dmn-output { background: var(--ant-color-fill-quaternary, rgba(0,0,0,0.02)); }
+
+.raval-seal { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; word-break: break-all; }
+.raval-bulk-bar { margin-bottom: 8px; padding: 6px 10px; background: var(--ant-color-primary-bg, #f0f5ff); border-radius: 6px; width: 100%; }
+
+/* the printable case file */
+.raval-print { max-width: 960px; margin: 0 auto; background: var(--ant-color-bg-container, #ffffff); }
+.raval-print-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid var(--ant-color-primary, #4263eb); padding-bottom: 8px; margin-bottom: 16px; }
+.raval-print h4 { margin: 18px 0 8px; }
+.raval-print-table { width: 100%; border-collapse: collapse; margin-bottom: 8px; font-size: 13px; }
+.raval-print-table th, .raval-print-table td { border: 1px solid var(--ant-color-border, #d9d9d9); padding: 4px 8px; vertical-align: top; text-align: start; }
+.raval-print-table th { background: var(--ant-color-fill-quaternary, rgba(0,0,0,0.02)); font-weight: 600; }
+.raval-print-foot { margin-top: 24px; font-size: 12px; color: var(--ant-color-text-secondary, rgba(0,0,0,0.65)); border-top: 1px solid var(--ant-color-border, #d9d9d9); padding-top: 8px; }
+@media print { .raval-print { max-width: none; } .raval-print-table tr { break-inside: avoid; } }

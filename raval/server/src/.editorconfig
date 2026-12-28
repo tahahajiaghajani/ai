@@ -1,0 +1,5 @@
+[*.cs]
+# Prefix, suffix and ordering checks of strings name their comparison (StringComparison.Ordinal for identifiers, codes,
+# prefixes of input and model output): the culture-aware defaults differ between ICU (Linux, newer Windows) and NLS
+# (Windows Server 2016 and 2019, where banks run Raval), which skip different "ignorable" characters such as RLM or ZWNJ.
+dotnet_diagnostic.CA1310.severity = error

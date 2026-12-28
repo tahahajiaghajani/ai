@@ -1,0 +1,7 @@
+/* The page-size select inside a pager («۲۰ / صفحه») and its list: every AntD component declares the app's font again on
+   its own root (--ant-font-family, AntD's CSS variable prefix «ant»), so the pager's Persian-digits font (theme.ts) does
+   not reach them by inheritance. Two classes outweigh AntD's one. */
+.ant-pagination .ant-select,
+.ant-pagination .ant-select-dropdown {
+  --ant-font-family: "Vazirmatn FD", Vazirmatn, Tahoma, sans-serif;
+}

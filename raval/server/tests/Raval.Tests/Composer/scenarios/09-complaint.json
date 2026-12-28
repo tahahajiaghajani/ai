@@ -1,0 +1,175 @@
+{
+  "name": "09-complaint",
+  "title": "شکایت مشتری (تقسیم به نوبت، پیگیری مهلت)",
+  "description": "مشتری شکایت خود را با موضوع، شرح شکایت و پیوست ثبت می‌کند. شکایت به نوبت بین اعضای گروه میز خدمت فناوری اطلاعات تقسیم می‌شود و باید ظرف ۸ ساعت کاری پاسخ داده شود؛ اگر مهلت گذشت به مدیر اداره فناوری اطلاعات یادآوری شود. اگر مشتری از پاسخ راضی نبود، اداره بازرسی بررسی می‌کند.",
+  "answers": {
+    "structure": {
+      "name": "رسیدگی به شکایت مشتری",
+      "summary": "پاسخ میز خدمت به نوبت با مهلت ۸ ساعت و بررسی اداره بازرسی اگر مشتری راضی نبود",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "پاسخ به شکایت",
+          "kind": "task",
+          "actor": {
+            "text": "اعضای گروه میز خدمت فناوری اطلاعات به نوبت",
+            "kind": "group",
+            "name": "میز خدمت فناوری اطلاعات",
+            "pick": "roundRobin"
+          },
+          "fills": [
+            "پاسخ شکایت"
+          ],
+          "due": "PT8H",
+          "escalation": {
+            "after": "PT1H",
+            "action": "notify",
+            "to": {
+              "text": "مدیر اداره فناوری اطلاعات",
+              "kind": "unitManager",
+              "unit": "اداره فناوری اطلاعات"
+            }
+          }
+        },
+        {
+          "id": "s2",
+          "name": "اعلام رضایت مشتری",
+          "kind": "task",
+          "actor": {
+            "text": "مشتری",
+            "kind": "initiator"
+          },
+          "fills": [
+            "رضایت از پاسخ"
+          ]
+        },
+        {
+          "id": "s3",
+          "name": "بررسی اداره بازرسی",
+          "kind": "task",
+          "actor": {
+            "text": "اداره بازرسی",
+            "kind": "unit",
+            "name": "اداره بازرسی"
+          },
+          "onlyIf": {
+            "text": "مشتری از پاسخ راضی نبود",
+            "field": "رضایت از پاسخ",
+            "op": "isFalse"
+          },
+          "fills": [
+            "نتیجه بازرسی"
+          ]
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "شکایت مشتری",
+          "role": "case",
+          "sections": [
+            {
+              "title": "شکایت",
+              "fields": [
+                {
+                  "label": "موضوع",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "شرح شکایت",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "پیوست",
+                  "type": "file",
+                  "required": false,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "پاسخ",
+              "fields": [
+                {
+                  "label": "پاسخ شکایت",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s1"
+                },
+                {
+                  "label": "رضایت از پاسخ",
+                  "type": "checkbox",
+                  "required": false,
+                  "step": "s2"
+                }
+              ]
+            },
+            {
+              "title": "بازرسی",
+              "fields": [
+                {
+                  "label": "نتیجه بازرسی",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s3"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "task",
+        "rule": "roundRobin",
+        "group": "میز خدمت فناوری اطلاعات",
+        "fills": [
+          "پاسخ شکایت"
+        ],
+        "due": "۸ ساعت کاری"
+      },
+      {
+        "id": "s2",
+        "kind": "task",
+        "rule": "initiator",
+        "fills": [
+          "رضایت از پاسخ"
+        ]
+      },
+      {
+        "id": "s3",
+        "kind": "task",
+        "rule": "candidates",
+        "unit": "اداره بازرسی",
+        "condition": [
+          "!= true"
+        ],
+        "fills": [
+          "نتیجه بازرسی"
+        ]
+      }
+    ],
+    "fields": [
+      "موضوع",
+      "شرح شکایت",
+      "پیوست",
+      "پاسخ شکایت",
+      "رضایت از پاسخ",
+      "نتیجه بازرسی"
+    ]
+  }
+}

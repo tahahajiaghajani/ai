@@ -130,6 +130,9 @@ describe("the seed", () => {
 describe("indicators", () => {
   let ind: Record<string, any>;
   beforeAll(async () => {
+    // breakdowns are collected for the current and the previous period only, and the records above are dated in Mehr
+    // and Aban 1405: a record opened now keeps these tests independent of the day they run
+    await w.incident({ short_description: "رخداد این ماه" });
     ind = (
       await w.o.post(`${w.P}/r/analytics_indicator`, {
         name: "رخدادهای ثبت‌شده (آزمایشی)",

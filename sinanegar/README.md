@@ -32,7 +32,7 @@ What the site does not have, by design: no payment gateway (orders are registere
 ## What is where
 
 - `src/app/(fa)`, `src/app/(en)/en`, `src/app/(admin)/admin`: the three root layouts (Persian, English, the panel).
-- `src/components/fx`: the four signature effects (the typewriter, the logo written with a reed pen, the book that turns its pages, the journey into the page).
+- `src/components/fx`: the four signature effects (the typewriter, the logo written as by a reed pen, the book that turns its pages, the journey into the page).
 - `src/lib`: the data layer (orders, members, access to digital works, the vault of large files, notifier bots, settings, the daily sweep of unused uploads).
 - `src/components/admin/nav.ts`: the map of the panel (its four groups and pages).
 - `src/content`: the publisher's own texts (`story.ts`, verbatim) and every interface word in both languages (`copy.ts`).
