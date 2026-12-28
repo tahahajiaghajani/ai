@@ -1,0 +1,211 @@
+using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.App;
+using Raval.Core.Auth;
+using Raval.Core.Http;
+using Raval.Core.Security;
+using Raval.Core.Settings;
+using Raval.Modules.Identity.Directory;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Admin;
+
+/// <summary>Helpers for sign-in tests: directory accounts, MFA enrolment and clients carrying a given session.</summary>
+internal static class SignInKit
+{
+    public static async Task Directory(AdminApp app, bool sso = true) =>
+        await app.Get<SettingsService>().Set(new DirectorySettings
+        {
+            Enabled = true, Host = "dc1.bank.local", BindDn = app.Ldap.ServiceDn, BindPassword = app.Ldap.ServicePassword, BaseDn = "DC=bank,DC=local",
+            Domain = "BANK", UpnSuffix = "bank.local", CreateUsersOnLogin = false, SsoEnabled = sso,
+        }, null);
+
+    public static async Task<Guid> DirectoryUser(AdminApp app, string username, bool admin = false)
+    {
+        var id = await app.User(username, admin: admin);
+        await app.Db.Exec("update iam.users set source = 'ldap', password_hash = null where id = @id", new { id });
+        return id;
+    }
+
+    /// <summary>Enrols the person in two-step sign-in and returns the authenticator secret.</summary>
+    public static async Task<string> EnrolMfa(AdminApp app, Guid userId)
+    {
+        var secret = Totp.NewSecret();
+        await app.Db.Exec("update iam.users set mfa_enabled = true, mfa_secret = @s where id = @userId", new { userId, s = app.Get<SecretProtector>().Protect(secret) });
+        return secret;
+    }
+
+    public static async Task<(string Token, bool MfaPassed)> Windows(AdminApp app, string name, string? ip = "10.9.9.7")
+    {
+        using var scope = app.Services.CreateScope();
+        return await AuthModule.WindowsSignIn(name, ClientAddress.Direct(ip is null ? null : System.Net.IPAddress.Parse(ip)), "test", scope.ServiceProvider, default);
+    }
+
+    public static HttpClient WithSession(AdminApp app, string token)
+    {
+        var c = app.Client();
+        c.DefaultRequestHeaders.Add("Cookie", $"{AppInfo.SessionCookie}={token}");
+        return c;
+    }
+
+    /// <summary>Changes the security section as stored — a copy, never the instance <see cref="SettingsService.Get{T}"/>
+    /// shares (a test that keeps the section it read before restores it, not the change).</summary>
+    public static Task Security(AdminApp app, Action<SecuritySettings> change) => app.Get<SettingsService>().Update(change, null);
+}
+
+public class WindowsSignOnTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    [DbFact]
+    public async Task WindowsSignOnFollowsTheSignInPolicy()
+    {
+        await SignInKit.Directory(app);
+        var plainId = await SignInKit.DirectoryUser(app, "w.plain");
+        var enrolledId = await SignInKit.DirectoryUser(app, "w.enrolled");
+        await SignInKit.DirectoryUser(app, "w.admin", admin: true);
+        var secret = await SignInKit.EnrolMfa(app, enrolledId);
+
+        // nothing owed: a full session
+        Assert.True((await SignInKit.Windows(app, "BANK\\w.plain")).MfaPassed);
+
+        // enrolled: the session owes the code, like a password sign-in, until /api/auth/mfa/verify
+        var (token, passed) = await SignInKit.Windows(app, "BANK\\w.enrolled");
+        Assert.False(passed);
+        var c = SignInKit.WithSession(app, token);
+        Assert.False((await c.GetJson("/api/auth/me"))["mfaPassed"]!.GetValue<bool>());
+        var blocked = await c.Send(HttpMethod.Get, "/api/workspaces");
+        Assert.Equal(403, blocked.Status);
+        Assert.Equal("mfa_required", blocked.Body.Str("code"));
+        await c.PostJson("/api/auth/mfa/verify", new { code = Totp.Code(secret, DateTime.UtcNow) });
+        Assert.Equal(200, await c.Status(HttpMethod.Get, "/api/workspaces"));
+
+        // a policy that demands two-step sign-in sends the unenrolled administrator to the setup
+        await SignInKit.Security(app, s => s.MfaRequired = "admins");
+        Assert.False((await SignInKit.Windows(app, "BANK\\w.admin")).MfaPassed);
+        Assert.True((await SignInKit.Windows(app, "BANK\\w.plain")).MfaPassed);
+        await SignInKit.Security(app, s => s.MfaRequired = "none");
+
+        // the network allow list applies to Windows sign-in too
+        await SignInKit.Security(app, s => s.IpAllowList = ["10.9.9.0/24"]);
+        var outside = await Assert.ThrowsAsync<ApiException>(() => SignInKit.Windows(app, "BANK\\w.plain", ip: "10.1.1.5"));
+        Assert.Equal(403, outside.Status);
+        Assert.True((await SignInKit.Windows(app, "BANK\\w.plain", ip: "10.9.9.20")).MfaPassed);
+        await SignInKit.Security(app, s => s.IpAllowList = []);
+
+        // a locked account stays locked (and is not unlocked by the sign-in)
+        await app.Db.Exec("update iam.users set locked_until = now() + interval '10 minutes' where id = @plainId", new { plainId });
+        var sessions = await app.Db.Scalar<long>("select count(*) from iam.sessions where user_id = @plainId", new { plainId });
+        var locked = await Assert.ThrowsAsync<ApiException>(() => SignInKit.Windows(app, "BANK\\w.plain"));
+        Assert.Equal(423, locked.Status);
+        Assert.Equal(sessions, await app.Db.Scalar<long>("select count(*) from iam.sessions where user_id = @plainId", new { plainId }));
+        Assert.True(await app.Db.Scalar<bool>("select locked_until > now() from iam.users where id = @plainId", new { plainId }));
+    }
+}
+
+public class IpAllowListTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    [Theory]
+    [InlineData("192.168.10.1/24", "192.168.10.77", true)]   // host bits set: the /24 it names
+    [InlineData("192.168.10.0/24", "192.168.10.77", true)]
+    [InlineData("192.168.10.1/24", "192.168.11.1", false)]
+    [InlineData("10.0.0.5", "10.0.0.5", true)]
+    [InlineData("10.0.0.5", "10.0.0.6", false)]
+    [InlineData("10.20.30.40/8", "10.99.1.1", true)]
+    [InlineData("2001:db8::1/64", "2001:db8::abcd", true)]
+    [InlineData("2001:db8::1/64", "2001:db9::1", false)]
+    [InlineData("192.168.10.0/24", "::ffff:192.168.10.9", true)]
+    [InlineData("۱۰.۰.۰.۵", "10.0.0.5", true)]                // Persian digits
+    [InlineData(" 10.0.0.0/8 ", "10.200.0.1", true)]
+    [InlineData("010.000.000.005", "10.0.0.5", true)]          // leading zeros are decimal, never octal
+    [InlineData("10.1/16", "10.0.0.1", false)]                 // no network: IPAddress.Parse read it as 10.0.0.1
+    [InlineData("10.0.0.0/8", "127.0.0.1", false)]             // loopback from a proxy (forwarded) is no console
+    public void EntriesMatchTheNetworksTheyName(string entry, string ip, bool allowed) =>
+        Assert.Equal(allowed, NetworkPolicy.ListAllows(new SecuritySettings { IpAllowList = [entry] }, new ClientAddress(System.Net.IPAddress.Parse(ip), false)));
+
+    [Theory]
+    [InlineData("10.1.2.3", "10.1.2.3")]
+    [InlineData("۱۹۲.۱۶۸.۱.۲", "192.168.1.2")]
+    [InlineData("::ffff:10.1.2.3", "10.1.2.3")]
+    [InlineData("::FFFF:a01:203", "10.1.2.3")]
+    [InlineData("2001:DB8::1", "2001:db8::1")]
+    [InlineData("1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:102:304")]
+    [InlineData("::", "::")]
+    [InlineData("10.1", null)]
+    [InlineData("0x0a.1.2.3", null)]
+    [InlineData("256.1.1.1", null)]
+    [InlineData("1.2.3.4.5", null)]
+    [InlineData("fe80::1%4", null)]
+    [InlineData("1::2::3", null)]
+    [InlineData("1:2:3:4:5:6:7:8:9", null)]
+    [InlineData("1:2:3:4:5:6:7::8", null)]
+    [InlineData("12345::1", null)]
+    [InlineData("1.2.3.4::1", null)]
+    [InlineData("10.1.2.3/8", null)]
+    [InlineData("", null)]
+    public void AddressesAreReadByOneGrammar(string text, string? address) =>
+        Assert.Equal(address, Networks.Address(text)?.ToString());
+
+    [Theory]
+    [InlineData("10.0.0.0/8", "10.0.0.0/8")]
+    [InlineData("192.168.10.77/24", "192.168.10.0/24")]
+    [InlineData("10.1.2.3", "10.1.2.3/32")]
+    [InlineData("2001:db8::1/32", "2001:db8::/32")]
+    [InlineData("::ffff:10.0.0.0/8", "10.0.0.0/8")]
+    [InlineData("::ffff:10.0.0.0/104", null)]
+    [InlineData("10.0.0.0/33", null)]
+    [InlineData("10.0.0.0/", null)]
+    [InlineData("10.0.0.0/ 8", null)]
+    [InlineData("10.0.0.0/0008", null)]
+    [InlineData("branch subnet", null)]
+    public void NetworksAreReadByOneGrammar(string entry, string? network) =>
+        Assert.Equal(network, Networks.TryParse(entry, out var n) ? n.ToString() : null);
+
+    [DbFact]
+    public async Task UnreadableEntriesAreRefusedWhenSaved()
+    {
+        await app.User("ip_admin", admin: true);
+        var admin = await app.Login("ip_admin");
+        var current = await admin.GetJson("/api/admin/settings/security");
+        current["ipAllowList"] = new System.Text.Json.Nodes.JsonArray("10.1.0.0/16", "branch subnet", "10.2.0.0/33");
+        var refused = await admin.Send(HttpMethod.Put, "/api/admin/settings/security", current);
+        Assert.Equal(422, refused.Status);
+        Assert.Contains("branch subnet", refused.Body!["errors"]!["ipAllowList"]![0]!.GetValue<string>());
+        Assert.Empty((await app.Get<SettingsService>().Get<SecuritySettings>()).IpAllowList);
+        current["ipAllowList"] = new System.Text.Json.Nodes.JsonArray("10.1.0.1/16", "10.9.9.9");
+        Assert.Equal(200, (await admin.Send(HttpMethod.Put, "/api/admin/settings/security", current)).Status);
+    }
+}
+
+public class LockoutTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    private async Task<int> Login(string username, string password) =>
+        (await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username, password })).Status;
+
+    [DbFact]
+    public async Task AnExpiredLockStartsAFreshCount()
+    {
+        var id = await app.User("lk_user", password: "Right-Pass-123");
+        for (var i = 0; i < 5; i++) Assert.Equal(401, await Login("lk_user", "wrong-pass"));
+        Assert.Equal(423, await Login("lk_user", "Right-Pass-123"));
+
+        // the lock runs out: one more typo is one failure, not a new lock
+        await app.Db.Exec("update iam.users set locked_until = now() - interval '1 second' where id = @id", new { id });
+        Assert.Equal(401, await Login("lk_user", "wrong-pass"));
+        Assert.Equal(1, await app.Db.Scalar<int>("select failed_logins from iam.users where id = @id", new { id }));
+        Assert.Equal(200, await Login("lk_user", "Right-Pass-123"));
+    }
+
+    [DbFact]
+    public async Task WrongTwoStepCodesLockTheAccount()
+    {
+        await SignInKit.Directory(app);
+        var id = await SignInKit.DirectoryUser(app, "lk_mfa");
+        var secret = await SignInKit.EnrolMfa(app, id);
+        var (token, _) = await SignInKit.Windows(app, "BANK\\lk_mfa");
+        var c = SignInKit.WithSession(app, token);
+        var wrong = Totp.Code(secret, DateTime.UtcNow.AddMinutes(30));
+        for (var i = 0; i < 5; i++) Assert.Equal(400, await c.Status(HttpMethod.Post, "/api/auth/mfa/verify", new { code = wrong }));
+        // guessing stops at the lockout threshold: even the right code is refused while locked
+        Assert.Equal(423, await c.Status(HttpMethod.Post, "/api/auth/mfa/verify", new { code = Totp.Code(secret, DateTime.UtcNow) }));
+        Assert.Equal(403, await c.Status(HttpMethod.Get, "/api/workspaces"));
+    }
+}

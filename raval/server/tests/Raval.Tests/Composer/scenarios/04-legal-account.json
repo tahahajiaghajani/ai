@@ -1,0 +1,196 @@
+{
+  "name": "04-legal-account",
+  "title": "افتتاح حساب حقوقی (بررسی حقوقی، اطلاعات حساس، استعلام)",
+  "description": "نمایندهٔ شرکت فرم افتتاح حساب حقوقی را با نام شرکت، شناسه ملی، شماره ثبت، کد ملی صاحبان امضا و نشانی پر می‌کند. معاون شعبه مدارک را تطبیق می‌دهد و استعلام شناسه ملی از سامانه ثبت شرکت‌ها انجام می‌شود. کارشناس حقوقی اداره حقوقی اساسنامه را بررسی می‌کند. در نهایت رئیس شعبه حساب را تأیید می‌کند.",
+  "answers": {
+    "structure": {
+      "name": "افتتاح حساب حقوقی",
+      "summary": "تطبیق مدارک در شعبه، استعلام شناسه ملی، بررسی اساسنامه در اداره حقوقی و تأیید رئیس شعبه",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "تطبیق مدارک",
+          "kind": "task",
+          "actor": {
+            "text": "معاون شعبه",
+            "kind": "role",
+            "name": "معاون شعبه"
+          },
+          "fills": [
+            "نتیجه تطبیق مدارک"
+          ]
+        },
+        {
+          "id": "s2",
+          "name": "استعلام شناسه ملی",
+          "kind": "operation",
+          "actor": {
+            "text": "سامانه",
+            "kind": "system"
+          },
+          "operation": {
+            "type": "inquiry",
+            "name": "سامانه ثبت شرکت‌ها"
+          },
+          "fills": [
+            "نتیجه استعلام"
+          ]
+        },
+        {
+          "id": "s3",
+          "name": "بررسی اساسنامه",
+          "kind": "task",
+          "actor": {
+            "text": "کارشناس حقوقی اداره حقوقی",
+            "kind": "role",
+            "name": "کارشناس حقوقی",
+            "unit": "اداره حقوقی"
+          },
+          "fills": [
+            "نظر حقوقی"
+          ]
+        },
+        {
+          "id": "s4",
+          "name": "تأیید افتتاح حساب",
+          "kind": "approval",
+          "actor": {
+            "text": "رئیس شعبه",
+            "kind": "role",
+            "name": "رئیس شعبه"
+          }
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "افتتاح حساب حقوقی",
+          "role": "case",
+          "sections": [
+            {
+              "title": "اطلاعات شرکت",
+              "fields": [
+                {
+                  "label": "نام شرکت",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "شناسه ملی",
+                  "type": "legalId",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "شماره ثبت",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "کد ملی صاحبان امضا",
+                  "type": "nationalCode",
+                  "required": true,
+                  "step": "start",
+                  "existing": "کد ملی"
+                },
+                {
+                  "label": "نشانی",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "start",
+                  "existing": "نشانی"
+                }
+              ]
+            },
+            {
+              "title": "بررسی",
+              "fields": [
+                {
+                  "label": "نتیجه تطبیق مدارک",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s1"
+                },
+                {
+                  "label": "نتیجه استعلام",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s2"
+                },
+                {
+                  "label": "نظر حقوقی",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s3"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "task",
+        "rule": "initiatorRole",
+        "role": "معاون شعبه",
+        "fills": [
+          "نتیجه تطبیق مدارک"
+        ]
+      },
+      {
+        "id": "s2",
+        "kind": "operation",
+        "rule": "sameAs",
+        "sameAs": "s1",
+        "fills": [
+          "نتیجه استعلام"
+        ]
+      },
+      {
+        "id": "s3",
+        "kind": "task",
+        "rule": "roleInUnit",
+        "role": "کارشناس حقوقی",
+        "unit": "اداره حقوقی",
+        "fills": [
+          "نظر حقوقی"
+        ]
+      },
+      {
+        "id": "s4",
+        "kind": "approval",
+        "rule": "initiatorRole",
+        "role": "رئیس شعبه"
+      }
+    ],
+    "fields": [
+      "نام شرکت",
+      "شناسه ملی",
+      "شماره ثبت",
+      "کد ملی صاحبان امضا",
+      "نشانی",
+      "نتیجه تطبیق مدارک",
+      "نتیجه استعلام",
+      "نظر حقوقی"
+    ],
+    "reused": [
+      "کد ملی صاحبان امضا",
+      "نشانی"
+    ],
+    "warnings": [
+      "استعلام"
+    ]
+  }
+}

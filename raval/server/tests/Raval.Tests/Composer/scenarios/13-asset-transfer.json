@@ -1,0 +1,133 @@
+{
+  "name": "13-asset-transfer",
+  "title": "انتقال اموال (مدیر واحدی که در فرم انتخاب می‌شود و مدیر واحد به نام واحد)",
+  "description": "مسئول اموال واحد درخواست انتقال اموال را با شرح دارایی، شماره اموال، واحد مبدأ و واحد مقصد ثبت می‌کند. مدیر واحد مبدأ و مدیر اداره پشتیبانی و تدارکات به ترتیب تأیید می‌کنند و سپس مسئول تدارکات انتقال را ثبت می‌کند.",
+  "answers": {
+    "structure": {
+      "name": "انتقال اموال",
+      "summary": "تأیید مدیر واحد مبدأ و مدیر اداره پشتیبانی و تدارکات و ثبت انتقال",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "تأیید مدیر واحد مبدأ",
+          "kind": "approval",
+          "actor": {
+            "text": "مدیر واحد مبدأ",
+            "kind": "unitManager",
+            "name": "واحد مبدأ"
+          }
+        },
+        {
+          "id": "s2",
+          "name": "تأیید مدیر اداره پشتیبانی و تدارکات",
+          "kind": "approval",
+          "actor": {
+            "text": "مدیر اداره پشتیبانی و تدارکات",
+            "kind": "unitManager",
+            "unit": "اداره پشتیبانی و تدارکات"
+          }
+        },
+        {
+          "id": "s3",
+          "name": "ثبت انتقال اموال",
+          "kind": "task",
+          "actor": {
+            "text": "مسئول تدارکات",
+            "kind": "role",
+            "name": "مسئول تدارکات"
+          },
+          "fills": [
+            "تاریخ انتقال"
+          ]
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "انتقال اموال",
+          "role": "case",
+          "sections": [
+            {
+              "title": "دارایی",
+              "fields": [
+                {
+                  "label": "شرح دارایی",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "شماره اموال",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "واحد مبدأ",
+                  "type": "orgUnit",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "واحد مقصد",
+                  "type": "orgUnit",
+                  "required": true,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "انتقال",
+              "fields": [
+                {
+                  "label": "تاریخ انتقال",
+                  "type": "date",
+                  "required": true,
+                  "step": "s3"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "approval",
+        "rule": "unitManager",
+        "unitField": "واحد مبدأ"
+      },
+      {
+        "id": "s2",
+        "kind": "approval",
+        "rule": "unitManager",
+        "unit": "اداره پشتیبانی و تدارکات"
+      },
+      {
+        "id": "s3",
+        "kind": "task",
+        "rule": "candidates",
+        "role": "مسئول تدارکات",
+        "unit": "اداره پشتیبانی و تدارکات",
+        "fills": [
+          "تاریخ انتقال"
+        ]
+      }
+    ],
+    "fields": [
+      "شرح دارایی",
+      "شماره اموال",
+      "واحد مبدأ",
+      "واحد مقصد",
+      "تاریخ انتقال"
+    ]
+  }
+}

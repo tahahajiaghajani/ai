@@ -1,0 +1,131 @@
+{
+  "name": "18-facility-renewal",
+  "title": "تمدید تسهیلات (انتخاب از فهرست، عدد به حروف)",
+  "description": "مشتری درخواست تمدید تسهیلات را با نوع وام (از فهرست انواع وام)، شمارهٔ قرارداد، مدت تمدید به ماه و علت ثبت می‌کند. کارشناس اعتبارات شعبه بررسی می‌کند و اگر مدت تمدید بیش از دوازده ماه بود، اداره اعتبارات ستاد تصمیم می‌گیرد.",
+  "answers": {
+    "structure": {
+      "name": "تمدید تسهیلات",
+      "summary": "بررسی کارشناس اعتبارات شعبه و تصمیم اداره اعتبارات ستاد برای تمدید بیش از دوازده ماه",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "بررسی کارشناس اعتبارات شعبه",
+          "kind": "task",
+          "actor": {
+            "text": "کارشناس اعتبارات شعبه",
+            "kind": "role",
+            "name": "کارشناس اعتبارات",
+            "unit": "شعبه"
+          },
+          "fills": [
+            "نظر کارشناس"
+          ]
+        },
+        {
+          "id": "s2",
+          "name": "تصمیم اداره اعتبارات ستاد",
+          "kind": "approval",
+          "actor": {
+            "text": "اداره اعتبارات ستاد",
+            "kind": "unit",
+            "name": "اداره اعتبارات"
+          },
+          "onlyIf": {
+            "text": "مدت تمدید بیش از دوازده ماه",
+            "field": "مدت تمدید",
+            "op": "gt",
+            "value": "دوازده ماه"
+          }
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "درخواست تمدید تسهیلات",
+          "role": "case",
+          "sections": [
+            {
+              "title": "درخواست",
+              "fields": [
+                {
+                  "label": "نوع وام",
+                  "type": "lookup",
+                  "required": true,
+                  "step": "start",
+                  "lookup": "انواع وام"
+                },
+                {
+                  "label": "شماره قرارداد",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "مدت تمدید",
+                  "type": "number",
+                  "required": true,
+                  "step": "start",
+                  "min": 1,
+                  "help": "به ماه"
+                },
+                {
+                  "label": "علت تمدید",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "بررسی",
+              "fields": [
+                {
+                  "label": "نظر کارشناس",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s1"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "task",
+        "rule": "roleInUnit",
+        "role": "کارشناس اعتبارات",
+        "unitKind": "branch",
+        "fills": [
+          "نظر کارشناس"
+        ]
+      },
+      {
+        "id": "s2",
+        "kind": "approval",
+        "rule": "candidates",
+        "unit": "اداره اعتبارات",
+        "condition": [
+          "12"
+        ]
+      }
+    ],
+    "fields": [
+      "نوع وام",
+      "شماره قرارداد",
+      "مدت تمدید",
+      "علت تمدید",
+      "نظر کارشناس"
+    ]
+  }
+}

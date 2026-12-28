@@ -1,0 +1,185 @@
+{
+  "name": "06-returned-check",
+  "title": "برگشت چک (اعلان، انتظار)",
+  "description": "کارشناس شعبه اطلاعات چک برگشتی را ثبت می‌کند: شماره چک، مبلغ، تاریخ سررسید، شماره حساب صادرکننده و علت برگشت. به صادرکننده پیامک اطلاع داده می‌شود. سه روز صبر می‌شود و اگر چک تسویه نشده بود کارشناس حقوقی پرونده را برای اقدام قانونی بررسی می‌کند.",
+  "answers": {
+    "structure": {
+      "name": "پیگیری چک برگشتی",
+      "summary": "ثبت چک برگشتی، پیامک به صادرکننده، سه روز انتظار و بررسی حقوقی چک تسویه‌نشده",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "پیامک به صادرکننده",
+          "kind": "notify",
+          "notice": {
+            "to": {
+              "text": "صادرکننده",
+              "kind": "person",
+              "name": "صادرکننده"
+            },
+            "message": "چک شما برگشت خورده است؛ لطفاً برای تسویه اقدام کنید.",
+            "channel": "sms"
+          }
+        },
+        {
+          "id": "s2",
+          "name": "انتظار سه‌روزه",
+          "kind": "wait",
+          "wait": "P3D"
+        },
+        {
+          "id": "s3",
+          "name": "ثبت وضعیت تسویه",
+          "kind": "task",
+          "actor": {
+            "text": "کارشناس شعبه",
+            "kind": "initiator"
+          },
+          "fills": [
+            "چک تسویه شده"
+          ]
+        },
+        {
+          "id": "s4",
+          "name": "بررسی برای اقدام قانونی",
+          "kind": "task",
+          "actor": {
+            "text": "کارشناس حقوقی",
+            "kind": "role",
+            "name": "کارشناس حقوقی"
+          },
+          "onlyIf": {
+            "text": "چک تسویه نشده بود",
+            "field": "چک تسویه شده",
+            "op": "isFalse"
+          },
+          "fills": [
+            "نظر حقوقی"
+          ]
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "چک برگشتی",
+          "role": "case",
+          "sections": [
+            {
+              "title": "اطلاعات چک",
+              "fields": [
+                {
+                  "label": "شماره چک",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "مبلغ چک",
+                  "type": "currency",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "تاریخ سررسید",
+                  "type": "date",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "شماره حساب صادرکننده",
+                  "type": "text",
+                  "required": true,
+                  "step": "start",
+                  "existing": "شماره حساب"
+                },
+                {
+                  "label": "علت برگشت",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "پیگیری",
+              "fields": [
+                {
+                  "label": "چک تسویه شده",
+                  "type": "checkbox",
+                  "required": false,
+                  "step": "s3"
+                },
+                {
+                  "label": "نظر حقوقی",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s4"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {
+    "actor:s1": "initiator"
+  },
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "notify": true
+      },
+      {
+        "id": "s2",
+        "kind": "wait",
+        "due": "۳ روز"
+      },
+      {
+        "id": "s3",
+        "kind": "task",
+        "rule": "initiator",
+        "fills": [
+          "چک تسویه شده"
+        ]
+      },
+      {
+        "id": "s4",
+        "kind": "task",
+        "rule": "candidates",
+        "role": "کارشناس حقوقی",
+        "unit": "اداره حقوقی",
+        "condition": [
+          "!= true"
+        ],
+        "fills": [
+          "نظر حقوقی"
+        ]
+      }
+    ],
+    "fields": [
+      "شماره چک",
+      "مبلغ چک",
+      "تاریخ سررسید",
+      "شماره حساب صادرکننده",
+      "علت برگشت",
+      "چک تسویه شده",
+      "نظر حقوقی"
+    ],
+    "reused": [
+      "شماره حساب صادرکننده"
+    ],
+    "questions": [
+      "actor:s1"
+    ],
+    "warnings": [
+      "پیامک"
+    ]
+  }
+}

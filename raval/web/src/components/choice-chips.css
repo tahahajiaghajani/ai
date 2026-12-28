@@ -1,0 +1,12 @@
+/* ChoiceChips: AntD's checkable tag, as a radio (the theme's tokens through AntD's CSS variables) */
+.raval-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.raval-chip {
+  display: inline-block; padding-inline: 7px; font-size: 12px; line-height: 20px; white-space: nowrap;
+  border: 1px solid transparent; border-radius: 999px; background: transparent; color: var(--ant-color-text, rgba(0,0,0,0.88));
+  cursor: pointer; user-select: none; transition: color 0.2s, background-color 0.2s;
+}
+.raval-chip:hover { color: var(--ant-color-primary, #4263eb); background: var(--ant-color-fill-secondary, rgba(0,0,0,0.06)); }
+.raval-chip[aria-checked="true"] { color: var(--ant-color-text-light-solid, #fff); background: var(--ant-color-primary, #4263eb); }
+.raval-chip[aria-checked="true"]:hover { background: var(--ant-color-primary-hover, #6d8df7); }
+.raval-chip:active { color: var(--ant-color-text-light-solid, #fff); background: var(--ant-color-primary-active, #2d46c4); }
+.raval-chip:focus-visible { outline: 2px solid var(--ant-color-primary, #4263eb); outline-offset: 2px; }
