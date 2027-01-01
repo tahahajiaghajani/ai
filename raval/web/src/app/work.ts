@@ -17,16 +17,27 @@ interface Passed {
 /** Seconds to wait after that many passes in a row that ran nothing (work another process has in hand, a paused lane);
  *  after the last of them the page stops asking: the timer, or the next news (news.ts), takes it up. */
 const IDLE = [0, 2, 5, 10, 20, 30];
+/** A pass may last minutes: it answers when the last of its runs has ended. Work queued meanwhile does not wait for that:
+ *  when the pass has not ended a moment later, another is asked for beside it. The server hears it in the one under way, or
+ *  makes a second one. Most passes end sooner, and the next then begins with their end. */
+const BESIDE = 1000;
+/** Passes of this tab at once, at most (a browser keeps few connections to an old proxy). */
+const MOST = 3;
 
-let busy = false;
+/** passes asked for that have not answered yet */
+let open = 0;
+/** this tab queued something since the last of them was sent */
 let asked = false;
-let underway = false;
-let wake: (() => void) | null = null;
+/** passes in a row that ran nothing */
+let idle = 0;
+/** the next pass, when one is planned, and when */
+let next: ReturnType<typeof setTimeout> | undefined;
+let nextAt = 0;
 type Listener = (ran: number | null) => void;
 const listeners = new Set<Listener>();
 
 /** A pass this tab asked for is running: pages change soon, so the news is read more often (news.ts). */
-export const passing = (): boolean => underway;
+export const passing = (): boolean => open > 0;
 
 /** Hears when a pass begins (null) and, when it ends, how many jobs it ran. */
 export function onPass(listener: Listener): () => void {
@@ -35,22 +46,23 @@ export function onPass(listener: Listener): () => void {
 }
 
 function tell(ran: number | null) {
-  underway = ran === null;
   listeners.forEach((l) => l(ran));
 }
 
-/** Asks for a pass over the queue: now, or as soon as the one under way has ended. */
+/** Asks for a pass over the queue: now, or beside the one under way (BESIDE). */
 export function tick(): void {
   if (!isWeb()) return;
+  if (open === 0) return send();
   asked = true;
-  wake?.();
-  if (!busy) void passes();
+  plan(BESIDE);
 }
 
 /** The news says that work waits. Unlike work this tab has just queued it may have to wait on (for a lane whose places are
  *  all taken), so it never cuts short the pauses between the passes of a tab that is already asking. */
 export function tickForWaiting(): void {
-  if (!busy) tick();
+  if (!isWeb() || next !== undefined) return;
+  if (open === 0) send();
+  else plan(BESIDE);
 }
 
 /** An answer of the API: one marked with WORK_HEADER queued work that is due. */
@@ -58,44 +70,49 @@ export function noticeWork(header: string | null | undefined): void {
   if (header) tick();
 }
 
-async function passes() {
-  busy = true;
-  let idle = 0;
-  try {
-    while (asked) {
-      asked = false;
-      tell(null);
-      const passed = await pass();
-      tell(passed?.ran ?? 0);
-      if (!passed) {
-        asked = false;
-        return;
-      }
-      if (asked) {
-        idle = 0;
-        continue;
-      }
-      idle = passed.ran > 0 ? 0 : idle + 1;
-      if ((!passed.more && passed.wait == null) || idle >= IDLE.length) return;
-      await pause(Math.max(passed.wait ?? 0, IDLE[idle]) * 1000);
-      asked = true;
-    }
-  } finally {
-    busy = false;
+function send() {
+  unplan();
+  if (open >= MOST) {
+    // the end of any of them sends it
+    asked = true;
+    return;
   }
+  asked = false;
+  open++;
+  tell(null);
+  void pass().then(ended);
 }
 
-/** Waits, or until someone asks for a pass meanwhile. */
-function pause(ms: number): Promise<void> {
-  return new Promise((done) => {
-    const timer = setTimeout(end, ms);
-    function end() {
-      clearTimeout(timer);
-      wake = null;
-      done();
-    }
-    wake = end;
-  });
+function ended(passed: Passed | null) {
+  open--;
+  tell(passed?.ran ?? 0);
+  if (passed && asked) {
+    idle = 0;
+    return send();
+  }
+  if (passed) idle = passed.ran > 0 ? 0 : idle + 1;
+  // nothing is left, nobody ran anything for a while, or the server took no pass: the round is over
+  if (!passed || (!passed.more && passed.wait == null) || idle >= IDLE.length) {
+    unplan();
+    asked = false;
+    idle = 0;
+    return;
+  }
+  plan(Math.max(passed.wait ?? 0, IDLE[idle]) * 1000);
+}
+
+/** The next pass in so long, unless one comes sooner. */
+function plan(ms: number) {
+  const at = Date.now() + ms;
+  if (next !== undefined && nextAt <= at) return;
+  clearTimeout(next);
+  nextAt = at;
+  next = setTimeout(send, ms);
+}
+
+function unplan() {
+  clearTimeout(next);
+  next = undefined;
 }
 
 /** One pass; null when the server did not take it (signed out, starting, out of reach): nothing is lost, the work waits

@@ -95,6 +95,26 @@ public class AiTaskRealGatewayTests
     }
 
     [DbFact]
+    public async Task AnAiTaskWhoseModelWritesNothingHasNothingForItsAnswer()
+    {
+        var app = new AiTestApp();
+        await app.InitializeAsync();
+        try
+        {
+            // «write the defects; if there are none, write nothing»: an answer, not a model that is not there
+            var (_, server) = await app.Provider("llm-nothing");
+            server.Reply = _ => "";
+            var (instance, _) = await StartCase(app);
+            app.Services.GetRequiredService<JobWorker>().Wake(Lanes.Ai);
+            await Wait.Until(() => JobStatus(app, instance) == "done", 30_000, "the AI task's job ends");
+            var vars = System.Text.Json.Nodes.JsonNode.Parse((await app.Database.Db.Scalar<string>("select variables::text from bpm.instances where id = @instance", new { instance }))!)!;
+            Assert.Equal(("", "ok"), (vars["summary"]?.GetValue<string>(), vars["summaryStatus"]?.GetValue<string>()));
+            Assert.Equal(1, server.ChatCount);
+        }
+        finally { await app.DisposeAsync(); }
+    }
+
+    [DbFact]
     public async Task CancellingACaseTakesItsAiTaskOutOfTheAiQueue()
     {
         var app = new AiTestApp();

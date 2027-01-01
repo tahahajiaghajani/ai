@@ -1013,6 +1013,44 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task ASearchNeverWaitsForAnotherProviderThatRests()
+    {
+        Targets(Target("e1", kind: WorkKind.Embed), Target("e2", group: 1, kind: WorkKind.Embed));
+        ExecResult Rests() => ExecResult.Retry(new AiBusyException(60, "شلوغ"), TimeSpan.FromSeconds(60));
+        var first = Search(1, "e1", "e2");
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first), what: "asked of e1");
+        _exec.Finish(first, Rests());
+        await Wait.Until(() => _exec.IsRunning(first) && first.Target?.Id == "e2", what: "asked of e2");
+        var behind = Search(2, "e1", "e2");
+        _s.Enqueue(behind);
+        // e2 rests too: neither is sent back to e1, whose minute has just begun
+        _exec.Finish(first, Rests());
+        await Assert.ThrowsAsync<AiBusyException>(() => first.Result);
+        await Assert.ThrowsAsync<AiBusyException>(() => behind.Result);
+        Assert.Equal(0, _s.Waiting);
+
+        // nor does one whose provider fails wait for the one that rests, or one whose provider is taken away
+        _time.Advance(TimeSpan.FromSeconds(61));
+        _s.Tick();
+        var failed = Search(3, "e1", "e2");
+        _s.Enqueue(failed);
+        var refused = Search(4, "e2");
+        _s.Enqueue(refused);
+        await Wait.Until(() => _exec.IsRunning(failed) && _exec.IsRunning(refused), what: "one on each");
+        var waiting = Search(5, "e1", "e2");
+        _s.Enqueue(waiting);
+        Assert.Equal("e1", waiting.Target?.Id);
+        _exec.Finish(refused, Rests());
+        await Assert.ThrowsAsync<AiBusyException>(() => refused.Result);
+        Targets(Target("e2", group: 1, kind: WorkKind.Embed));
+        await Assert.ThrowsAsync<AiUnavailableException>(() => waiting.Result);
+        _exec.Finish(failed, ExecResult.Fallback(new AiUnavailableException("خراب")));
+        Assert.Equal("خراب", (await Assert.ThrowsAsync<AiUnavailableException>(() => failed.Result)).Message);
+        Assert.Equal(0, _s.Waiting);
+    }
+
+    [Fact]
     public async Task ASearchGoesToAnotherProviderOfTheModelInsteadOfWaitingForTheFirst()
     {
         Targets(Target("e1", kind: WorkKind.Embed), Target("e2", group: 1, kind: WorkKind.Embed));

@@ -683,7 +683,45 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     public Task EnqueueRun(Guid scheduleId, DateTime runAt, NpgsqlTransaction? tx, CancellationToken ct, bool now = false, Guid? person = null) =>
         queue.Enqueue(Lanes.Reports, ScheduleRunJob.KindName, new { scheduleId, runAt = now ? (DateTime?)null : runAt },
             new EnqueueOptions(RunAt: now ? null : runAt, OwnerId: person, Admit: person is not null,
-                DedupeKey: $"rpt-schedule:{scheduleId}:{(now ? "now" : runAt.Ticks.ToString(CultureInfo.InvariantCulture))}", MaxAttempts: 3), tx, ct);
+                DedupeKey: now ? $"rpt-schedule:{scheduleId}:now" : RunKey(scheduleId, runAt), MaxAttempts: 3), tx, ct);
+
+    private static string RunKey(Guid scheduleId, DateTime runAt) => $"rpt-schedule:{scheduleId}:{runAt.Ticks.ToString(CultureInfo.InvariantCulture)}";
+
+    /// <summary>Whether the schedule's time is the one of a run (or as good as: a time read back from a payload).</summary>
+    internal static bool SameTime(DateTime? next, DateTime runAt) => next is { } at && Math.Abs((at - runAt).TotalSeconds) <= 60;
+
+    internal const string GivenUp = "ساخت یا ارسال این گزارش پس از چند بار تلاش ناتمام ماند؛ علت در «صف کارها» آمده است.";
+
+    /// <summary>A delivery is over: the schedule says how it went and, if its time is still this run's (<paramref name="runAt"/>),
+    /// goes on to its next one. It has another when somebody saved it meanwhile, or when this run is the retry of one that was
+    /// given up; and a run someone asked for (no time of its own) moves nothing.</summary>
+    internal Task Ended(Guid scheduleId, DateTime? runAt, string status, string? error, CancellationToken ct) => db.Tx(async (c, tx) =>
+    {
+        var s = await c.QueryFirstOrDefaultAsync<ScheduleRow>(tx.Cmd("select id, schedule, enabled, next_run_at from rpt.schedules where id = @scheduleId for update", new { scheduleId }, ct));
+        if (s is null) return;
+        var moves = runAt is { } at && (s.NextRunAt is null || SameTime(s.NextRunAt, at));
+        // (the time of a run cancelled before it came is not the next one again)
+        var after = moves && runAt > DateTime.UtcNow ? runAt.Value : DateTime.UtcNow;
+        var next = moves || s.NextRunAt is null ? ScheduleCalc.Next(s.Schedule, after) : s.NextRunAt.Value;
+        await c.ExecuteAsync(tx.Cmd("update rpt.schedules set last_run_at = now(), last_status = @status, last_error = @error, next_run_at = @next where id = @scheduleId",
+            new { scheduleId, status, error, next }, ct));
+        if (moves && s.Enabled) await EnqueueRun(scheduleId, next, tx, ct);
+    }, ct);
+
+    /// <summary>Whether the run of this time was given up without a word to its schedule: cancelled in the queue, or dead because
+    /// the server ended under each of its attempts (one that fails for good says so itself). The schedule then goes on to its next
+    /// time: queued anew, the run would begin again with its first recipient, against whoever cancelled it. Retried in the
+    /// queue, it still goes on from where it was.</summary>
+    internal async Task<bool> PassedOver(Guid scheduleId, DateTime runAt, CancellationToken ct)
+    {
+        var (job, status) = await db.One<(Guid, string?)>("""
+            select id, status from core.jobs where kind = @kind and dedupe_key = @key order by created_at desc, id desc limit 1
+            """, new { kind = ScheduleRunJob.KindName, key = RunKey(scheduleId, runAt) }, ct);
+        if (status is not ("cancelled" or "dead" or "failed")) return false;
+        await db.Exec("update core.jobs set payload = payload || @begun where id = @job", new { job, begun = new Jsonb(new JsonObject { [ScheduleRunJob.Begun] = true }) }, ct);
+        await Ended(scheduleId, runAt, status == "cancelled" ? "skipped" : "failed", status == "cancelled" ? "این نوبت در «صف کارها» لغو شد." : GivenUp, ct);
+        return true;
+    }
 }
 
 /// <summary>Downloads of files delivered by scheduled reports: the person they were sent to may read them.</summary>
@@ -705,7 +743,8 @@ public sealed class ReportBlobAccess(Db db) : IBlobAccess
 /// sheet's data), and every delivery is audited as one. Then the next run is queued. Recipients are served in the order of
 /// their ids over as many runs as it takes (<see cref="Turn"/>), and the last one served is kept with what they got
 /// (<see cref="JobContext.Keep"/>): a run that fails, is cut by its time limit or ends with the server sends nobody the
-/// file again.
+/// file again, nor does a retry of the job. Once begun (<see cref="Begun"/>) a delivery goes on to its last recipient though
+/// the schedule has another time by then: somebody saved it, or it went on without this one.
 /// </summary>
 public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine, AccessService access, BlobStore blobs,
     Notifier notifier, AuditService audit, SettingsService settings, ILogger<ScheduleRunJob> log) : IJobHandler
@@ -713,6 +752,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
     public const string KindName = "reports.schedule.run";
     public string Kind => KindName;
     public string Lane => Lanes.Reports;
+
+    /// <summary>In the payload: the delivery has begun.</summary>
+    internal const string Begun = "begun";
 
     /// <summary>The interactive export's rule on a saved report or dashboard (ReportFor/DashboardFor with ExportData).</summary>
     private static bool MayExport(Perm p) => (p.Has(Perm.ViewReports) || p.Has(Perm.ManageReports)) && p.Has(Perm.ExportData);
@@ -726,20 +768,25 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         var runAt = job.Get<DateTime?>("runAt");
         var s = await store.Schedule(id, ct);
         if (s is null) return JobOutcome.Done(new JsonObject { ["skipped"] = "deleted" });
-        if (runAt is not null && (!s.Enabled || s.NextRunAt is null || Math.Abs((s.NextRunAt.Value - runAt.Value).TotalSeconds) > 60))
-            return JobOutcome.Done(new JsonObject { ["skipped"] = "stale" });
-        try { return await Deliver(job, s, runAt is not null, ct); }
+        var begun = job.Get(Begun, false);
+        // the run of a time the schedule no longer has is superseded by another run
+        if (runAt is { } at && (!s.Enabled || !begun && !ReportStore.SameTime(s.NextRunAt, at))) return JobOutcome.Done(new JsonObject { ["skipped"] = "stale" });
+        try
+        {
+            if (runAt is not null && !begun) await db.Tx((_, tx) => job.Keep(tx, new JsonObject { [Begun] = true }), ct);
+            return await Deliver(job, s, runAt, ct);
+        }
         catch (Exception e) when (job.LastAttempt && (e is not OperationCanceledException || job.OutOfTime))
         {
             // given up: the schedule says so and goes on to its next time (left due, it would be queued anew every quarter of
-            // an hour, from its first recipient); the job is recorded as dead with the error
-            await Finish(s, "failed", "ساخت یا ارسال این گزارش پس از چند بار تلاش ناتمام ماند؛ علت در «صف کارها» آمده است.", runAt is not null, CancellationToken.None);
+            // an hour); the job is recorded as dead with the error, and its retry serves whoever is left
+            await store.Ended(id, runAt, "failed", ReportStore.GivenUp, CancellationToken.None);
             throw;
         }
         finally { await notifier.Flush(); } // whoever was served sees it at once, also when the run failed after them
     }
 
-    private async Task<JobOutcome> Deliver(JobContext job, ScheduleRow s, bool scheduledRun, CancellationToken ct)
+    private async Task<JobOutcome> Deliver(JobContext job, ScheduleRow s, DateTime? runAt, CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
         var title = s.Title;
@@ -751,7 +798,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         if (s.ReportId is { } rid)
         {
             var report = await store.Report(rid, ct);
-            if (report is null) return await Finish(s, "skipped", "گزارش حذف شده است.", scheduledRun, ct);
+            if (report is null) return await Finish(s, "skipped", "گزارش حذف شده است.", runAt, ct);
             title ??= report.Title;
             link = $"/reports/{rid}";
             workspaceId = report.WorkspaceId;
@@ -772,7 +819,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         else if (s.DashboardId is { } did)
         {
             var dash = await store.Dashboard(did, ct);
-            if (dash is null) return await Finish(s, "skipped", "داشبورد حذف شده است.", scheduledRun, ct);
+            if (dash is null) return await Finish(s, "skipped", "داشبورد حذف شده است.", runAt, ct);
             title ??= dash.Title;
             link = $"/dashboards/{did}";
             workspaceId = dash.WorkspaceId;
@@ -849,19 +896,13 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         }
         return await Finish(s, sent > 0 || users.Count == 0 ? "ok" : "failed",
             sent == 0 && users.Count > 0 ? "هیچ گیرنده‌ای دسترسی مشاهده و «خروجی و چاپ» این گزارش را نداشت."
-            : skipped > 0 ? $"{Periods.Fa(skipped)} گیرنده دسترسی مشاهده یا «خروجی و چاپ» این گزارش را نداشت." : null, scheduledRun, ct,
+            : skipped > 0 ? $"{Periods.Fa(skipped)} گیرنده دسترسی مشاهده یا «خروجی و چاپ» این گزارش را نداشت." : null, runAt, ct,
             new JsonObject { ["sent"] = sent, ["skipped"] = skipped });
     }
 
-    private async Task<JobOutcome> Finish(ScheduleRow s, string status, string? error, bool scheduledRun, CancellationToken ct, JsonObject? result = null)
+    private async Task<JobOutcome> Finish(ScheduleRow s, string status, string? error, DateTime? runAt, CancellationToken ct, JsonObject? result = null)
     {
-        var next = scheduledRun || s.NextRunAt is null ? ScheduleCalc.Next(s.Schedule, DateTime.UtcNow) : s.NextRunAt.Value;
-        await db.Tx(async (c, tx) =>
-        {
-            await c.ExecuteAsync(tx.Cmd("update rpt.schedules set last_run_at = now(), last_status = @status, last_error = @error, next_run_at = @next where id = @id",
-                new { id = s.Id, status, error, next }, ct));
-            if (s.Enabled && scheduledRun) await store.EnqueueRun(s.Id, next, tx, ct);
-        }, ct);
+        await store.Ended(s.Id, runAt, status, error, ct);
         return JobOutcome.Done(result ?? new JsonObject { ["status"] = status });
     }
 
@@ -909,7 +950,8 @@ public static class ReportRecipients
     }
 }
 
-/// <summary>Safety net (every 15 minutes): due schedules and data alerts whose job went missing are queued again.</summary>
+/// <summary>Safety net (every 15 minutes): due schedules and data alerts whose job went missing are queued again; a schedule whose
+/// run was given up goes on to its next time (<see cref="ReportStore.PassedOver"/>).</summary>
 public sealed class ScheduleTickJob(Db db, ReportStore store, AlertStore alerts) : IJobHandler
 {
     public const string KindName = "reports.schedules.tick";
@@ -925,7 +967,12 @@ public sealed class ScheduleTickJob(Db db, ReportStore store, AlertStore alerts)
             limit 200
             """, ct: ct);
         var n = 0;
-        foreach (var (id, next) in due) { await store.EnqueueRun(id, next, null, ct); n++; }
+        foreach (var (id, next) in due)
+        {
+            if (await store.PassedOver(id, next, ct)) continue;
+            await store.EnqueueRun(id, next, null, ct);
+            n++;
+        }
         var checks = await db.Query<(Guid Id, DateTime NextCheckAt)>("""
             select a.id, a.next_check_at from rpt.alerts a
             where a.enabled and a.next_check_at is not null and a.next_check_at < now() + interval '1 hour'

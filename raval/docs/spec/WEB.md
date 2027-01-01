@@ -80,8 +80,9 @@ that must leave something behind (a document marked as failed) why it ends.
 
 Whoever asks while a pass of this process still takes up jobs is heard by it (`JobWorker.Intake`: it looks at the queue
 again at once, also while it waits for a long run) and told to come back (`{ran: 0, more: true, wait: 5}`). Past its 25 s
-a second pass runs beside it: a person's upload does not wait for somebody else's long summary. Before the jobs a pass
-claimed run, it reads what other processes changed (§4): a job may have been queued together with the change it is about.
+a second pass runs beside it: a person's upload does not wait for somebody else's long summary. The two share the lanes'
+places (one at a time looks for free ones and takes jobs for them). Before the jobs a pass claimed run, it reads what other
+processes changed (§4): a job may have been queued together with the change it is about.
 
 Who asks for a pass:
 
@@ -89,7 +90,9 @@ Who asks for a pass:
   (Vercel's own, once a day on the free plan, is the fallback). The health page warns when it does not come;
 - **the browser** of a person whose request queued work that is due, or wrote something a regular round reads
   (`IWebOutbox`: the rules' outbox). The answer of such a request carries `X-Raval-Work: 1`, the page then sends
-  `POST /api/work/tick` and goes on as the answer says (`{ran, more, wait}`, `web/src/app/work.ts`);
+  `POST /api/work/tick` and goes on as the answer says (`{ran, more, wait}`, `web/src/app/work.ts`). A pass answers when
+  its last run has ended, minutes later perhaps: for work queued meanwhile the page asks beside it, a second after, with
+  three passes open at most;
 - **any open page**, when `GET /api/live` says that work has waited for 10 s, or a regular round for 90 s (no timer).
 
 Regular rounds (`AddRecurringJob`) count neither in `ran` nor in `wait`: some keep themselves going every few seconds,
@@ -131,15 +134,23 @@ settings are not shown, and no page asks for its accounts.
 
 Nobody is ever at the server's console (`WebHost.Client`): the client's address is the one the host's proxy names, and a
 loopback one is never believed. In place of `raval reset-admin` and `raval reset-security`, the owner of the database runs
-`select iam.reset_admin('admin')` and `select iam.reset_security()` in Supabase's SQL editor (audited and announced like
+`select iam.reset_admin('NAME')` and `select iam.reset_security()` in Supabase's SQL editor (audited and announced like
 the commands; only the database's owner may call them).
 
 **The sign-in page is open to the whole Internet**, so wrong passwords do not lock an account there as on a server of
 one's own, where anybody who knows a name could keep its owner out (`Core/Auth/SignInLock.cs`, table
 `iam.sign_in_failures`): the policy's number of tries locks the name for the network they came from alone (an IPv4
-address, an IPv6 /64), twenty times as many from everywhere together lock it for all, never an emergency account. Names
-that nobody has are counted alike. The audit log lists the first 50 refused tries of a network within the lockout's minutes
-and then one `auth.login_flood`: it takes no deletion, and a stranger must not fill the database with their tries.
+address, an IPv6 /64), twenty times as many from everywhere together lock it for all, never an emergency account.
+
+- A try is **taken before its password is looked at**, in one statement, and given back once the password was right (or was
+  not looked at after all): a hundred tries sent at once are looked at no more often than a hundred sent one by one.
+- The owner's sign-in gives back the tries of their own network only, or a stranger would learn from the others' lifting
+  that the name exists. An administrator's unlock or new password and `iam.reset_admin` lift them all.
+- Names that nobody has, and accounts whose password is not looked at, are counted alike, answered alike and take as long
+  (`PasswordHasher.Nobody`).
+- Guesses at an emergency account from outside the allowed networks are counted apart (`SignInLock.FromOutside`), so the
+  alert comes however many tries the audit log still lists: it lists the first 50 refused tries of a network within the
+  lockout's minutes and then one `auth.login_flood`, because it takes no deletion and a stranger must not fill the database.
 
 ## 9. Google AI Studio
 

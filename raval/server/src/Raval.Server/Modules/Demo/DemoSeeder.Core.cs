@@ -42,7 +42,7 @@ public static partial class DemoSeeder
         var db = root.GetRequiredService<Db>();
         if (await db.Scalar<bool>("select exists(select 1 from iam.users where demo)", ct: ct))
             throw new InvalidOperationException("demo: this database already has demo accounts; the demo is seeded once, into a fresh database");
-        var taken = (await db.Query<string>("select username::text from iam.users where deleted_at is null and username = any(@names)",
+        var taken = (await db.Query<string>("select username::text from iam.users where deleted_at is null and username = any(@names::citext[])",
             new { names = DemoDirectory.People.Select(p => p.Username).ToArray() }, ct)).ToList();
         if (taken.Count > 0)
             throw new InvalidOperationException($"demo: the database already has accounts named {string.Join(", ", taken)}; the demo is seeded into a fresh database");

@@ -1,9 +1,11 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Data;
 using Raval.Core.Jobs;
+using Raval.Core.Persian;
 using Raval.Modules.Analytics;
 using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
@@ -49,8 +51,8 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         return (id, await Db.Scalar<DateTime>("update rpt.schedules set next_run_at = date_trunc('second', now()) - interval '1 minute' where id = @id returning next_run_at", new { id }));
     }
 
-    /// <summary>One run of the delivery. What it keeps goes to <paramref name="keep"/>, which may refuse it as a broken
-    /// connection would.</summary>
+    /// <summary>One run of the delivery. What it keeps with each person it serves goes to <paramref name="keep"/>, which may
+    /// refuse it as a broken connection would.</summary>
     private async Task<JobOutcome> Run(JsonObject payload, Action<JsonObject>? keep = null, int attempt = 1, TimeSpan? turn = null, bool outOfTime = false, CancellationToken ct = default)
     {
         using var scope = fx.App.Services.CreateScope();
@@ -61,7 +63,7 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
             Id = Guid.NewGuid(), Kind = ScheduleRunJob.KindName, Lane = Lanes.Reports, Payload = payload, Attempt = attempt, MaxAttempts = 3, Services = scope.ServiceProvider,
             StateWriter = (_, state) =>
             {
-                keep?.Invoke((JsonObject)state.DeepClone());
+                if (state["after"] is not null) keep?.Invoke((JsonObject)state.DeepClone());
                 return Task.CompletedTask;
             },
             TimeUp = () => outOfTime,
@@ -69,6 +71,9 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     private static JsonObject Payload((Guid Id, DateTime At) schedule) => new() { ["scheduleId"] = schedule.Id, ["runAt"] = schedule.At };
+
+    /// <summary>A payload as the database gives it back.</summary>
+    private static JsonObject Read(JsonObject? payload) => JsonNode.Parse(payload!.ToJsonString())!.AsObject();
 
     /// <summary>How often each of them was sent the report: the notifications, and the exports the audit log lists.</summary>
     private async Task<(List<long> Sent, List<long> Audited)> Deliveries(Guid schedule, Guid[] people)
@@ -127,7 +132,7 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         {
             outcome = await Run(payload, turn: TimeSpan.Zero);
             if (outcome.Kind != JobOutcomeKind.Continue) break;
-            payload = JsonNode.Parse(outcome.Payload!.ToJsonString())!.AsObject();
+            payload = Read(outcome.Payload);
         }
         // each run serves one at least, however long it took
         Assert.Equal(4, runs);
@@ -178,6 +183,111 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
             limit.Token.ThrowIfCancellationRequested();
         }, attempt: 3, outOfTime: true, ct: limit.Token));
         await GaveUp();
+    }
+
+    [DbFact]
+    public async Task ADeliveryUnderWayGoesOnThoughItsScheduleIsSavedMeanwhile()
+    {
+        var people = await Readers("edit", 3);
+        var schedule = await DueSchedule("وام‌ها، ویرایش‌شده", people);
+        var first = await Run(Payload(schedule), turn: TimeSpan.Zero);
+        Assert.Equal(JobOutcomeKind.Continue, first.Kind);
+        await (await fx.Client("rpt_analyst")).PutJson($"/api/reports/schedules/{schedule.Id}", new
+        {
+            title = "عنوان تازه", schedule = new { every = "day", at = "08:00" }, recipients = people.Select(p => new { type = "user", id = p }).ToArray(),
+        });
+        var saved = await After(schedule.Id);
+        Assert.Equal(1, saved.Queued);
+        // the others still get it, and the schedule keeps the time it was given, with the one run of it
+        Assert.Equal(3, (await Run(Read(first.Payload))).Result!["sent"]!.GetValue<int>());
+        Assert.Equal([1, 1, 1], (await Deliveries(schedule.Id, people)).Sent);
+        Assert.Equal(saved with { Status = "ok" }, await After(schedule.Id));
+
+        // switched off, it stops; and a run of a time it no longer has never begins
+        var off = await DueSchedule("وام‌ها، خاموش‌شده", people);
+        first = await Run(Payload(off), turn: TimeSpan.Zero);
+        await Db.Exec("update rpt.schedules set enabled = false where id = @id", new { off.Id });
+        Assert.Equal("stale", (await Run(Read(first.Payload))).Result!["skipped"]!.GetValue<string>());
+        Assert.Equal("stale", (await Run(Payload(schedule))).Result!["skipped"]!.GetValue<string>());
+        Assert.Equal([2, 1, 1], (await Deliveries(schedule.Id, people)).Sent);
+    }
+
+    [DbFact]
+    public async Task TheRetryOfADeliveryGivenUpServesWhoeverIsLeft()
+    {
+        var people = await Readers("retry", 3);
+        var schedule = await DueSchedule("وام‌ها، تلاش دوباره", people);
+        JsonObject? kept = null;
+        await Assert.ThrowsAsync<IOException>(() => Run(Payload(schedule), state => kept = kept is null ? state : throw new IOException("the connection is gone"), attempt: 3));
+        var gaveUp = await After(schedule.Id);
+        Assert.Equal(("failed", 1), (gaveUp.Status, gaveUp.Queued));
+        // «تلاش دوباره» in the queue runs the job with what it had kept; the schedule is at its next time already, and stays there
+        Assert.Equal(JobOutcomeKind.Done, (await Run(kept!)).Kind);
+        Assert.Equal([1, 1, 1], (await Deliveries(schedule.Id, people)).Sent);
+        Assert.Equal(gaveUp with { Status = "ok", Error = null }, await After(schedule.Id));
+    }
+
+    /// <summary>The round that looks after schedules without a run in the queue.</summary>
+    private async Task Look()
+    {
+        using var scope = fx.App.Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<ScheduleTickJob>().Handle(new JobContext
+        {
+            Id = Guid.NewGuid(), Kind = ScheduleTickJob.KindName, Lane = Lanes.Reports, Payload = new JsonObject(), Attempt = 1, MaxAttempts = 3, Services = scope.ServiceProvider,
+        }, CancellationToken.None);
+    }
+
+    [DbFact]
+    public async Task ARunCancelledBeforeItsTimeIsNotQueuedAgainForIt()
+    {
+        var people = await Readers("early", 1);
+        var analyst = await fx.Client("rpt_analyst");
+        var report = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "وام‌ها، لغوشده پیش از وقت",
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } } },
+        }))["id"]!.ToString();
+        var at = Jalali.ToTehran(DateTime.UtcNow).AddMinutes(30).ToString("HH:mm", CultureInfo.InvariantCulture);
+        var schedule = (await analyst.PostJson($"/api/reports/{report}/schedules", new { schedule = new { every = "day", at }, recipients = new[] { new { type = "user", id = people[0] } } }))["id"]!.GetValue<Guid>();
+        var first = await After(schedule);
+        Assert.Equal(1, first.Queued);
+        var job = await Db.Scalar<Guid>("select id from core.jobs where kind = @kind and payload->>'scheduleId' = @id", new { kind = ScheduleRunJob.KindName, id = schedule.ToString() });
+        Assert.Equal(1, await fx.App.Services.GetRequiredService<JobQueue>().Cancel(job));
+        // (the round looks an hour ahead)
+        await Look();
+        var after = await After(schedule);
+        Assert.Equal(("skipped", first.Next.AddDays(1), 1), (after.Status, after.Next, after.Queued));
+        Assert.Equal("cancelled", await Db.Scalar<string>("select status from core.jobs where id = @job", new { job }));
+        Assert.Equal([0], (await Deliveries(schedule, people)).Sent);
+    }
+
+    [DbFact]
+    public async Task ARunCancelledOrDeadWithItsServerIsNotBegunAnewAndItsRetryServesWhoeverIsLeft()
+    {
+        foreach (var (status, says, served) in new[] { ("cancelled", "skipped", 1), ("dead", "failed", 1), ("dead", "failed", 0) })
+        {
+            var people = await Readers($"{status}{served}", 2);
+            var schedule = await DueSchedule($"وام‌ها، {status} {served}", people);
+            var payload = Payload(schedule);
+            if (served > 0) payload = Read((await Run(payload, turn: TimeSpan.Zero)).Payload);
+            var job = await Db.Scalar<Guid>("""
+                insert into core.jobs (id, lane, kind, payload, run_at, dedupe_key, max_attempts, attempts, status, finished_at)
+                values (gen_random_uuid(), @lane, @kind, @payload, @at, @key, 3, 3, @status, now()) returning id
+                """, new { lane = Lanes.Reports, kind = ScheduleRunJob.KindName, payload = new Jsonb(payload), at = schedule.At, key = $"rpt-schedule:{schedule.Id}:{schedule.At.Ticks}", status });
+            // the round that queues lost runs again does not queue this one: the schedule goes on to its next time
+            await Look();
+            await Look();
+            var after = await After(schedule.Id);
+            Assert.Equal((says, 1), (after.Status, after.Queued));
+            Assert.Contains("«صف کارها»", after.Error);
+            Assert.True(after.Next > DateTime.UtcNow);
+            Assert.Equal([served, 0], (await Deliveries(schedule.Id, people)).Sent);
+
+            Assert.Equal(1, await fx.App.Services.GetRequiredService<JobQueue>().Retry(job));
+            for (var i = 0; i < 300 && await Db.Scalar<string>("select status from core.jobs where id = @job", new { job }) is not "done"; i++) await Task.Delay(100);
+            Assert.Equal([1, 1], (await Deliveries(schedule.Id, people)).Sent);
+            Assert.Equal(after with { Status = "ok", Error = null }, await After(schedule.Id));
+        }
     }
 
     [DbFact]

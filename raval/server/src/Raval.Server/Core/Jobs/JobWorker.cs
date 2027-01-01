@@ -140,6 +140,10 @@ public sealed class JobWorker(
     // ------------------------------------------------------------------------------ without loops (the web edition)
     private long _maintainedAt = Environment.TickCount64 - 60_000;
 
+    /// <summary>Passes that overlap look for free workers and take jobs for them one after the other: between the two a pass waits
+    /// for the database, and another that looked meanwhile would take the same workers for free.</summary>
+    private readonly SemaphoreSlim _taking = new(1, 1);
+
     /// <summary>What a pass over the queue did: how many runs, whether work that is due is left, and when the next of the
     /// coming minute is due. The regular rounds (<see cref="RecurringJob"/>) count neither as runs nor as the next: some
     /// keep themselves going every few seconds, so a page that asked again for their sake would never stop asking — the
@@ -243,19 +247,24 @@ public sealed class JobWorker(
                                 new { rounds = _rounds }, stop);
                         var q = await settings.Get<QueueSettings>(stop);
                         var bulk = await governor.BulkMayRun();
-                        foreach (var lane in Open(q))
+                        await _taking.WaitAsync(stop);
+                        try
                         {
-                            var free = Concurrency(lane, q) - _running.GetValueOrDefault(lane);
-                            if (lane != Lanes.Engine && governor.ActiveRequests > Environment.ProcessorCount) free = Math.Min(free, 1 - _running.GetValueOrDefault(lane));
-                            if (free <= 0) continue;
-                            var jobs = await Claim(lane, free, bulk, stop);
-                            if (jobs.Count > 0 && fresh is not null) await fresh();
-                            foreach (var job in jobs)
+                            foreach (var lane in Open(q))
                             {
-                                runs.Add(Recorded(job, stop));
-                                if (!IsRound(job)) ran++;
+                                var free = Concurrency(lane, q) - _running.GetValueOrDefault(lane);
+                                if (lane != Lanes.Engine && governor.ActiveRequests > Environment.ProcessorCount) free = Math.Min(free, 1 - _running.GetValueOrDefault(lane));
+                                if (free <= 0) continue;
+                                var jobs = await Claim(lane, free, bulk, stop);
+                                if (jobs.Count > 0 && fresh is not null) await fresh();
+                                foreach (var job in jobs)
+                                {
+                                    runs.Add(Recorded(job, stop)); // (counted as running before it first waits for anything)
+                                    if (!IsRound(job)) ran++;
+                                }
                             }
                         }
+                        finally { _taking.Release(); }
                     }
                     catch (Exception e) when (runs.Any(r => !r.IsCompleted) && !stop.IsCancellationRequested)
                     {

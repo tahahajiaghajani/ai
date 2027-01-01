@@ -65,7 +65,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
             // what the provider's rules refuse of one model they refuse of the next: the person changes the text
             return ExecResult.Failed(new AiUnavailableException(visibleTextSent
                 ? $"سرویس «{conn.ProviderName}» پاسخ را در میانه قطع کرد، چون محتوای آن را نپذیرفت."
-                : $"سرویس «{conn.ProviderName}» به این متن پاسخ نداد، چون محتوای آن را نپذیرفت. متن را عوض کنید."));
+                : $"سرویس «{conn.ProviderName}» به این متن پاسخ نداد، چون محتوای آن را نپذیرفت. متن را عوض کنید.") { Reached = true });
         if (visibleTextSent)
             return ExecResult.Failed(new AiUnavailableException("ارتباط با مدل در میانهٔ پاسخ قطع شد؛ دوباره تلاش کنید."));
         if (e.Daily)
@@ -183,16 +183,19 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         item.TokensIn += promptTokens;
         item.TokensOut += answerTokens;
         item.FirstToken = first ?? total;
+        var queue = (item.StartedAt ?? time.GetUtcNow()) - item.EnqueuedAt;
+        var result = new ChatResult(content, promptTokens, answerTokens, conn.Model, conn.ProviderName, queue, total);
         if (string.IsNullOrWhiteSpace(content))
         {
-            // the model said nothing (its thinking took all its room, or the provider held the answer back without saying so):
-            // not an answer to show or to keep. Another model may have one; for JSON the caller asks once more itself
+            // the model said nothing (its thinking took all its room, or the provider held the answer back without saying so).
+            // Another model may have a word. Without one, whoever watches is told; who reads the whole answer gets it as it is
+            // and knows what it is worth: a prompt may ask for nothing, a job asks again later, JSON is asked for once more
+            if (!item.Visible) item.SetResult(result);
             var nothing = new AiUnavailableException("مدل پاسخی ننوشت؛ دوباره تلاش کنید یا متن را کوتاه‌تر کنید.");
             if (Another(item, conn.TargetId)) return ExecResult.Fallback(nothing);
-            if (request.JsonSchema is null) return ExecResult.Failed(nothing);
+            if (item.Visible) return ExecResult.Failed(nothing);
         }
-        var queue = (item.StartedAt ?? time.GetUtcNow()) - item.EnqueuedAt;
-        item.SetResult(new ChatResult(content, promptTokens, answerTokens, conn.Model, conn.ProviderName, queue, total));
+        item.SetResult(result);
         return ExecResult.Ok(new ExecSample(item.FirstToken.Value, total, promptTokens, answerTokens));
     }
 

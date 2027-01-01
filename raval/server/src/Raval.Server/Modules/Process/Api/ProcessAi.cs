@@ -105,7 +105,9 @@ public sealed class ProcessAi(IAiGateway ai, Db db, AccessService access, AuditS
                 MaxTokens = 600,
                 Temperature = 0.2,
             }, new AiCaller(who.User?.Id, "process.case_summary", AiPriority.Interactive), ct);
-            return new { summary = r.Content.Trim(), ai = true, facts = fallback };
+            if (r.Content.Trim() is not { Length: > 0 } summary)
+                return new { summary = fallback, ai = false, message = "مدل پاسخی ننوشت؛ خلاصهٔ واقعی از سوابق پرونده نمایش داده شد." };
+            return new { summary, ai = true, facts = fallback };
         }
         catch (Exception e) when (e is AiUnavailableException or AiBusyException)
         {

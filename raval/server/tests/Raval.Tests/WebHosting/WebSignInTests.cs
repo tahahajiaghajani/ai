@@ -5,8 +5,10 @@ using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Security;
 using Raval.Core.Settings;
 using Raval.Tests.Admin;
 using Raval.Tests.Infrastructure;
@@ -61,9 +63,77 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
         var admin = await Admin();
         Assert.True(await Locked(admin, id));
         Assert.Equal(200, await SignIn(owner, person.ToUpperInvariant())); // (a name is the same in any case: phones write its first letter large)
-        // the owner was there: the count starts anew
-        Assert.False(await Locked(admin, id));
-        Assert.Equal(401, (await Try(stranger, person)).Status);
+        // that the owner was there is nothing the stranger sees: for them it stays shut, as a name nobody has does
+        Assert.True(await Locked(admin, id));
+        Assert.Equal(423, (await Try(stranger, person)).Status);
+    }
+
+    private Task<int?> Failures(string username, string network) => web.Db.Scalar<int?>(
+        "select failures from iam.sign_in_failures where username = @username and network = @network::cidr and counts_until > now()", new { username, network });
+
+    /// <summary>So many tries at the name from there, so far.</summary>
+    private Task Tried(string username, string network, int failures) => web.Db.Exec("""
+        insert into iam.sign_in_failures (username, network, failures, counts_until) values (@username, @network::cidr, @failures, now() + interval '5 minutes')
+        """, new { username, network, failures });
+
+    [DbFact]
+    public async Task OfManyTriesAtOnceNoMoreAreLookedAtThanOfTriesOneAfterTheOther()
+    {
+        var (person, stranger) = (Name("person"), Address());
+        await web.Person(person);
+        // (a check takes a tenth of a second: counted only afterwards, all of them would be let through, and lock the name for all)
+        var tries = await Task.WhenAll(Enumerable.Range(0, 40).Select(i => Try(stranger, person, at: i % 2 == 0 ? web.One : web.Two)));
+        Assert.Equal((5, 35), (tries.Count(t => t.Status == 401), tries.Count(t => t.Status == 423)));
+        Assert.Equal(5, await Failures(person, "0.0.0.0/0"));
+        Assert.Equal(200, await SignIn(Address(), person));
+    }
+
+    [DbFact]
+    public async Task TheRightPasswordGivesItsNetworkTheTriesBack()
+    {
+        var (person, careful, ip) = (Name("person"), Name("careful"), Address());
+        await web.Person(person);
+        var id = await web.Person(careful);
+        await web.Db.Exec("update iam.users set mfa_enabled = true, mfa_secret = @secret where id = @id",
+            new { id, secret = web.One.Get<SecretProtector>().Protect(Totp.NewSecret()) });
+        foreach (var name in new[] { person, careful })
+        {
+            await Tried(name, ip, 4);
+            await Tried(name, "0.0.0.0/0", 4);
+            Assert.Equal(200, await SignIn(ip, name)); // (the last one; with two-step sign-in it asks for the code)
+            Assert.Null(await Failures(name, ip));
+            Assert.Equal(4, await Failures(name, "0.0.0.0/0")); // what came from everywhere goes on counting
+        }
+    }
+
+    [DbFact]
+    public async Task ANameWithoutAPasswordToLookAtTakesAsLongAndATryNotLookedAtIsGivenBack()
+    {
+        var (disabled, person, ip) = (Name("disabled"), Name("person"), Address());
+        await web.Person(disabled);
+        await web.Person(person);
+        await web.Db.Exec("update iam.users set status = 'disabled' where username = @disabled::citext", new { disabled });
+        // the line of the password checks is long: who is answered before it has moved on has looked at no password
+        var workers = Math.Max(1, Environment.ProcessorCount / 2);
+        var line = Enumerable.Range(0, 20 * workers).Select(_ => PasswordHasher.VerifyAsync("x", PasswordHasher.Nobody)).ToList();
+        async Task Waits(string name)
+        {
+            Assert.Equal(401, (await Try(Address(), name)).Status);
+            Assert.InRange(line.Count(c => c.IsCompleted), line.Count - workers, line.Count);
+        }
+        async Task Leaves()
+        {
+            using var left = new CancellationTokenSource();
+            var c = web.One.Client();
+            c.DefaultRequestHeaders.Add("X-Vercel-Forwarded-For", ip);
+            var asked = c.PostAsJsonAsync("/api/auth/login", new { username = person, password = WebApp.Password }, left.Token);
+            await WebApp.Soon(async () => await Failures(person, ip) == 1, "the try is taken before its password is looked at");
+            await left.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => asked);
+            await WebApp.Soon(async () => await Failures(person, ip) == 0, "the try is given back");
+        }
+        await Task.WhenAll(Waits(Name("nobody")), Waits(disabled), Leaves());
+        Assert.DoesNotContain(true, await Task.WhenAll(line)); // (and it is nobody's password)
     }
 
     private async Task<HttpClient> Admin()
@@ -134,7 +204,36 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
             Assert.Equal(1, await Audited("auth.locked", ip));
         }
         Assert.Equal(423, await SignIn(Address(), person));
+        // a wrong password of it is answered as that of any other name, so that nobody learns which one it is
+        Assert.Equal(await Try(Address(), person), await Try(Address(), emergency));
         Assert.Equal(200, await SignIn(Address(), emergency));
+        Assert.Equal(423, (await Try(Address(), emergency)).Status); // (nor by its sign-in)
+    }
+
+    [DbFact]
+    public async Task GuessesAtAnEmergencyAccountFromOutsideAreToldHoweverManyTriesTheirNetworkHasMade()
+    {
+        var (emergency, ip) = (Name("glass"), Address());
+        var (glass, officer) = (await web.Person(emergency), await web.Person(Name("officer"), levels: BuiltinLevels.SecurityAdmin));
+        await web.Db.Exec("update iam.users set emergency = true where id = @glass", new { glass });
+        Task<int> Told() => web.Db.Scalar<int>("select count(*)::int from core.notifications where user_id = @officer and kind = @kind and title like '%' || @emergency || '%'",
+            new { officer, kind = SecurityAlert.Kind, emergency });
+        await web.One.Get<SettingsService>().Update<SecuritySettings>(s => s.IpAllowList = ["10.20.0.0/16"], null);
+        try
+        {
+            await Tried("", ip, SignInLock.Listed + 10); // the log lists no more of them
+            var other = await Try(ip, Name("nobody"));
+            Assert.Equal((403, "network_not_allowed"), (other.Status, other.Code));
+            for (var i = 1; i <= 6; i++)
+            {
+                Assert.Equal(other, await Try(ip, emergency));
+                Assert.Equal(i < 5 ? 0 : 1, await Told());
+            }
+            Assert.Equal(0, await Audited("auth.login_failed", ip));
+            Assert.Equal(200, await SignIn(ip, emergency)); // and they have locked nothing
+        }
+        finally { await web.One.Get<SettingsService>().Update<SecuritySettings>(s => s.IpAllowList = [], null); }
+        await WebApp.Soon(async () => (await Try(Address(), Name("nobody"), at: web.Two)).Status == 401, "the other process knows that the list is empty again");
     }
 
     [DbFact]
@@ -176,8 +275,11 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
     [DbFact]
     public async Task ADatabaseThatTakesNoWritesStillShowsPeopleWhatTheyHave()
     {
-        var (jar, name) = (new CookieContainer(), Name("admin"));
+        var (jar, name, careful) = (new CookieContainer(), Name("admin"), Name("careful"));
         await web.Person(name, admin: true);
+        var two = await web.Person(careful);
+        await web.Db.Exec("update iam.users set mfa_enabled = true, mfa_secret = @secret where id = @two",
+            new { two, secret = web.One.Get<SecretProtector>().Protect(Totp.NewSecret()) });
         var c = await web.One.Login(name, jar);
         var elsewhere = web.Two.Client(jar);
         async Task Switch(string sql)
@@ -202,6 +304,9 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
                 Assert.Equal((503, "db_readonly"), (status, body.Str("code")));
                 Assert.Equal(DbErrors.ReadOnly, body.Str("title"));
             }
+            // nothing is counted now, so a right password is not told from a wrong one (by asking for the code)
+            foreach (var password in new[] { WebApp.Password, "not-the-password" })
+                Assert.Equal((503, "db_readonly"), ((await Try(Address(), careful, password)) is var (status, code, _) ? (status, code) : default));
         }
         finally { await Switch("reset default_transaction_read_only"); }
         Assert.Equal(200, await c.Status(HttpMethod.Post, "/api/workspaces", new { key = Name("ws"), name = "فضا" }));

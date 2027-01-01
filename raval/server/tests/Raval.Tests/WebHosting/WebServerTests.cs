@@ -326,6 +326,47 @@ public class WebServerTests(WebApp web) : IClassFixture<WebApp>
     }
 
     [DbFact]
+    public async Task PassesThatOverlapTakeNoMoreJobsTogetherThanALaneHasWorkers()
+    {
+        var admin = await Admin(web.One);
+        await Quiet(admin);
+        var worker = web.One.Get<JobWorker>();
+        LaneState Lane() => worker.States().Single(s => s.Lane == Lanes.Notify);
+        TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (name, gate, taken, read) = (Name("places"), Signal(), Signal(), Signal());
+        for (var i = 0; i < 3 * Lane().Concurrency; i++)
+        {
+            ProbeJob.Held[$"{name}-{i}"] = gate;
+            await Queue(web.One, $"{name}-{i}");
+        }
+        // the first has taken its jobs and still reads what other processes changed when its time is over and the second begins
+        var intake = new JobWorker.Intake(TimeSpan.FromMilliseconds(300), false);
+        var first = worker.Drain(intake, TimeSpan.FromMinutes(1), () =>
+        {
+            taken.TrySetResult();
+            return read.Task;
+        }, default);
+        await taken.Task;
+        await WebApp.Soon(() => Task.FromResult(!intake.Ask(false)), "it takes up nothing any more");
+        var second = worker.Drain(new(TimeSpan.FromSeconds(1), false), TimeSpan.FromMinutes(1), null, default);
+        try
+        {
+            await Task.Delay(300);
+            read.TrySetResult();
+            await WebApp.Soon(() => Task.FromResult(Lane().Running > 0), "the first one's jobs run");
+            await Task.Delay(300);
+            Assert.Equal(Lane().Concurrency, Lane().Running);
+        }
+        finally
+        {
+            read.TrySetResult();
+            gate.TrySetResult();
+        }
+        await Task.WhenAll(first, second);
+        await Quiet(admin);
+    }
+
+    [DbFact]
     public async Task AJobRunsWithWhatItWasQueuedWithInAnotherProcess()
     {
         var (admin, name, org) = (await Admin(web.One), Name("informed"), Name("بانک "));

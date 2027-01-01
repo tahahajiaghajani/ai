@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Ai;
@@ -201,6 +202,14 @@ public class GoogleConnectionTests(AiTestApp app) : IClassFixture<AiTestApp>
     private async Task<string> Ask(string text = "سلام", AiCapability capability = AiCapability.Chat) =>
         (await app.Ai.Chat(new ChatRequest { Messages = [ChatMessage.User(text)], Capability = capability, MaxTokens = 50 }, new AiCaller(Guid.CreateVersion7(), "assistant"))).Content;
 
+    /// <summary>The same question, its answer watched as it is written.</summary>
+    private async Task<string> Watch()
+    {
+        var text = new StringBuilder();
+        await foreach (var d in app.Ai.ChatStream(new ChatRequest { Messages = [ChatMessage.User("سلام")], MaxTokens = 50 }, new AiCaller(Guid.CreateVersion7(), "assistant"))) text.Append(d.Text);
+        return text.ToString();
+    }
+
     private static string State(JsonNode view, string model) => view["targets"]!.AsArray().Single(t => t!["model"]!.GetValue<string>() == model)!["state"]!.GetValue<string>();
 
     [DbFact]
@@ -332,15 +341,34 @@ public class GoogleConnectionTests(AiTestApp app) : IClassFixture<AiTestApp>
         Assert.Equal("پاسخ", await Ask());
         Assert.Equal(["gemini-helium", "gemini-4-hydrogen"], google.Asked);
 
-        // none of them has a word to say: told, not shown as an empty answer
+        // none of them has a word to say: whoever watches is told, not shown an empty answer; who reads the whole answer gets
+        // it as it is (a job asks again later, a prompt may ask for nothing)
+        google.Chats.Clear();
         google.Reply = _ => "";
-        Assert.Contains("پاسخی ننوشت", (await Assert.ThrowsAsync<AiUnavailableException>(() => Ask())).Message);
+        var told = await Assert.ThrowsAsync<AiUnavailableException>(Watch);
+        Assert.Contains("پاسخی ننوشت", told.Message);
+        Assert.True(told.Reached); // the models did read the text
+        Assert.Equal(Chain, google.Asked);
+        Assert.Equal("", await Ask());
+
+        // the first has nothing to say and the others do not answer: that nothing is still the answer, and was read by a model
+        foreach (var m in Chain[1..]) google.Refusals[m] = (500, """{"code": 500, "message": "boom", "status": "INTERNAL"}""");
+        Assert.Equal("", await Ask());
+        Assert.True((await Assert.ThrowsAsync<AiUnavailableException>(Watch)).Reached);
+        google.Refusals["gemini-helium"] = (500, """{"code": 500, "message": "boom", "status": "INTERNAL"}""");
+        Assert.False((await Assert.ThrowsAsync<AiUnavailableException>(Watch)).Reached);
+        google.Refusals.Clear();
 
         // what its rules refuse is asked of no other model, and the model stays in use for everyone else
         google.Chats.Clear();
         google.Reply = _ => "آغاز پاسخ";
         google.Endings["gemini-helium"] = "content_filter";
-        for (var i = 0; i < 4; i++) Assert.Contains("محتوای آن را نپذیرفت", (await Assert.ThrowsAsync<AiUnavailableException>(() => Ask())).Message);
+        for (var i = 0; i < 4; i++)
+        {
+            var refused = await Assert.ThrowsAsync<AiUnavailableException>(() => Ask());
+            Assert.Contains("محتوای آن را نپذیرفت", refused.Message);
+            Assert.True(refused.Reached);
+        }
         Assert.Equal(["gemini-helium", "gemini-helium", "gemini-helium", "gemini-helium"], google.Asked);
         google.Endings.Clear();
         Assert.Equal("آغاز پاسخ", await Ask());

@@ -69,6 +69,10 @@ public static class PasswordHasher
     private const int Iterations = 210_000;
     private static readonly HashQueue Queue = new(Math.Max(1, Environment.ProcessorCount / 2));
 
+    /// <summary>A hash no password has, for a sign-in with a name that has none to compare with: looking takes as long, so the
+    /// time of the answer tells nobody which names exist.</summary>
+    public static readonly string Nobody = $"pbkdf2$sha512${Iterations}${Convert.ToBase64String(new byte[16])}${Convert.ToBase64String(new byte[32])}";
+
     /// <summary>Most hashes that ran at the same time so far (tests).</summary>
     public static int MostAtOnce => Queue.MostAtOnce;
 

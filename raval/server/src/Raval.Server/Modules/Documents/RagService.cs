@@ -147,10 +147,10 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
                         if (d.Final is { } f) { model = f.Model; tokensIn = f.TokensIn; tokensOut = f.TokensOut; }
                     }
                 }
-                catch (AiUnavailableException) when (answer.Length == 0)
+                catch (AiUnavailableException e) when (answer.Length == 0)
                 {
-                    // the model went away: the passages are still an answer
-                    toModel = false;
+                    // the model went away, or read them and wrote nothing: the passages are still an answer
+                    toModel = e.Reached;
                     mode = "search";
                     answer.Append(SearchAnswer(sources));
                     await Send(new { type = "delta", text = answer.ToString() });
@@ -262,7 +262,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
     /// <summary>The answer of search mode: the passages' excerpts, numbered as their citations.</summary>
     private static string SearchAnswer(IEnumerable<(int N, string? Title, int? Page, string? Heading, string? Snippet)> passages)
     {
-        var sb = new StringBuilder("مدل پاسخ‌گو اکنون در دسترس نیست؛ مرتبط‌ترین بخش‌های اسناد:\n");
+        var sb = new StringBuilder("مدل اکنون پاسخی نمی‌دهد؛ مرتبط‌ترین بخش‌های اسناد:\n");
         foreach (var (n, title, page, heading, snippet) in passages)
         {
             sb.Append("\n[").Append(n).Append("] «").Append(title).Append('»');

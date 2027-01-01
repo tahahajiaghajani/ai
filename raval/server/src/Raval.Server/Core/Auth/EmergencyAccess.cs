@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Dapper;
+using Raval.App;
 using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Data;
@@ -125,18 +126,29 @@ public static class EmergencyAccess
     /// sign-ins per address are limited). Once the guesses of the lockout's minutes reach its threshold, the security
     /// officers are told, once per window.
     /// </summary>
+    /// <param name="listed">the audit log lists this try (the web edition's, only the first of a network: there the guesses are
+    /// counted apart, for all its processes together)</param>
     public static async Task GuessedFromOutside(IServiceProvider sp, UserContext who, Guid userId, string username, string? ip, NetworkRefusal refusal,
-        SecuritySettings s, CancellationToken ct)
+        SecuritySettings s, bool listed, CancellationToken ct)
     {
-        await sp.GetRequiredService<AuditService>().Write(who, "auth.login_failed", "user", userId.ToString(),
-            new { username, reason = "bad_password", outside = true, rule = refusal.Rule?.Name, ip }, ct: ct);
-        var minutes = Math.Max(1, s.LockoutMinutes);
-        var guesses = await sp.GetRequiredService<Db>().Scalar<int>("""
-            select count(*)::int from core.audit_log
-            where object_type = 'user' and object_id = @id and action = 'auth.login_failed' and details->>'outside' = 'true'
-              and at > now() - make_interval(mins => @minutes)
-            """, new { id = userId.ToString(), minutes }, ct);
-        if (guesses < Math.Max(1, s.LockoutThreshold) || !FirstIn(GuessesTold, userId, TimeSpan.FromMinutes(minutes))) return;
+        if (listed)
+            await sp.GetRequiredService<AuditService>().Write(who, "auth.login_failed", "user", userId.ToString(),
+                new { username, reason = "bad_password", outside = true, rule = refusal.Rule?.Name, ip }, ct: ct);
+        var (minutes, enough, db) = (Math.Max(1, s.LockoutMinutes), Math.Max(1, s.LockoutThreshold), sp.GetRequiredService<Db>());
+        int guesses;
+        if (sp.GetRequiredService<RavalOptions>().Web.Enabled)
+        {
+            if ((guesses = await SignInLock.FromOutside(db, s, username, ct)) != enough) return;
+        }
+        else
+        {
+            guesses = await db.Scalar<int>("""
+                select count(*)::int from core.audit_log
+                where object_type = 'user' and object_id = @id and action = 'auth.login_failed' and details->>'outside' = 'true'
+                  and at > now() - make_interval(mins => @minutes)
+                """, new { id = userId.ToString(), minutes }, ct);
+            if (guesses < enough || !FirstIn(GuessesTold, userId, TimeSpan.FromMinutes(minutes))) return;
+        }
         await Alert(sp, new SecurityAlert($"حساب اضطراری «{username}» از بیرون شبکه‌های مجاز حدس زده می‌شود",
             $"در {Fa(minutes)} دقیقهٔ گذشته {Fa(guesses)} گذرواژهٔ نادرست برای حساب اضطراری «{username}» از نشانی‌هایی رسید که سیاست شبکه راه نمی‌دهد " +
             $"(آخرین از {ip ?? "نشانی نامعلوم"}). از آنجا به این تلاش‌ها مانند هر نام دیگری پاسخ داده می‌شود و حساب قفل نمی‌شود تا روزی که لازم است بسته نماند؛ " +

@@ -109,10 +109,11 @@ drop trigger if exists note_ai_providers_trg on ai.providers;
 create trigger note_ai_providers_trg after insert or update or delete on ai.providers
   for each statement execute function core.note_change('ai');
 
--- wrong passwords until a moment, by the name they were for (one that exists or not; '': all names together) and the network
--- they came from (an IPv4 address or an IPv6 /64; 0.0.0.0/0: all networks together). The sign-in page of the web edition is
--- open to the Internet: locked as on a server of one's own, by the account alone, anybody who knows a name could keep its
--- owner out (Core/Auth/SignInLock.cs).
+-- tries at a name until a moment, by the name (one that exists or not; '': all names together) and the network they came from (an
+-- IPv4 address or an IPv6 /64; 0.0.0.0/0: wrong passwords from all networks together; ::/0: those for an emergency account from
+-- where the network policy lets nobody in, which lock nothing). The sign-in page of the web edition is open to the Internet:
+-- locked as on a server of one's own, by the account alone, anybody who knows a name could keep its owner out
+-- (Core/Auth/SignInLock.cs).
 create table if not exists iam.sign_in_failures (
   username      text not null,
   network       cidr not null,
@@ -122,7 +123,9 @@ create table if not exists iam.sign_in_failures (
   primary key (username, network)
 );
 
--- whatever lifts the lock of an account (its owner's sign-in, an administrator's unlock or reset, iam.reset_admin) lifts these
+-- whatever lifts the lock of an account (an administrator's unlock or reset, iam.reset_admin) lifts these; not its owner's sign-in,
+-- which sets the time of the last one too: the stranger who guesses would see by the end of their lock that the name exists and
+-- that its owner has come, and could go on guessing
 create or replace function iam.forget_sign_in_failures() returns trigger
 language plpgsql as $$
 begin
@@ -131,7 +134,8 @@ begin
 end $$;
 drop trigger if exists forget_sign_in_failures_trg on iam.users;
 create trigger forget_sign_in_failures_trg after update of locked_until on iam.users
-  for each row when (new.locked_until is null) execute function iam.forget_sign_in_failures();
+  for each row when (new.locked_until is null and new.last_login_at is not distinct from old.last_login_at)
+  execute function iam.forget_sign_in_failures();
 
 -- The web edition has no command line: what «raval reset-admin» and «raval reset-security» do on a server of one's own, for
 -- administrators shut out of it, the owner of the database does in Supabase's SQL editor with «select iam.reset_admin('name')»

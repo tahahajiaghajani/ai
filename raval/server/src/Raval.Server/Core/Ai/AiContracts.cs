@@ -75,7 +75,12 @@ public interface IAiGateway
 }
 
 public sealed class AiUnavailableException(string message = "هوش مصنوعی در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.")
-    : ApiException(503, "ai_unavailable", message);
+    : ApiException(503, "ai_unavailable", message)
+{
+    /// <summary>A model read the request all the same: it wrote nothing, its provider held the answer back, or the answer
+    /// broke off. Whoever records what went to a model records this call too.</summary>
+    public bool Reached { get; internal set; }
+}
 
 public sealed class AiBusyException : ApiException
 {

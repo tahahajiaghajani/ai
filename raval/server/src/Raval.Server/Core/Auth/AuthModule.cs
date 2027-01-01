@@ -137,12 +137,20 @@ public sealed class AuthModule : IModule
             if (tries == SignInLock.Listed) await audit.Write(who, "auth.login_flood", "network", ip, new { ip, tries, minutes = s.LockoutMinutes }, ct: ct);
             return tries < SignInLock.Listed;
         }
+        // a refused try is written down and answered as late as any other, also when the database takes no writes
+        async Task Refused(Func<Task> note)
+        {
+            try { await note(); }
+            finally { await RefusalPause(started, ct); }
+        }
         // the network policy before any password is tried: from where the allow list or a rule naming the account does
         // not allow, neither a guess is checked nor a failure counted (an outsider cannot lock an administrator out)
         async Task<ApiException> NetworkRefused(Guid? uid, NetworkRefusal refusal)
         {
-            if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: ct);
-            await RefusalPause(started, ct);
+            await Refused(async () =>
+            {
+                if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: ct);
+            });
             return NetworkNotAllowed();
         }
         // (the parameter is text: compared as citext, or «Admin», as a phone writes it, would be nobody's name)
@@ -153,47 +161,66 @@ public sealed class AuthModule : IModule
         // so an outsider can neither pick it out of all the names nor keep it locked; its guesses are audited and, once they
         // reach the lockout threshold, told to the security officers
         var emergency = u is { Emergency: true, Source: "local" };
-        var passwordChecked = false;
+        SignInLock.Try? tried = null;
+        bool? right = null; // (null: no password was looked at so far)
+        async Task<bool> Right(string? hash)
+        {
+            try { return (right = await PasswordHasher.VerifyAsync(req.Password!, hash ?? PasswordHasher.Nobody, ct)).Value; }
+            catch when (tried is not null)
+            {
+                await SignInLock.Back(db, username, ip);
+                throw;
+            }
+        }
         async Task PastThePolicy(Guid? uid, NetworkRefusal refusal)
         {
             if (!emergency || string.IsNullOrEmpty(req.Password)) throw await NetworkRefused(uid, refusal);
-            if (await PasswordHasher.VerifyAsync(req.Password, u!.PasswordHash, ct))
-            {
-                passwordChecked = true;
-                return;
-            }
-            if (await Listed()) await EmergencyAccess.GuessedFromOutside(sp, who, u.Id, u.Username, ip, refusal, s, ct);
-            await RefusalPause(started, ct);
+            if (await Right(u!.PasswordHash)) return;
+            await Refused(async () => await EmergencyAccess.GuessedFromOutside(sp, who, u.Id, u.Username, ip, refusal, s, await Listed(), ct));
             throw NetworkNotAllowed();
         }
         if (!NetworkPolicy.ListAllows(s, client)) await PastThePolicy(null, new NetworkRefusal(null));
         if (username.Length == 0 || string.IsNullOrEmpty(req.Password)) throw ApiException.BadRequest("نام کاربری و گذرواژه را وارد کنید.");
 
         var network = sp.GetRequiredService<NetworkPolicy>();
-        if (u is not null && !passwordChecked && await network.Refusal(s, u.Id, client, ct) is { } refused) await PastThePolicy(u.Id, refused);
+        if (u is not null && right is null && await network.Refusal(s, u.Id, client, ct) is { } refused) await PastThePolicy(u.Id, refused);
 
         // the generic answer hides which part was wrong; once the password was accepted (the first step said so by asking
-        // for the code) a wrong code is called one, so people do not retype a right password. In the web edition wrong passwords
-        // lock the name where they come from (SignInLock), a wrong code the account as everywhere
+        // for the code) a wrong code is called one, so people do not retype a right password; and it takes as long for a name
+        // without a password to look at (one nobody has, a disabled account). In the web edition wrong passwords lock the name
+        // where they come from (SignInLock), a wrong code the account as everywhere
         async Task<IResult> Fail(string reason, Guid? uid, string message = "نام کاربری یا گذرواژه درست نیست.", bool passwordRight = false)
         {
-            var byNetwork = web && !passwordRight;
-            if (byNetwork ? await SignInLock.Failed(db, s, username, ip, ct) && uid is not null : uid is { } id && await CountFailure(db, s, id, ct))
+            if (right is null && !passwordRight) await Right(null);
+            var byNetwork = passwordRight ? null : tried;
+            await Refused(async () =>
             {
-                await audit.Write(who, "auth.locked", "user", uid.ToString(), new { username, ip }, ct: ct);
-                // the break-glass account locked: someone is guessing it, and it is shut until the lock ends
-                if (emergency && byNetwork) await EmergencyAccess.Guessed(sp, u!.Id, username, ip, s, ct);
-                else if (emergency)
-                    await EmergencyAccess.Alert(sp, new SecurityAlert($"حساب اضطراری «{username}» قفل شد",
-                        $"پس از {PersianText.ToPersianDigits(s.LockoutThreshold.ToString())} تلاش ناموفق (آخرین از نشانی {ip ?? "کنسول سرور"}) حساب اضطراری «{username}» " +
-                        $"برای {PersianText.ToPersianDigits(s.LockoutMinutes.ToString())} دقیقه قفل شد. اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند."), ct);
-            }
-            if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
-            await Task.Delay(Random.Shared.Next(200, 600), ct);
-            throw ApiException.Unauthorized(message);
+                if (byNetwork is not null ? (await SignInLock.Failed(db, s, username, ct) || byNetwork.Last) && uid is not null : uid is { } id && await CountFailure(db, s, id, ct))
+                {
+                    await audit.Write(who, "auth.locked", "user", uid.ToString(), new { username, ip }, ct: ct);
+                    // the break-glass account locked: someone is guessing it, and it is shut until the lock ends
+                    if (emergency && byNetwork is not null) await EmergencyAccess.Guessed(sp, u!.Id, username, ip, s, ct);
+                    else if (emergency)
+                        await EmergencyAccess.Alert(sp, new SecurityAlert($"حساب اضطراری «{username}» قفل شد",
+                            $"پس از {PersianText.ToPersianDigits(s.LockoutThreshold.ToString())} تلاش ناموفق (آخرین از نشانی {ip ?? "کنسول سرور"}) حساب اضطراری «{username}» " +
+                            $"برای {PersianText.ToPersianDigits(s.LockoutMinutes.ToString())} دقیقه قفل شد. اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند."), ct);
+                }
+                if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
+            });
+            throw byNetwork is { Everywhere: true } ? SignInLock.Closed() : ApiException.Unauthorized(message);
         }
 
-        if (web && (u?.LockedUntil > DateTime.UtcNow || await SignInLock.Holds(db, username, ip, emergency, ct))) throw SignInLock.Closed();
+        if (web)
+        {
+            if (u?.LockedUntil > DateTime.UtcNow) throw SignInLock.Closed();
+            tried = await SignInLock.Take(db, s, username, ip, emergency, ct);
+            if (!tried.Taken)
+            {
+                // (an emergency account is still looked at then, which takes its time)
+                if (tried.Everywhere) await RefusalPause(started, ct);
+                throw SignInLock.Closed();
+            }
+        }
         if (u is not null && u.LockedUntil > DateTime.UtcNow) throw Locked();
         if (u is not null && u.Status != "active") return await Fail("disabled", u.Id);
 
@@ -201,7 +228,7 @@ public sealed class AuthModule : IModule
         if (u is { Source: "local" })
         {
             if (!s.AllowLocalLogin && !u.IsSystemAdmin && !emergency) return await Fail("local_disabled", u.Id);
-            if (!passwordChecked && !await PasswordHasher.VerifyAsync(req.Password, u.PasswordHash, ct)) return await Fail("bad_password", u.Id);
+            if (right is null && !await Right(u.PasswordHash)) return await Fail("bad_password", u.Id);
             userId = u.Id;
         }
         else if (sp.GetService<IDirectoryAuthenticator>() is { } dir && await dir.Enabled(ct))
@@ -214,6 +241,7 @@ public sealed class AuthModule : IModule
             if (await network.Refusal(s, u.Id, client, ct) is { } now) throw await NetworkRefused(u.Id, now);
         }
         else return await Fail("unknown_user", u?.Id);
+        if (tried is not null) await SignInLock.Passed(db, username, ip);
 
         // multi-factor: required when enrolled; when the policy demands it and the person is not enrolled,
         // the session is created with mfa_passed = false and only the MFA setup endpoints answer
@@ -250,8 +278,8 @@ public sealed class AuthModule : IModule
 
     internal static ApiException NetworkNotAllowed() => new(403, "network_not_allowed", "ورود از این نشانی شبکه مجاز نیست.");
 
-    /// <summary>A sign-in the network policy refuses is answered a random 300–800 ms after it arrived, whatever was checked
-    /// before (an emergency account's password from outside): the time of the answer tells no name from another.</summary>
+    /// <summary>A refused sign-in is answered a random 300–800 ms after it arrived, whatever was looked at before (a password, the
+    /// directory, an emergency account's password from outside): the time of the answer tells no name from another.</summary>
     internal static async Task RefusalPause(long started, CancellationToken ct)
     {
         var wait = TimeSpan.FromMilliseconds(Random.Shared.Next(300, 800)) - Stopwatch.GetElapsedTime(started);
