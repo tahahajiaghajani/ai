@@ -126,6 +126,15 @@ public sealed class JobQueue(Db db, Backlog backlog)
 {
     public const string Channel = "raval_jobs";
 
+    /// <summary>Told of each job queued that is due now, once it is committed (the web edition, where no worker waits for the
+    /// notice: <see cref="Raval.App.Web.WebWork"/>).</summary>
+    internal Action? Due { get; set; }
+
+    private void Tell(EnqueueOptions options)
+    {
+        if (Due is { } due && (options.RunAt is null || options.RunAt <= DateTime.UtcNow)) db.AfterCommit(due);
+    }
+
     /// <summary>Queues a job. Inside a business transaction pass <paramref name="tx"/> so the job exists only if the change commits.
     /// With a dedupe key, a queued or running job with the same key is reused. With <see cref="EnqueueOptions.Admit"/> and an
     /// owner, a full backlog refuses it (<see cref="QueueFullException"/>, 429 with Retry-After).</summary>
@@ -166,6 +175,7 @@ public sealed class JobQueue(Db db, Backlog backlog)
             inserted = await c.ExecuteScalarAsync<Guid?>(new CommandDefinition(sql, args, cancellationToken: ct));
             await c.ExecuteAsync("select pg_notify(@ch, @lane)", new { ch = Channel, lane });
         }
+        Tell(options);
         if (inserted is null && options.DedupeKey is not null)
             return await db.Scalar<Guid>("select id from core.jobs where dedupe_key = @k and status in ('queued','running') limit 1", new { k = options.DedupeKey }, ct);
         return inserted ?? id;
@@ -207,6 +217,7 @@ public sealed class JobQueue(Db db, Backlog backlog)
                 """, new { id }, ct));
             if (lane is null) return 0;
             await c.ExecuteAsync(tx.Cmd("select pg_notify(@ch, @lane)", new { ch = Channel, lane }, ct));
+            Tell(new());
             return 1;
         }, ct);
 

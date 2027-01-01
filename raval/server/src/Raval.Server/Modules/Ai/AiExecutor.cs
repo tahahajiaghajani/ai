@@ -1,5 +1,6 @@
 using System.Text;
 using Raval.Core.Ai;
+using Raval.Core.Persian;
 using Raval.Modules.Ai.Providers;
 using Raval.Modules.Ai.Runtime;
 using Raval.Modules.Ai.Scheduling;
@@ -62,6 +63,21 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
             return ExecResult.Failed(new AiUnavailableException("مدل این درخواست را نپذیرفت."));
         if (visibleTextSent)
             return ExecResult.Failed(new AiUnavailableException("ارتباط با مدل در میانهٔ پاسخ قطع شد؛ دوباره تلاش کنید."));
+        if (e.Daily)
+        {
+            // the model's calls of today are used up: it rests until the provider counts anew, and the next model of the chain
+            // (or the next provider) takes the call
+            var until = GoogleApi.NextReset(time.GetUtcNow());
+            var message = $"سهمیهٔ امروز سرویس «{conn.ProviderName}» تمام شده است؛ از ساعت {TehranClock.Format(until.UtcDateTime, "HH:mm")} به وقت تهران دوباره پاسخ می‌دهد.";
+            conn.Breaker.Rest(until, message, e.Message);
+            return ExecResult.Fallback(new AiUnavailableException(message));
+        }
+        if (e.Kind == ProviderErrorKind.RateLimited && conn.Chain && Another(batch[0], conn.TargetId))
+        {
+            // refused for a minute, with another model of the chain at hand: the call goes there instead of waiting here
+            conn.Breaker.Rest(e.RetryAfter is { } pause ? time.GetUtcNow() + pause : null, $"سرویس «{conn.ProviderName}» اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید.", e.Message);
+            return ExecResult.Fallback(new AiBusyException(30, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."));
+        }
         if (e.Kind == ProviderErrorKind.RateLimited)
         {
             // the provider's own Retry-After (the scheduler waits that long before the next attempt; the caller hears it
@@ -71,6 +87,10 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         }
         return ExecResult.Fallback(new AiUnavailableException("سرویس مدل پاسخ نداد؛ کمی بعد دوباره تلاش کنید."));
     }
+
+    /// <summary>Is there another target this call may still go to?</summary>
+    private bool Another(WorkItem item, string targetId) =>
+        item.Candidates.Any(c => c.Id != targetId && !item.Tried.Contains(c.Id) && router.Spec(c.Id) is { } spec && spec.Availability().State != TargetState.Unavailable);
 
     // ------------------------------------------------------------------------------------------------ chat
 
@@ -169,26 +189,29 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
     {
         var redact = Redact(conn);
         var limit = conn.ContextTokens > 0 ? conn.ContextTokens - 8 : 0;
-        // one request for the whole batch; a text several callers sent goes once
+        // one request for the whole batch; a text several callers sent goes once (Google embeds a search otherwise than a
+        // document, so there the two are two texts)
+        var tells = conn.Client.Flavor == ProviderFlavor.Google;
         var unique = new List<string>();
-        var index = new Dictionary<string, int>(StringComparer.Ordinal);
+        var queries = new List<bool>();
+        var index = new Dictionary<(string Text, bool Query), int>();
         foreach (var item in batch)
             foreach (var text in item.Texts)
-                if (!index.ContainsKey(text))
+                if (index.TryAdd((text, tells && item.Query), unique.Count))
                 {
-                    index[text] = unique.Count;
                     unique.Add(Prepare(text, redact, limit));
+                    queries.Add(tells && item.Query);
                 }
         var started = time.GetTimestamp();
         float[][] vectors;
         int tokens;
-        try { (vectors, tokens) = await conn.Client.Embed(conn.Model, unique, ct, FirstByte(conn)); }
+        try { (vectors, tokens) = await conn.Client.Embed(conn.Model, unique, ct, FirstByte(conn), queries); }
         catch (ProviderException e) when (!ct.IsCancellationRequested) { return OnError(e, conn, batch, false); }
         conn.Breaker.Success();
         var dims = vectors[0].Length;
         if (vectors.Any(v => v.Length != dims))
             return ExecResult.Fallback(new AiUnavailableException("اندازهٔ بردارهای سرویس embedding یکسان نیست."));
-        router.LearnDims(conn.Model, dims);
+        await router.LearnDims(conn.Model, dims);
         var total = time.GetElapsedTime(started);
         var perToken = tokens > 0 ? tokens / (double)Math.Max(1, unique.Sum(TokenEstimator.Estimate)) : 1;
         foreach (var item in batch)
@@ -197,7 +220,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
             item.Model = conn.Model;
             item.TokensIn = (int)Math.Ceiling(item.Texts.Sum(TokenEstimator.Estimate) * perToken);
             item.FirstToken = total;
-            item.SetResult(item.Texts.Select(t => vectors[index[t]]).ToArray());
+            item.SetResult(item.Texts.Select(t => vectors[index[(t, tells && item.Query)]]).ToArray());
         }
         return ExecResult.Ok(new ExecSample(total, total, Math.Max(tokens, 1), 0));
     }

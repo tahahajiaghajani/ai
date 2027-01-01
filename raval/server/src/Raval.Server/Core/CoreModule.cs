@@ -280,7 +280,7 @@ public sealed class CoreModule : IModule
             var audited = false;
             foreach (var e in exports) if (await e.Audit(who, id, inline, ct)) { audited = true; break; }
             if (!inline && !audited) await audit.Write(who, "file.downloaded", "blob", id.ToString(), new { b.FileName }, ct: ct);
-            return Results.File(blobs.Open(b), type, inline ? null : b.FileName, enableRangeProcessing: true);
+            return Results.File(blobs.Open(await blobs.Here(b, ct)), type, inline ? null : b.FileName, enableRangeProcessing: true);
         });
     }
 

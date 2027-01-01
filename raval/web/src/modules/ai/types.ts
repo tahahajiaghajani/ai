@@ -219,6 +219,8 @@ export interface ProviderOptions {
   useProxy: boolean;
   contextTokens: number;
   jsonSchema: "auto" | "on" | "off";
+  /** "google": Google AI Studio, edited on its own tab in the web edition */
+  service?: string | null;
 }
 export interface Provider {
   id: string;
@@ -251,7 +253,42 @@ export interface ProviderRow {
 }
 export interface ProviderTestResult {
   ok: boolean;
-  checks: { name: string; ok: boolean; ms: number; detail?: string | null }[];
+  checks: { name: string; model?: string | null; ok: boolean; ms: number; detail?: string | null }[];
+}
+
+// ---- the connection to Google AI Studio (server: GoogleAdmin)
+export interface GoogleModel {
+  id: string;
+  use: "chat" | "embed";
+  /** whether Google's free tier has it */
+  free: boolean;
+  note: string;
+}
+export interface GoogleConnection {
+  provider: {
+    id: string;
+    name: string;
+    enabled: boolean;
+    apiKey?: string | null;
+    /** chat models in the order they are asked */
+    models: string[];
+    large?: string | null;
+    embed?: string | null;
+    updatedAt: string;
+  } | null;
+  aiEnabled: boolean;
+  allowed: boolean;
+  masked: boolean;
+  known: GoogleModel[];
+  defaults: { models: string[]; embed: string };
+  maxModels: number;
+  /** when Google counts the daily quotas anew */
+  resetAt: string;
+  targets: { role: ModelRole; model: string; state: "ready" | "resting" | "failing"; until?: string | null; lastError?: string | null }[];
+}
+export interface GoogleTest extends ProviderTestResult {
+  /** chat models the key may use */
+  available: string[];
 }
 
 export interface TargetSnapshot {

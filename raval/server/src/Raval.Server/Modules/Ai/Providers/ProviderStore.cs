@@ -30,7 +30,12 @@ public sealed record ProviderOptions(
     /// <summary>Context window per call, when known (the gateway shortens longer prompts).</summary>
     int ContextTokens = 0,
     /// <summary>auto | on | off: structured output with response_format, or as instructions only.</summary>
-    string JsonSchema = "auto");
+    string JsonSchema = "auto",
+    /// <summary>A service that needs more than the OpenAI protocol: "google" (Google AI Studio, <see cref="GoogleApi"/>); null
+    /// for any other server.</summary>
+    string? Service = null,
+    /// <summary>Chat models asked in turn when the one before them fails or rests (each has a circuit breaker of its own).</summary>
+    IReadOnlyList<string>? ChatFallbacks = null);
 
 public sealed record ProviderInput(
     string Name,
@@ -129,6 +134,9 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
         if (input.Priority is < -1000 or > 1000) errors["priority"] = ["ترتیب باید بین ۱۰۰۰- و ۱۰۰۰ باشد."];
         if (input.Options is { ContextTokens: < 0 or > 10_000_000 }) errors["options.contextTokens"] = ["طول متن نامعتبر است."];
         if (input.Options is { } o && o.JsonSchema is not ("auto" or "on" or "off")) errors["options.jsonSchema"] = ["مقدار باید auto، on یا off باشد."];
+        if (input.Options is { Service: not (null or GoogleApi.Service) }) errors["options.service"] = ["سرویس ناشناخته است."];
+        if (input.Options?.ChatFallbacks is { } chain && (chain.Count >= GoogleApi.MaxModels || chain.Any(x => x is { Length: > 200 })))
+            errors["options.chatFallbacks"] = [$"حداکثر {GoogleApi.MaxModels} مدل گفتگو می‌توان گذاشت."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
     }
 
@@ -169,6 +177,11 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
     private static ProviderOptions OptionsFor(ProviderInput input)
     {
         var options = input.Options ?? new ProviderOptions(External: LooksExternal(input.BaseUrl));
+        // Google's own address is Google whichever form it was typed into, and never inside the bank's network
+        if (GoogleApi.IsHost(input.BaseUrl)) options = options with { Service = GoogleApi.Service, External = true };
+        var first = Model(input.Models?.Chat, options);
+        var chain = (options.ChatFallbacks ?? []).Select(m => Model(m, options)).OfType<string>().Where(m => m != first).Distinct(StringComparer.Ordinal).ToList();
+        options = options with { ChatFallbacks = chain.Count > 0 && first is not null ? chain : null };
         if (!options.External && !input.ConfirmInternal && LooksExternal(input.BaseUrl))
         {
             var host = Uri.TryCreate(input.BaseUrl?.Trim(), UriKind.Absolute, out var u) ? u.Host : input.BaseUrl;
@@ -219,7 +232,7 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
             """, new
         {
             id, name = input.Name.Trim(), kind = OpenAi, url = input.BaseUrl!.Trim(), key = Protect(input.ApiKey),
-            models = Jsonb.From(Clean(input.Models)), enabled = input.Enabled, priority = input.Priority, max = input.MaxConcurrency,
+            models = Jsonb.From(Clean(input.Models, options)), enabled = input.Enabled, priority = input.Priority, max = input.MaxConcurrency,
             settings = Jsonb.From(options), by,
         }, ct);
         return id;
@@ -238,6 +251,8 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
                 """, new { id, name = input.Name.Trim(), enabled = input.Enabled, priority = input.Priority, settings = Jsonb.From((input.Options ?? new()) with { External = false, UseProxy = false }), by }, ct);
             return;
         }
+        // a form that does not show the chain of models keeps it
+        if (input.Options is { ChatFallbacks: null } && current.Options.ChatFallbacks is { } chain) input = input with { Options = input.Options with { ChatFallbacks = chain } };
         var options = OptionsFor(input);
         // the key: masked value or empty keeps the stored key (for the same server only); "-" clears it
         if (input.ApiKey is null or "" or SettingsService.Mask && !string.IsNullOrEmpty(current.ApiKey) && !SameServer(current.BaseUrl, input.BaseUrl))
@@ -254,7 +269,7 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
             where id = @id
             """, new
         {
-            id, name = input.Name.Trim(), url = input.BaseUrl!.Trim(), key, models = Jsonb.From(Clean(input.Models)), enabled = input.Enabled,
+            id, name = input.Name.Trim(), url = input.BaseUrl!.Trim(), key, models = Jsonb.From(Clean(input.Models, options)), enabled = input.Enabled,
             priority = input.Priority, max = input.MaxConcurrency, settings = Jsonb.From(options), by,
         }, ct);
     }
@@ -266,11 +281,16 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
         if (n == 0) throw ApiException.NotFound("سرویس مدل پیدا نشد.");
     }
 
-    private static ProviderModels Clean(ProviderModels? m) => new(
-        string.IsNullOrWhiteSpace(m?.Chat) ? null : m.Chat.Trim(),
-        string.IsNullOrWhiteSpace(m?.ChatLarge) ? null : m.ChatLarge.Trim(),
-        string.IsNullOrWhiteSpace(m?.Embed) ? null : m.Embed.Trim(),
-        string.IsNullOrWhiteSpace(m?.Rerank) ? null : m.Rerank.Trim());
+    private static ProviderModels Clean(ProviderModels? m, ProviderOptions options) =>
+        new(Model(m?.Chat, options), Model(m?.ChatLarge, options), Model(m?.Embed, options), Model(m?.Rerank, options));
+
+    /// <summary>A model's name as it is stored (null: none): Google's list of models writes «models/» before each.</summary>
+    private static string? Model(string? name, ProviderOptions options)
+    {
+        var s = name?.Trim();
+        if (s is { Length: > 0 } && options.Service == GoogleApi.Service) s = GoogleApi.Name(s);
+        return string.IsNullOrEmpty(s) ? null : s;
+    }
 
     /// <summary>Provider as the admin page sees it (key masked).</summary>
     public static object ForClient(ProviderConfig p) => new

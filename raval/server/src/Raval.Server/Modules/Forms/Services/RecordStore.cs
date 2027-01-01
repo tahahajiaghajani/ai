@@ -900,7 +900,7 @@ public sealed partial class RecordStore(
         return await FormInquiryRun.Attempts(async () =>
         {
             await using var c = await db.OpenAsync(ct);
-            await using var tx = await c.BeginTransactionAsync(ct);
+            await using var tx = await db.BeginAsync(c, ct: ct);
             try
             {
                 // what the check reads (permissions, settings) runs on this transaction's connection, not a second pooled one

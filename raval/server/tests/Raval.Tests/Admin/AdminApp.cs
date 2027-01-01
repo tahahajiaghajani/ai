@@ -56,6 +56,7 @@ public class AdminApp : IAsyncLifetime
             Outbound = { AllowLocal = ["127.0.0.1", "::1"] },
         };
         Configure(Options);
+        TestDb.ThroughPooler(Options);
         App = ServerHost.Build([], Options, s =>
         {
             s.RemoveAll<IAiGateway>();

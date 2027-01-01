@@ -75,13 +75,13 @@ public static class ApiScopes
         new("documents", "اسناد", "کتابخانه‌ها، اسناد و پرسش از اسناد", ["/api/libraries", "/api/documents", "/api/rag"]),
         new("reports", "گزارش‌ها", "گزارش، داشبورد و تحلیل", ["/api/reports", "/api/dashboards", "/api/analytics"]),
         new("ai", "هوش مصنوعی", "گفتگو با دستیار", ["/api/ai"]),
-        new("files", "فایل‌ها", "بارگذاری و دریافت فایل", ["/api/files"]),
+        new("files", "فایل‌ها", "بارگذاری و دریافت فایل", ["/api/files", "/api/uploads"]),
         new("workspaces", "فضاهای کاری و دسترسی‌ها", "فضاهای کاری و دسترسی موارد", ["/api/workspaces", "/api/securables", "/api/permission-levels"]),
         new("identity", "کاربران، گروه‌ها و چارت", "همگام‌سازی از سامانهٔ منابع انسانی", ["/api/admin/users", "/api/admin/groups", "/api/admin/org", "/api/directory"]),
         // /api/admin/backups stays in this scope on purpose: its whole-server export and restore from a file refuse every
         // token in the endpoint itself (session_required, Modules/Admin/Exports.cs PackageRights), whatever its scopes
         new("admin", "مدیریت سامانه", "همهٔ نشانی‌های مدیریتی", ["/api/admin"]),
-        new("live", "رویدادهای زنده", "خبر لحظه‌ای تغییرهای کارتابل، اعلان‌ها و اسناد صاحب توکن", [LiveHub.Path]),
+        new("live", "رویدادهای زنده", "خبر لحظه‌ای تغییرهای کارتابل، اعلان‌ها و اسناد صاحب توکن", [LiveHub.Path, "/api/live"]),
     ];
 
     // demo mode (DemoMode) is in no scope on purpose and open to every token: its list is anyone's (anonymous), and its

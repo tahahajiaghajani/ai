@@ -42,6 +42,7 @@ public sealed class ProxiedApp : IAsyncLifetime
             Server = { HttpPort = 0, HttpsPort = 0, TrustedProxies = ["10.99.0.1", "10.98.0.5"], LoginsPerAddressPerMinute = 30 },
             Ai = { Runtime = "off" },
         };
+        TestDb.ThroughPooler(Options);
         App = ServerHost.Build([], Options, s =>
         {
             s.RemoveAll<IAiGateway>();

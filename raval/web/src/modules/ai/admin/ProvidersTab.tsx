@@ -4,9 +4,11 @@ import { ApiOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
-import { CAPABILITY_LABELS, msText } from "../labels";
+import { isWeb } from "@/app/edition";
+import { CAPABILITY_LABELS } from "../labels";
 import type { ProviderOptions, ProviderRow, ProviderTestResult } from "../types";
 import { looksExternal } from "./network";
+import { TestChecks } from "./TestChecks";
 
 const MASK = "••••••••";
 const DEFAULT_OPTIONS: ProviderOptions = { external: false, useProxy: false, contextTokens: 0, jsonSchema: "auto" };
@@ -17,7 +19,8 @@ const BREAKER: Record<string, { label: string; color: string }> = {
   open: { label: "قطع موقت", color: "red" },
 };
 
-export function ProvidersTab() {
+/** `onGoogle` opens the tab of Google AI Studio (the web edition's), where that provider is edited. */
+export function ProvidersTab({ onGoogle }: { onGoogle?: () => void }) {
   const qc = useQueryClient();
   const providers = useQuery({ queryKey: ["ai-providers"], queryFn: () => api.get<ProviderRow[]>("/ai/admin/providers"), refetchInterval: 10_000 });
   const [editing, setEditing] = useState<ProviderRow | "new" | null>(null);
@@ -97,7 +100,7 @@ export function ProvidersTab() {
             render: (_, r) => (
               <Space size={4}>
                 <Tooltip title="آزمون اتصال"><Button size="small" icon={<ApiOutlined />} onClick={() => runTest(r.provider.name, () => api.post(`/ai/admin/providers/${r.provider.id}/test`))} /></Tooltip>
-                <Tooltip title="ویرایش"><Button size="small" icon={<EditOutlined />} onClick={() => setEditing(r)} /></Tooltip>
+                <Tooltip title="ویرایش"><Button size="small" icon={<EditOutlined />} onClick={() => (onGoogle && r.provider.options?.service === "google" ? onGoogle() : setEditing(r))} /></Tooltip>
                 {r.targets.some((t) => t.breaker !== "closed") && (
                   <Tooltip title="وصل دوباره (بازنشانی قطع موقت)">
                     <Button size="small" icon={<ReloadOutlined />} onClick={async () => { await api.post(`/ai/admin/providers/${r.provider.id}/reset`); await refresh(); }} />
@@ -136,18 +139,7 @@ export function ProvidersTab() {
         {test?.running ? <Spin /> : test?.result && (
           <Space orientation="vertical" style={{ width: "100%" }}>
             <Alert type={test.result.ok ? "success" : "error"} showIcon title={test.result.ok ? "اتصال برقرار است." : "اتصال کامل برقرار نشد."} />
-            <Table
-              size="small"
-              rowKey="name"
-              pagination={false}
-              dataSource={test.result.checks}
-              columns={[
-                { title: "بررسی", dataIndex: "name", render: (v) => CAPABILITY_LABELS[v as keyof typeof CAPABILITY_LABELS] ?? (v === "models" ? "فهرست مدل‌ها" : v) },
-                { title: "نتیجه", dataIndex: "ok", render: (v) => (v ? <Tag color="green">موفق</Tag> : <Tag color="red">ناموفق</Tag>) },
-                { title: "زمان", dataIndex: "ms", render: (v) => msText(v) },
-                { title: "جزئیات", dataIndex: "detail", render: (v) => <span dir="auto" style={{ fontSize: 12 }}>{v}</span> },
-              ]}
-            />
+            <TestChecks checks={test.result.checks} />
           </Space>
         )}
       </Modal>
@@ -225,8 +217,9 @@ function ProviderForm({ row, onClose, onSaved, onTest }: { row: ProviderRow | "n
         </Row>
         {!managed && (
           <>
-            <Form.Item name="baseUrl" label="نشانی سرویس" rules={[{ required: true }]} extra="مثلاً http://10.0.0.5:8000/v1 (vLLM)، http://host:11434/v1 (Ollama)، http://host:1234/v1 (LM Studio)">
-              <Input className="ltr" placeholder="http://server:8000/v1" />
+            <Form.Item name="baseUrl" label="نشانی سرویس" rules={[{ required: true }]}
+              extra={isWeb() ? "نشانی عمومی و سازگار با OpenAI، مثلاً https://openrouter.ai/api/v1" : "مثلاً http://10.0.0.5:8000/v1 (vLLM)، http://host:11434/v1 (Ollama)، http://host:1234/v1 (LM Studio)"}>
+              <Input className="ltr" placeholder={isWeb() ? "https://openrouter.ai/api/v1" : "http://server:8000/v1"} />
             </Form.Item>
             <Form.Item name="apiKey" label="کلید API" extra="رمزگذاری‌شده ذخیره می‌شود؛ برای پاک کردن کلید «-» بنویسید.">
               <Input.Password className="ltr" autoComplete="new-password" />

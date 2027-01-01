@@ -7,11 +7,13 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { api } from "@/app/api";
 import { useAuth } from "@/app/auth";
+import { isWeb } from "@/app/edition";
 
-/** A system administrator who manages backups: the only one who exports or restores the whole server. */
+/** A system administrator who manages backups: the only one who exports or restores the whole server (a server of one's
+ *  own: the web edition's database is backed up where it is). */
 export function useMayRestore(): boolean {
   const { me, can } = useAuth();
-  return !!me?.user?.isSystemAdmin && can("backups");
+  return !isWeb() && !!me?.user?.isSystemAdmin && can("backups");
 }
 
 export function QuickStart() {

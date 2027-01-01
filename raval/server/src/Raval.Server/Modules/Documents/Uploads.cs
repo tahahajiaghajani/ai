@@ -54,7 +54,7 @@ public static class Uploads
         CancellationToken ct)
     {
         var result = new List<(BlobInfo, string?)>();
-        var path = blobs.PathOf(zip);
+        var path = blobs.PathOf(await blobs.Here(zip, ct));
         var encoding = await NameEncoding(path, ct);
         await using var fs = File.OpenRead(path);
         ZipArchive archive;

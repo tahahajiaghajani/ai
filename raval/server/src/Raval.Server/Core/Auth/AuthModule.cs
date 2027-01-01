@@ -689,6 +689,8 @@ public sealed class AuthModule : IModule
         return Results.Ok(new
         {
             app = new { name = AppInfo.Name, nameEn = AppInfo.NameEn, tagline = AppInfo.Tagline, version = AppInfo.Version },
+            // the web edition has no machine to administer, no hub, and takes large uploads in parts (docs/spec/WEB.md)
+            edition = options.Web.Enabled ? "web" : "server",
             org = new { name = general.OrgName, loginMessage = general.LoginMessage, logoBlobId = general.LogoBlobId },
             firstRun,
             directory = dir is not null && await dir.Enabled(ct),
@@ -705,8 +707,10 @@ public sealed class AuthModule : IModule
         // the server's own console: a loopback connection no proxy forwarded (behind a reverse proxy on this machine every
         // request is a loopback one, which would open the first run to anyone the proxy serves)
         var local = ClientAddress.Of(http) is { Console: true, Address: not null };
-        if (string.IsNullOrEmpty(expected) ? !local : !string.Equals(expected, req.Token, StringComparison.Ordinal))
-            throw ApiException.Forbidden("کد راه‌اندازی درست نیست (در فایل setup-url.txt پوشهٔ داده‌ها).");
+        if (string.IsNullOrEmpty(expected) ? !local : !Tokens.Same(expected, options.Web.Enabled ? req.Token?.Trim() : req.Token))
+            throw ApiException.Forbidden(!options.Web.Enabled ? "کد راه‌اندازی درست نیست (در فایل setup-url.txt پوشهٔ داده‌ها)."
+                : string.IsNullOrEmpty(expected) ? "متغیر SETUP_TOKEN در Vercel گذاشته نشده است (دست‌کم ۱۲ نویسه)؛ آن را بگذارید و دوباره منتشر کنید (Redeploy)."
+                : "کد راه‌اندازی درست نیست: همان مقداری را بنویسید که در Vercel برای SETUP_TOKEN گذاشته‌اید.");
         var s = await settings.Get<SecuritySettings>(ct);
         var errors = PasswordPolicy.Check(req.Password, s, req.Username);
         if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.DisplayName)) errors.Add("نام کاربری و نام نمایشی لازم است.");
@@ -731,7 +735,7 @@ public sealed class AuthModule : IModule
         }, ct);
         // on a copy: the instance Get hands out is the one every request shares
         if (!string.IsNullOrWhiteSpace(req.OrgName)) await settings.Update<GeneralSettings>(g => g.OrgName = req.OrgName.Trim(), id, ct);
-        if (!string.IsNullOrEmpty(options.Security.SetupToken))
+        if (!string.IsNullOrEmpty(options.Security.SetupToken) && !options.Web.Enabled)
         {
             options.Security.SetupToken = null;
             try { RavalConfig.Save(options); } catch { /* read-only config: token stays but first run is over */ }

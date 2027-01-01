@@ -100,7 +100,8 @@ public sealed record EffectiveExplanation(Perm Effective, Perm Allowed, Perm Den
 /// <summary>
 /// Effective permissions: allow levels of every matching assignment on the securable's ACL, minus deny levels.
 /// Caches: principal sets (60 s, invalidated on membership changes), ACLs and securables (invalidated on every
-/// permission change). Single process per server, so in-memory invalidation is enough.
+/// permission change). Single process per server, so in-memory invalidation is enough; where several share a database (the
+/// web edition), each forgets what the others changed before its next request (<see cref="Raval.App.Web.WebCaches"/>).
 /// </summary>
 public sealed class AccessService(Db db, SettingsService settings, ILogger<AccessService> log)
 {

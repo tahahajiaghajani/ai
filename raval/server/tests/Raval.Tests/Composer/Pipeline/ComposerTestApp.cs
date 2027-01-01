@@ -67,6 +67,7 @@ public class ComposerTestApp : IAsyncLifetime
             // (a live run's model server is on this machine)
             Outbound = { AllowLocal = ["127.0.0.1", "::1"] },
         };
+        TestDb.ThroughPooler(Options);
         App = ServerHost.Build([], Options, s =>
         {
             if (!RealAi)

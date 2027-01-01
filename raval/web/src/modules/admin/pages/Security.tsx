@@ -7,6 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { api, type Paged } from "@/app/api";
 import { useAuth } from "@/app/auth";
+import { isWeb } from "@/app/edition";
 import { DEMO_QUERY_KEY } from "@/app/demo/demo";
 import { PageHeader } from "@/components/PageHeader";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
@@ -22,7 +23,8 @@ export default function SecurityPage() {
   const items = [
     ...(can("manage_security") ? [
       { key: "policy", label: "سیاست امنیتی", children: <Policy /> },
-      { key: "directory", label: "Active Directory", children: <Directory /> },
+      // the web edition does not reach the organisation's own network
+      ...(isWeb() ? [] : [{ key: "directory", label: "Active Directory", children: <Directory /> }]),
       { key: "emergency", label: "دسترسی اضطراری", children: <Emergency /> },
     ] : []),
     ...(canAny(["manage_security", "manage_users"]) ? [{ key: "sessions", label: "نشست‌ها", children: <Sessions /> }] : []),

@@ -316,7 +316,7 @@ public sealed class RuleRunner(
         };
         string? failure = null;
         await using (var c = await db.OpenAsync(ct))
-        await using (var tx = await c.BeginTransactionAsync(ct))
+        await using (var tx = await db.BeginAsync(c, ct: ct))
         {
             try
             {

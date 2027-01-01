@@ -46,7 +46,8 @@ public sealed class AdminModule : IModule
 
         services.AddJobHandler<BackupJob>();
         services.AddJobHandler<ExportJob>();
-        services.AddDailyJob(BackupJob.KindName, Lanes.System, async sp =>
+        // the web edition's database is Supabase's (pg_dump is not in its container, and its disk does not last)
+        if (!options.Web.Enabled) services.AddDailyJob(BackupJob.KindName, Lanes.System, async sp =>
         {
             var s = await sp.GetRequiredService<SettingsService>().Get<BackupSettings>();
             return s.Enabled ? s.At : null;
@@ -56,7 +57,7 @@ public sealed class AdminModule : IModule
         services.AddJobHandler<AuditVerifyJob>();
         services.AddRecurringJob(AuditVerifyJob.KindName, Lanes.System, TimeSpan.FromDays(7));
         services.AddJobHandler<AuditHeadJob>();
-        services.AddDailyJob(AuditHeadJob.KindName, Lanes.System, _ => Task.FromResult<string?>("00:20"));
+        if (!options.Web.Enabled) services.AddDailyJob(AuditHeadJob.KindName, Lanes.System, _ => Task.FromResult<string?>("00:20"));
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)

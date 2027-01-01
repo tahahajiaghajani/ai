@@ -17,7 +17,7 @@ internal sealed record UsageRow(
 /// Flushes take turns — the background writer's and <see cref="Flush"/> called by others (shutdown, tests) — so
 /// rows one flush has taken from the queue are in the database before the next flush starts.
 /// </summary>
-internal sealed class AiUsageRecorder(Db db, ILogger<AiUsageRecorder> log) : BackgroundService
+internal sealed class AiUsageRecorder(Db db, ILogger<AiUsageRecorder> log) : BackgroundService, Raval.App.Web.IWebFlush
 {
     private readonly Channel<UsageRow> _rows = Channel.CreateBounded<UsageRow>(new BoundedChannelOptions(20_000)
     {
@@ -45,6 +45,8 @@ internal sealed class AiUsageRecorder(Db db, ILogger<AiUsageRecorder> log) : Bac
         }
         await Flush(batch);
     }
+
+    Task Raval.App.Web.IWebFlush.Flush(CancellationToken ct) => Flush();
 
     /// <summary>Writes every row recorded before the call (also used by tests before reading ai.usage), the rows a
     /// flush running now has already taken from the queue too: that flush finishes first.</summary>

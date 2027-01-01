@@ -321,6 +321,13 @@ public sealed class BreakGlassAnnouncer(Db db, IServiceProvider sp, ILogger<Brea
                     ? $"تنظیم‌های برگشته: {string.Join("، ", changed.Select(x => x?.GetValue<string>()))}؛ مقدارهای پیشین در رویدادنگار (settings.reset_cli) آمده است. "
                     : "سیاست از پیش همان پیش‌فرض بود. ") +
                 "اگر این کار برنامه‌ریزی‌شده نبود، بی‌درنگ بررسی کنید.", "/admin/security"),
+            // the web edition's (migration 0620): run in the database's SQL editor, as the database's own account
+            "reset_admin_sql" => new SecurityAlert($"بازنشانی اضطراری: گذرواژهٔ «{e.Username}» از پایگاه داده بازنشانی شد",
+                $"{Jalali.Format(e.At, true, true)} در پایگاه داده (با حساب {e.OsUser ?? "؟"}) گذرواژهٔ «{e.Username}» با iam.reset_admin بازنشانی شد، قفلش باز شد، " +
+                "ورود دومرحله‌ای‌اش خاموش شد و نشست‌هایش پایان یافت. اگر این کار برنامه‌ریزی‌شده نبود، بی‌درنگ بررسی کنید.", "/admin/audit"),
+            "reset_security_sql" => new SecurityAlert("بازنشانی اضطراری: سیاست امنیتی به پیش‌فرض برگشت",
+                $"{Jalali.Format(e.At, true, true)} در پایگاه داده (با حساب {e.OsUser ?? "؟"}) سیاست امنیتی (نشانی‌های مجاز، قاعده‌های شبکه، ورود دومرحله‌ای و …) " +
+                "با iam.reset_security به پیش‌فرض برگشت؛ مقدارهای پیشین در رویدادنگار (settings.reset_cli) آمده است. اگر این کار برنامه‌ریزی‌شده نبود، بی‌درنگ بررسی کنید.", "/admin/security"),
             _ => new SecurityAlert("فرمان اضطراری سرور", $"{where}: {e.Kind}", "/admin/audit"),
         };
     }

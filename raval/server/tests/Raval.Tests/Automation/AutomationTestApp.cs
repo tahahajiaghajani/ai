@@ -54,6 +54,7 @@ public sealed class AutomationTestApp : IAsyncLifetime
             Server = { HttpPort = 0, HttpsPort = 0 },
             Ai = { Runtime = "off" },
         };
+        TestDb.ThroughPooler(Options);
         App = ServerHost.Build([], Options, s =>
         {
             s.RemoveAll<IAiGateway>();

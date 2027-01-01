@@ -36,6 +36,12 @@ public static class Program
                 case "serve":
                 {
                     var options = RavalConfig.Load(Cli.Option(rest, "--data-dir"));
+                    // the web edition before its environment is complete: one page that says what is missing
+                    if (options.Web is { Enabled: true, Problems.Count: > 0 })
+                    {
+                        await Raval.App.Web.WebHost.NotConfigured(options).RunAsync();
+                        return 0;
+                    }
                     // a restore waiting (Modules/Admin/StagedRestore.cs): a Windows service answers the service manager
                     // first, restores, and is started again by its recovery actions; elsewhere ServerHost.Build applies it
                     if (OperatingSystem.IsWindows() && WindowsServiceHelpers.IsWindowsService() && StagedRestore.HasPending(options))

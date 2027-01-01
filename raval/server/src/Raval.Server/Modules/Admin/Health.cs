@@ -23,7 +23,9 @@ public sealed record HealthCheck(string Key, string Name, string Status, string 
 /// (a reverse proxy on it that the network policy cannot tell from the console: <see cref="ProxyWatch"/>) and demo mode
 /// (<see cref="DemoMode"/>: a warning while it is on). Each check is
 /// ok / warning / critical with a Persian message; disks, the queue's wait and the certificate use the thresholds of the
-/// monitoring settings (<see cref="HealthRules"/>), which the alerts share.
+/// monitoring settings (<see cref="HealthRules"/>), which the alerts share. The web edition (docs/spec/WEB.md) has no disk,
+/// backup, escrow or certificate of its own to check; it has a timer that must call every minute
+/// (<see cref="Raval.App.Web.WebWork"/>) and a database whose plan has a size.
 /// </summary>
 public sealed class HealthService(
     Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, JobWorker worker, JobRegistry registry,
@@ -81,7 +83,11 @@ public sealed class HealthService(
             var size = await db.Scalar<long>("select pg_database_size(current_database())", ct: ct);
             var conns = await db.Scalar<int>("select count(*)::int from pg_stat_activity where datname = current_database()", ct: ct);
             var version = await db.Scalar<string>("select current_setting('server_version')", ct: ct);
-            checks.Add(new("db", "پایگاه داده", ms > 500 ? "warning" : "ok", $"پاسخ در {Fa(ms, 1)} میلی‌ثانیه، حجم {Fa(size / 1048576.0)} مگابایت",
+            // near the size of Supabase's free plan (500 MB, attachments included), past which the database turns read-only; one
+            // well beyond it is on a paid plan
+            var full = options.Web.Enabled && size is > 400L * 1048576 and < 520L * 1048576;
+            checks.Add(new("db", "پایگاه داده", ms > 500 || full ? "warning" : "ok", $"پاسخ در {Fa(ms, 1)} میلی‌ثانیه، حجم {Fa(size / 1048576.0)} مگابایت"
+                + (full ? "؛ سقف پلن رایگان Supabase پانصد مگابایت است و پس از آن پایگاه داده فقط‌خواندنی می‌شود." : ""),
                 new { latencyMs = Math.Round(ms, 1), sizeBytes = size, connections = conns, version }));
         }
         catch (Exception e)
@@ -106,9 +112,24 @@ public sealed class HealthService(
             }
             catch (Exception e) { checks.Add(new(key, name, "warning", "فضای دیسک خوانده نشد: " + e.Message, new { folder })); }
         }
-        Disk("disk_data", "دیسک داده‌ها", options.DataDir);
+        var web = options.Web.Enabled;
         var backup = await settings.Get<BackupSettings>(ct);
-        Disk("disk_backup", "دیسک پشتیبان", BackupService.FolderOf(options));
+        if (!web)
+        {
+            Disk("disk_data", "دیسک داده‌ها", options.DataDir);
+            Disk("disk_backup", "دیسک پشتیبان", BackupService.FolderOf(options));
+        }
+        else if (services.GetService<Raval.App.Web.WebWork>() is { } work)
+        {
+            var at = await work.TimerAt(ct);
+            var minutes = at is { } t ? (DateTime.UtcNow - t).TotalMinutes : (double?)null;
+            checks.Add(new("timer", "زمان‌بند", minutes is < 10 ? HealthRules.Ok : HealthRules.Warning,
+                minutes is null ? "زمان‌بند هنوز صدا نزده است؛ مهلت‌ها، یادآوری‌ها و گزارش‌های زمان‌دار فقط وقتی کسی برنامه را باز کند پیش می‌روند. بخش «زمان‌بند» راهنمای راه‌اندازی را انجام دهید."
+                : minutes < 2 ? "زمان‌بند کار می‌کند؛ آخرین اجرا کمتر از دو دقیقه پیش بود."
+                : minutes < 10 ? $"زمان‌بند کار می‌کند؛ آخرین اجرا {Fa(minutes.Value)} دقیقه پیش بود."
+                : $"زمان‌بند {(minutes < 120 ? Fa(minutes.Value) + " دقیقه" : Fa(minutes.Value / 60) + " ساعت")} است که صدا نزده است؛ کار pg_cron را در Supabase بررسی کنید (Integrations ← Cron ← History).",
+                new { lastAt = at }));
+        }
 
         // queue (the wait of bulk work, which waits for off-peak hours on purpose, aside)
         var queue = await db.Query<(string Lane, int Due, double? OldestSeconds, int Failed)>("""
@@ -144,7 +165,8 @@ public sealed class HealthService(
         // backup age
         var last = await db.One<(DateTime? At, string? Status)>("select finished_at, status from core.backups where status = 'ok' order by started_at desc, id desc limit 1", ct: ct);
         var lastFailed = await db.Scalar<DateTime?>("select max(started_at) from core.backups where status = 'failed'", ct: ct);
-        if (!backup.Enabled) checks.Add(new("backup", "پشتیبان‌گیری", "warning", "پشتیبان‌گیری خودکار خاموش است."));
+        if (web) { /* the database is Supabase's: its backups are set up there (the setup guide says how) */ }
+        else if (!backup.Enabled) checks.Add(new("backup", "پشتیبان‌گیری", "warning", "پشتیبان‌گیری خودکار خاموش است."));
         else if (last.At is null) checks.Add(new("backup", "پشتیبان‌گیری", "warning", "هنوز پشتیبانی گرفته نشده است."));
         else
         {
@@ -155,7 +177,7 @@ public sealed class HealthService(
         }
 
         // the master key's escrow: without it a backup restored on other hardware does not open its stored secrets
-        checks.Add(await escrows.Check(ct));
+        if (!web) checks.Add(await escrows.Check(ct));
 
         // audit chain
         var v = await db.One<(DateTime? At, bool Ok, string? Message)>("select at, ok, message from core.audit_verifications order by at desc, id desc limit 1", ct: ct);
@@ -185,12 +207,12 @@ public sealed class HealthService(
                 channels.Select(c => new { c.Channel, c.On, c.Failed, since = c.Since, error = c.Error, entries = c.Entries })));
 
         // HTTPS certificate
-        checks.Add(Certificate(monitoring));
+        if (!web) checks.Add(Certificate(monitoring));
 
         // an antivirus command an earlier version kept in the database: no longer run (raval.json's is)
-        if (await AntivirusConfig.Check(db, options, ct) is { } antivirus) checks.Add(antivirus);
+        if (!web && await AntivirusConfig.Check(db, options, ct) is { } antivirus) checks.Add(antivirus);
         // a backup folder an earlier version kept in the database: no longer used (raval.json's is)
-        if (await BackupFolderConfig.Check(db, options, ct) is { } backupFolder) checks.Add(backupFolder);
+        if (!web && await BackupFolderConfig.Check(db, options, ct) is { } backupFolder) checks.Add(backupFolder);
 
         // how clients reach the server: a reverse proxy on it that the network policy cannot tell from the console
         if (services.GetService<ProxyWatch>()?.Problems() is { Count: > 0 } proxy)

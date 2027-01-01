@@ -170,7 +170,7 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
             if (await blobs.Get(id, ct) is not { Size: > 0 and <= MaxImageBytes } blob) continue;
             try
             {
-                if (PdfImage.TryRead(await File.ReadAllBytesAsync(blobs.PathOf(blob), ct), pixels, bytes) is not { } image) continue;
+                if (PdfImage.TryRead(await File.ReadAllBytesAsync(blobs.PathOf(await blobs.Here(blob, ct)), ct), pixels, bytes) is not { } image) continue;
                 images[id] = image;
                 pixels -= image.DecodedPixels;
                 bytes -= image.Bytes;

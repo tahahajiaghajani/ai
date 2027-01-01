@@ -41,12 +41,35 @@ namespace Raval.Core.Data;
 /// <see cref="DatabaseSettings"/>): its connections start with a request's, and a flow on another path (an export, a
 /// job, an index build) sets its own on each connection it opens.
 /// </para>
+/// <para>
+/// Behind a transaction pooler (<see cref="Pooled"/>: the web edition, Supabase's port 6543) a connection is a session of
+/// the database's for one transaction only: what is set on it would stay with whoever gets that session next, and a
+/// statement sent while an earlier one is unanswered is lost. So nothing is set outside a transaction — the limits of a
+/// path are the first statement of each transaction (<see cref="Begin"/>), and the client's own timeout is the limit of a
+/// statement alone —, the connection is not reset when it returns to the pool (Npgsql sends the reset together with the
+/// next statement), and what needs a session of its own (migrations, index builds) gets one from <see cref="Sessions"/>.
+/// A process that was paused finds its connections closed by the other side: they are dropped after <see cref="IdleAfter"/>
+/// without use, and what had not started yet is begun again on a new one.
+/// </para>
 /// </summary>
-public sealed class Db : IAsyncDisposable
+public sealed partial class Db : IAsyncDisposable
 {
     public NpgsqlDataSource Source { get; }
     public string ConnectionString { get; }
     private readonly ILogger? _log;
+
+    /// <summary>Connections that keep what is set on them (the pooler's session mode), one at a time and closed after use,
+    /// behind a transaction pooler; <see cref="Source"/> itself on a database of one's own.</summary>
+    public NpgsqlDataSource Sessions { get; }
+
+    /// <summary>The connections are a transaction pooler's (<see cref="DbOptions.Pooled"/>).</summary>
+    public bool Pooled { get; }
+
+    /// <summary>How long the pool may lie unused before its connections are taken for dead (a paused process).</summary>
+    internal static readonly TimeSpan IdleAfter = TimeSpan.FromSeconds(60);
+    private long _usedTicks = Environment.TickCount64;
+    private DateTime _usedAt = DateTime.UtcNow;
+    private readonly Lock _used = new();
 
     /// <summary>The client's own timeout of a statement (seconds): a backstop behind the server-side limits.</summary>
     public const int DefaultCommandTimeout = 60;
@@ -72,7 +95,12 @@ public sealed class Db : IAsyncDisposable
     public bool Limited => _limited;
 
     /// <summary>The limits of this flow's statements (<see cref="DbLimits.Path"/>); none without <see cref="Limited"/>.</summary>
-    public DbBudget Budget => _limited ? _limits.For(DbLimits.Path) : DbBudget.None;
+    public DbBudget Budget => _limited ? Capped(_limits.For(DbLimits.Path)) : DbBudget.None;
+
+    /// <summary>The longest statement behind a transaction pooler, whatever the settings allow: what runs there runs inside a
+    /// request, and a request ends (<see cref="Raval.App.Web.WebEdition.RequestLimit"/>).</summary>
+    private DbBudget Capped(DbBudget b) =>
+        Pooled && b.Statement > Raval.App.Web.WebEdition.WorkLimit ? b with { Statement = Raval.App.Web.WebEdition.WorkLimit } : b;
 
     /// <summary>A connection asked from the pool while a transaction of the same flow holds one throws instead of
     /// being logged (Debug builds and tests).</summary>
@@ -116,10 +144,18 @@ public sealed class Db : IAsyncDisposable
     public Db(RavalOptions options, HardwareProfile profile, ILogger<Db>? log = null, bool limited = false)
     {
         DapperConfig.EnsureConfigured();
-        ConnectionString = BuildConnectionString(options, profile.DbPoolSize, limited ? Startup : null);
+        Pooled = options.Db.Pooled;
+        ConnectionString = Pooled ? BuildPooledConnectionString(options) : BuildConnectionString(options, profile.DbPoolSize, limited ? Startup : null);
         var b = new NpgsqlDataSourceBuilder(ConnectionString);
         b.EnableDynamicJson();
-        Source = b.Build();
+        Source = Sessions = b.Build();
+        if (Pooled)
+        {
+            var (host, port) = options.Db.SessionAddress();
+            var session = new NpgsqlDataSourceBuilder(new NpgsqlConnectionStringBuilder(ConnectionString) { Host = host, Port = port, Pooling = false }.ConnectionString);
+            session.EnableDynamicJson();
+            Sessions = session.Build();
+        }
         _log = log;
         _limited = limited;
     }
@@ -131,7 +167,7 @@ public sealed class Db : IAsyncDisposable
         ConnectionString = connectionString;
         var b = new NpgsqlDataSourceBuilder(connectionString);
         b.EnableDynamicJson();
-        Source = b.Build();
+        Source = Sessions = b.Build();
     }
 
     /// <param name="startup">Limits every connection starts with (PostgreSQL startup options); a connection back in the
@@ -157,8 +193,34 @@ public sealed class Db : IAsyncDisposable
         };
         if (startup is { } b)
             cs.Options = $"-c statement_timeout={DbLimits.Milliseconds(b.Statement)} -c lock_timeout={DbLimits.Milliseconds(b.Lock)}";
+        if (o.Db.SslMode is { } ssl) cs.SslMode = SslModeOf(ssl);
         return cs.ConnectionString;
     }
+
+    /// <summary>The connections of a transaction pooler: no startup options (the pooler drops them), no reset on return and no
+    /// keep-alive (each is a statement of its own beside the next one's), none kept while nothing runs, and a new one every
+    /// few minutes, since the process is paused for as long as no request is there.</summary>
+    internal static string BuildPooledConnectionString(RavalOptions o) => new NpgsqlConnectionStringBuilder
+    {
+        Host = o.Db.Host, Port = o.Db.Port, Database = o.Db.Database, Username = o.Db.Username, Password = o.Db.Password,
+        // no Kerberos there: asking for it first is a library the image does not have, at every start
+        SslMode = SslModeOf(o.Db.SslMode ?? "require"), GssEncryptionMode = GssEncryptionMode.Disable,
+        MaxPoolSize = o.Db.MaxPoolSize > 0 ? o.Db.MaxPoolSize : 10, MinPoolSize = 0,
+        ConnectionIdleLifetime = (int)IdleAfter.TotalSeconds, ConnectionPruningInterval = 10, ConnectionLifetime = 300,
+        Timeout = 15, CommandTimeout = DefaultCommandTimeout, ApplicationName = "raval",
+        Multiplexing = false, KeepAlive = 0, NoResetOnClose = true, MaxAutoPrepare = 0,
+    }.ConnectionString;
+
+    /// <summary>An sslmode as libpq names it; anything unknown is <c>require</c>, never less.</summary>
+    private static SslMode SslModeOf(string name) => name switch
+    {
+        "disable" => SslMode.Disable,
+        "allow" => SslMode.Allow,
+        "prefer" => SslMode.Prefer,
+        "verify-ca" => SslMode.VerifyCA,
+        "verify-full" => SslMode.VerifyFull,
+        _ => SslMode.Require,
+    };
 
     /// <summary>
     /// The client's own timeout of a statement of this flow (seconds), when the connection's
@@ -171,6 +233,8 @@ public sealed class Db : IAsyncDisposable
         if (!_limited) return null;
         var statement = Budget.Statement;
         if (statement <= TimeSpan.Zero) return 0;
+        // behind a transaction pooler a statement alone has no limit on the server's side: this is its limit
+        if (Pooled && !InTransaction) return (int)Math.Ceiling(statement.TotalSeconds);
         var seconds = (int)Math.Ceiling(statement.TotalSeconds) + 15;
         return seconds <= DefaultCommandTimeout ? null : seconds;
     }
@@ -229,7 +293,7 @@ public sealed class Db : IAsyncDisposable
 
     /// <summary>One statement: on the transaction's connection in this flow's turn, else (no transaction, it ended while
     /// this waited, or its own code still reads on the connection) on a connection of its own.</summary>
-    private async Task<T> Run<T>(Func<NpgsqlConnection, NpgsqlTransaction?, Task<T>> statement, CancellationToken ct)
+    private async Task<T> Run<T>(string sql, Func<NpgsqlConnection, NpgsqlTransaction?, Task<T>> statement, CancellationToken ct)
     {
         if (Joined() is { } a && await Turn(a, ct) is { } gate)
         {
@@ -239,9 +303,31 @@ public sealed class Db : IAsyncDisposable
             }
             finally { gate.Release(); }
         }
-        await using var c = await OpenAsync(ct);
-        return await statement(c, null);
+        await using (var c = await OpenAsync(ct))
+        {
+            try { return await statement(c, null); }
+            catch (Exception e) when (Pooled && Dead(e))
+            {
+                Source.Clear();
+                // whether a write ran before the connection broke is not known: its caller is told to try again
+                if (!Reads(sql)) throw;
+            }
+        }
+        // a pooled connection that did not survive a pause: the read once more, on a new one
+        await using var fresh = await OpenAsync(ct);
+        return await statement(fresh, null);
     }
+
+    /// <summary>A statement that only reads, as its first word says (one that writes inside a <c>with</c> is none).</summary>
+    private static bool Reads(string sql)
+    {
+        var s = sql.AsSpan().TrimStart();
+        return s.StartsWith("select", StringComparison.OrdinalIgnoreCase)
+            || (s.StartsWith("with", StringComparison.OrdinalIgnoreCase) && !Writes().IsMatch(sql));
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\b(insert\s+into|update|delete\s+from|merge\s+into)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex Writes();
 
     /// <summary>A connection of its own from the pool (the caller disposes it). Inside a transaction of the same flow
     /// that is a hold-and-wait: refused under <see cref="StrictNesting"/>, logged once per call site otherwise — use the
@@ -249,7 +335,15 @@ public sealed class Db : IAsyncDisposable
     public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct = default)
     {
         if (Joined() is not null) Nested();
-        var c = await Source.OpenConnectionAsync(ct);
+        // behind a transaction pooler nothing is set on a connection; only an index build gets a session of its own, which
+        // starts without limits and takes them below
+        var session = Pooled && _limited && DbLimits.Path == DbPath.Maintenance;
+        if (Pooled && !session)
+        {
+            DropIdle();
+            return await Source.OpenConnectionAsync(ct);
+        }
+        var c = await (session ? Sessions : Source).OpenConnectionAsync(ct);
         // a path whose limits are not the ones the connection started with sets its own, for as long as it holds the
         // connection (the pool resets the session when it is returned)
         if (Budget is var b && _limited && b != Startup)
@@ -266,6 +360,69 @@ public sealed class Db : IAsyncDisposable
             }
         }
         return c;
+    }
+
+    /// <summary>Closes the pool's connections when none was used for <see cref="IdleAfter"/>, by either clock (a machine
+    /// that was paused may find one of them behind).</summary>
+    private void DropIdle()
+    {
+        var (ticks, now) = (Environment.TickCount64, DateTime.UtcNow);
+        bool idle;
+        lock (_used)
+        {
+            idle = ticks - _usedTicks > IdleAfter.TotalMilliseconds || now - _usedAt > IdleAfter;
+            (_usedTicks, _usedAt) = (ticks, now);
+        }
+        if (idle) Source.Clear();
+    }
+
+    /// <summary>The connection was closed by the other side (one that did not survive a pause, or that the pooler ended and
+    /// said so), which the next statement on it finds.</summary>
+    private static bool Dead(Exception e) => e switch
+    {
+        PostgresException p => p.SqlState is PostgresErrorCodes.AdminShutdown or PostgresErrorCodes.IdleSessionTimeout or PostgresErrorCodes.ConnectionFailure,
+        NpgsqlException n => n.InnerException is IOException or System.Net.Sockets.SocketException or ObjectDisposedException,
+        _ => false,
+    };
+
+    /// <summary>A connection with a transaction begun on it (<see cref="BeginAsync"/>); on a pooled connection found dead it
+    /// begins again on a new one, once: nothing of the caller's has run.</summary>
+    private async Task<(NpgsqlConnection, NpgsqlTransaction)> Begin(IsolationLevel isolation, CancellationToken ct)
+    {
+        for (var again = false; ; again = true)
+        {
+            var c = await OpenAsync(ct);
+            try { return (c, await BeginAsync(c, isolation, ct)); }
+            catch (Exception e)
+            {
+                await c.DisposeAsync();
+                if (!Pooled || again || !Dead(e)) throw;
+                Source.Clear();
+            }
+        }
+    }
+
+    /// <summary>A transaction begun by hand on a connection of <see cref="OpenAsync"/>. Behind a transaction pooler its
+    /// first statement sets the limits of this flow's path, for the transaction only, and how long it may stay open doing
+    /// nothing: a process paused in the middle would otherwise hold its locks until it runs again.</summary>
+    public async Task<NpgsqlTransaction> BeginAsync(NpgsqlConnection c, IsolationLevel isolation = IsolationLevel.ReadCommitted, CancellationToken ct = default)
+    {
+        var tx = await c.BeginTransactionAsync(isolation, ct);
+        if (!Pooled) return tx;
+        try
+        {
+            var b = Budget;
+            await c.ExecuteAsync(new CommandDefinition("""
+                select set_config('statement_timeout', @s, true), set_config('lock_timeout', @l, true),
+                       set_config('idle_in_transaction_session_timeout', '60000', true)
+                """, new { s = DbLimits.Milliseconds(b.Statement), l = DbLimits.Milliseconds(b.Lock) }, tx, 15, cancellationToken: ct));
+            return tx;
+        }
+        catch
+        {
+            try { await tx.DisposeAsync(); } catch { /* the connection is gone with it */ }
+            throw;
+        }
     }
 
     private void Nested()
@@ -319,8 +476,9 @@ public sealed class Db : IAsyncDisposable
     public async Task<T> Tx<T>(Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> work, CancellationToken ct = default,
         IsolationLevel isolation = IsolationLevel.ReadCommitted)
     {
-        await using var c = await OpenAsync(ct);
-        await using var tx = await c.BeginTransactionAsync(isolation, ct);
+        var (opened, begun) = await Begin(isolation, ct);
+        await using var c = opened;
+        await using var tx = begun;
         var scope = new Ambient(this, tx, Current.Value);
         Current.Value = scope;
         var committed = false;
@@ -377,20 +535,20 @@ public sealed class Db : IAsyncDisposable
     }
 
     public Task<IEnumerable<T>> Query<T>(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => c.QueryAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
+        Run(sql, (c, tx) => c.QueryAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
 
     public Task<T?> One<T>(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => c.QueryFirstOrDefaultAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
+        Run(sql, (c, tx) => c.QueryFirstOrDefaultAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
 
     public Task<T?> Scalar<T>(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => c.ExecuteScalarAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
+        Run(sql, (c, tx) => c.ExecuteScalarAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
 
     public Task<int> Exec(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => c.ExecuteAsync(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
+        Run(sql, (c, tx) => c.ExecuteAsync(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
 
     /// <summary>Rows as JSON objects with camelCase keys; jsonb columns are parsed (for API responses of ad-hoc queries).</summary>
     public Task<List<JsonObject>> Rows(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => ReadRows(c, tx, sql, args, CommandTimeout(), ct), ct);
+        Run(sql, (c, tx) => ReadRows(c, tx, sql, args, CommandTimeout(), ct), ct);
 
     private static async Task<List<JsonObject>> ReadRows(NpgsqlConnection c, NpgsqlTransaction? tx, string sql, object? args, int? timeout, CancellationToken ct)
     {
@@ -416,7 +574,11 @@ public sealed class Db : IAsyncDisposable
     public async Task<JsonObject?> Row(string sql, object? args = null, CancellationToken ct = default) =>
         (await Rows(sql, args, ct)).FirstOrDefault();
 
-    public ValueTask DisposeAsync() => Source.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        await Source.DisposeAsync();
+        if (!ReferenceEquals(Sessions, Source)) await Sessions.DisposeAsync();
+    }
 }
 
 /// <summary>

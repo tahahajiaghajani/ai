@@ -80,7 +80,12 @@ public sealed class AiModule : IModule
         services.AddSingleton<LlamaRuntime>();
         services.AddHostedService(sp => sp.GetRequiredService<LlamaRuntime>());
         services.AddSingleton<ProviderStore>();
-        services.AddSingleton<ProviderRouter>();
+        services.AddSingleton<GoogleAdmin>();
+        services.AddSingleton(sp => new ProviderRouter(sp.GetRequiredService<ProviderStore>(), sp.GetRequiredService<LlamaRuntime>(), sp.GetRequiredService<AiSettingsCache>(),
+            sp.GetRequiredService<IHttpClientFactory>(), sp.GetRequiredService<Raval.Core.Data.Db>(), sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILogger<ProviderRouter>>())
+        {
+            WaitsForProbe = options.Web.Enabled,
+        });
         services.AddSingleton<AiMetrics>();
         services.AddSingleton<AiExecutor>();
         services.AddSingleton(sp =>
@@ -96,6 +101,11 @@ public sealed class AiModule : IModule
         services.AddSingleton<AiPrompts>();
         services.AddSingleton<IAiGateway, AiGateway>();
         services.AddHostedService<AiBackground>();
+        if (options.Web.Enabled)
+        {
+            services.AddSingleton<Raval.App.Web.IWebCache, AiWebCache>();
+            services.AddSingleton<Raval.App.Web.IWebFlush>(sp => sp.GetRequiredService<AiUsageRecorder>());
+        }
     }
 
     /// <summary>Router targets and settings flow into the scheduler as they change. The scheduler reads each change under
@@ -176,6 +186,17 @@ public sealed class AiModule : IModule
 }
 
 /// <summary>Every second: settings, memory pressure, provider changes (every 10 s) and the scheduler's tick.</summary>
+/// <summary>The AI settings and the providers in the web edition: read before the first request is answered, and again when
+/// another process changed them (<see cref="AiBackground"/> looks every few seconds, but only while the process runs).</summary>
+internal sealed class AiWebCache(AiSettingsCache settings, ProviderRouter router) : Raval.App.Web.IWebCache
+{
+    public async Task Refresh(string? kind, CancellationToken ct)
+    {
+        if (kind is null or "settings") await settings.Refresh(ct);
+        if (kind is null or "settings" or "ai") await router.Reload(ct);
+    }
+}
+
 internal sealed class AiBackground(AiSettingsCache settings, IAiResources resources, ProviderRouter router, AiScheduler scheduler, ILogger<AiBackground> log) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stop)

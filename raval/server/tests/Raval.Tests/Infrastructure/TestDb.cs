@@ -65,6 +65,20 @@ public sealed class TestDb : IAsyncLifetime
     public static bool Required =>
         Environment.GetEnvironmentVariable("RAVAL_TEST_PG_REQUIRED") is { } v && (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>
+    /// RAVAL_TEST_POOLER, a transaction pooler in front of the test server ("Host=…;Port=6543;Username=…;Password=…;
+    /// SessionPort=5432", Supabase's Supavisor for one): the fixtures' servers reach their databases through it, as the web
+    /// edition does (<see cref="Db.Pooled"/>), for a run that looks for what does not work there. A «#» in the user's name
+    /// is a number of 0 to 39, another one each time (Supavisor serves twenty databases of one tenant). Unset (CI): directly.
+    /// </summary>
+    public static void ThroughPooler(Raval.App.RavalOptions o)
+    {
+        if (Environment.GetEnvironmentVariable("RAVAL_TEST_POOLER") is not { Length: > 0 } pooler) return;
+        var p = pooler.Split(';', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Split('=', 2)).ToDictionary(x => x[0].Trim(), x => x[1].Trim(), StringComparer.OrdinalIgnoreCase);
+        (o.Db.Pooled, o.Db.Host, o.Db.Port, o.Db.Username, o.Db.Password) = (true, p["Host"], int.Parse(p["Port"]), p["Username"].Replace("#", Random.Shared.Next(40).ToString()), p["Password"]);
+        (o.Db.SessionHost, o.Db.SessionPort, o.Db.SslMode) = (p["Host"], int.Parse(p["SessionPort"]), "require");
+    }
+
     /// <summary>Why the server does not answer (asked once per run), or null when it does.</summary>
     public static string? Unreachable => Probe.Value;
 

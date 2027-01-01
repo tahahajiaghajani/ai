@@ -40,7 +40,9 @@ public sealed class JobWorker(
 {
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan Heartbeat = TimeSpan.FromMinutes(1);
-    private readonly string _worker = $"{Environment.MachineName}:{Environment.ProcessId}";
+    // the web edition's containers may share a machine name and a process id, and several run at once: a random name there
+    // (Drain); elsewhere the machine's, by which a restarted service finds the claims of its previous process
+    private readonly string _worker = db.Pooled ? "web:" + Guid.NewGuid().ToString("N") : $"{Environment.MachineName}:{Environment.ProcessId}";
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _wake = new();
     private readonly ConcurrentDictionary<string, int> _running = new();
     private readonly ConcurrentDictionary<Guid, Running> _inflight = new();
@@ -99,12 +101,7 @@ public sealed class JobWorker(
     {
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, lifetime.ApplicationStopping);
         var stop = stopping.Token;
-        foreach (var reg in scopes.CreateScope().ServiceProvider.GetServices<JobHandlerRegistration>())
-        {
-            using var scope = scopes.CreateScope();
-            var h = (IJobHandler)scope.ServiceProvider.GetRequiredService(reg.Type);
-            registry.Add(h.Kind, h.Lane, reg.Type, h.TimeLimit, h.ShownFields);
-        }
+        Register();
         foreach (var l in Lanes.All) _wake[l] = new SemaphoreSlim(0);
         await ReleaseOwnClaims(stop);
         var tasks = Lanes.All.Select(l => LaneLoop(l, stop)).ToList();
@@ -113,6 +110,115 @@ public sealed class JobWorker(
         await Task.WhenAll(tasks);
         // the cancelled jobs record that they are given back while the database and the services are still there
         for (var i = 0; i < 100 && _running.Values.Any(n => n > 0); i++) await Task.Delay(100, CancellationToken.None);
+    }
+
+    private readonly Lock _registering = new();
+    private bool _registered;
+
+    /// <summary>Makes the handlers of every module known to the registry, once.</summary>
+    internal void Register()
+    {
+        lock (_registering)
+        {
+            if (_registered) return;
+            using var all = scopes.CreateScope();
+            foreach (var reg in all.ServiceProvider.GetServices<JobHandlerRegistration>())
+            {
+                using var scope = scopes.CreateScope();
+                var h = (IJobHandler)scope.ServiceProvider.GetRequiredService(reg.Type);
+                registry.Add(h.Kind, h.Lane, reg.Type, h.TimeLimit, h.ShownFields);
+            }
+            _registered = true;
+        }
+    }
+
+    // ------------------------------------------------------------------------------ without loops (the web edition)
+    private long _maintainedAt = Environment.TickCount64 - 60_000;
+
+    /// <summary>What a pass over the queue did: how many runs, whether work that is due is left, and when the next of the
+    /// coming minute is due.</summary>
+    public sealed record Drained(int Ran, bool More, TimeSpan? Next);
+
+    /// <summary>
+    /// One pass over the queue, for a process that has no loops of its own because it is paused between requests (the web
+    /// edition: <see cref="Raval.App.Web.WebWork"/>): the queue's upkeep when it is due, then what is due in every lane, by the
+    /// rules of the lanes' loops (free workers, paused and throttled lanes, people first, bulk work off-peak). New jobs are
+    /// claimed until <paramref name="claiming"/> has passed; the pass then waits for the runs it started, and at
+    /// <paramref name="limit"/> gives back what still runs, the attempt not counted. Passes may overlap (two requests): each
+    /// takes what no other has claimed, within the lanes' workers of this process.
+    /// </summary>
+    public async Task<Drained> Drain(TimeSpan claiming, TimeSpan limit, CancellationToken ct)
+    {
+        Register();
+        var clock = Stopwatch.StartNew();
+        using var end = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.ApplicationStopping);
+        end.CancelAfter(limit);
+        var stop = end.Token;
+        var (runs, ran) = (new List<Task>(), 0);
+        try
+        {
+            var due = Volatile.Read(ref _maintainedAt);
+            if (Environment.TickCount64 - due >= 30_000 && Interlocked.CompareExchange(ref _maintainedAt, Environment.TickCount64, due) == due)
+            {
+                using var scope = scopes.CreateScope();
+                await Maintain(scope.ServiceProvider.GetServices<RecurringJob>().ToList(), scope.ServiceProvider.GetRequiredService<JobQueue>(), stop);
+            }
+            while (true)
+            {
+                var claimed = 0;
+                if (clock.Elapsed < claiming)
+                {
+                    var q = await settings.Get<QueueSettings>(stop);
+                    var bulk = await governor.BulkMayRun();
+                    foreach (var lane in Open(q))
+                    {
+                        var free = Concurrency(lane, q) - _running.GetValueOrDefault(lane);
+                        if (lane != Lanes.Engine && governor.ActiveRequests > Environment.ProcessorCount) free = Math.Min(free, 1 - _running.GetValueOrDefault(lane));
+                        if (free <= 0) continue;
+                        foreach (var job in await Claim(lane, free, bulk, stop))
+                        {
+                            runs.Add(Recorded(job, stop));
+                            claimed++;
+                        }
+                    }
+                }
+                ran += claimed;
+                runs.RemoveAll(r => r.IsCompleted);
+                if (claimed > 0) continue;
+                if (runs.Count == 0) break;
+                await Task.WhenAny(runs);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            // the limit, or the process stops: the runs give their jobs back (one that does not stop is left to its lease)
+        }
+        finally
+        {
+            if (runs.Count > 0) await Task.WhenAny(Task.WhenAll(runs), Task.Delay(TimeSpan.FromSeconds(20), CancellationToken.None));
+        }
+        var left = await db.One<(bool More, double? Next)>("""
+            select exists(select 1 from core.jobs where status = 'queued' and priority >= 0 and lane = any(@lanes) and run_at <= now()),
+                   (select extract(epoch from min(run_at) - now())::double precision from core.jobs
+                     where status = 'queued' and priority >= 0 and lane = any(@lanes) and run_at > now() and run_at < now() + interval '1 minute')
+            """, new { lanes = Open(await settings.Get<QueueSettings>()) }, CancellationToken.None);
+        return new(ran, left.More, left.Next is { } s ? TimeSpan.FromSeconds(Math.Max(0, s)) : null);
+    }
+
+    /// <summary>The lanes that take up work now: neither paused by an administrator nor held back for memory.</summary>
+    private string[] Open(QueueSettings q) => [.. Lanes.All.Where(l => !q.PausedLanes.Contains(l) && governor.LaneMayRun(l))];
+
+    /// <summary>Whether work a pass would take up now has waited for at least <paramref name="age"/>.</summary>
+    internal async Task<bool> Waiting(TimeSpan age, CancellationToken ct) => await db.Scalar<bool>("""
+        select exists(select 1 from core.jobs where status = 'queued' and priority >= 0 and lane = any(@lanes) and run_at < now() - make_interval(secs => @age))
+        """, new { lanes = Open(await settings.Get<QueueSettings>(ct)), age = age.TotalSeconds }, ct);
+
+    /// <summary>A run that never throws into the pass: an outcome the database did not take is logged, and the job comes
+    /// back when its lease ends.</summary>
+    private async Task Recorded(Claimed job, CancellationToken stop)
+    {
+        try { await Run(job, stop); }
+        catch (Exception e) { log.LogError(e, "could not record outcome of job {Id}", job.Id); }
     }
 
     /// <summary>A restarted service never leaves its previous process's jobs waiting five minutes for their lease.</summary>
@@ -444,25 +550,30 @@ public sealed class JobWorker(
         var queue = scope.ServiceProvider.GetRequiredService<JobQueue>();
         while (!stop.IsCancellationRequested)
         {
-            try
-            {
-                await db.Exec("""
-                    update core.jobs set status = case when attempts >= max_attempts then 'dead' else 'queued' end,
-                      finished_at = case when attempts >= max_attempts then now() end,
-                      last_error = coalesce(last_error, 'کارگر متوقف شد (پایان مهلت).'), locked_by = null, locked_until = null, run_at = now()
-                    where status = 'running' and locked_until < now()
-                    """, ct: stop);
-                foreach (var r in recurring) await Schedule(queue, r, stop);
-            }
+            try { await Maintain(recurring, queue, stop); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
             catch (Exception e) { log.LogWarning(e, "queue maintenance failed"); }
             await Task.Delay(TimeSpan.FromSeconds(30), stop).ContinueWith(_ => { });
         }
     }
 
-    private async Task Schedule(JobQueue queue, RecurringJob r, CancellationToken ct)
+    /// <summary>The queue's upkeep: jobs whose worker died go back, recurring jobs that are due are queued.</summary>
+    private async Task Maintain(List<RecurringJob> recurring, JobQueue queue, CancellationToken ct)
     {
-        var last = await db.Scalar<DateTime?>("select max(created_at) from core.jobs where kind = @k", new { k = r.Kind }, ct);
+        await db.Exec("""
+            update core.jobs set status = case when attempts >= max_attempts then 'dead' else 'queued' end,
+              finished_at = case when attempts >= max_attempts then now() end,
+              last_error = coalesce(last_error, 'کارگر متوقف شد (پایان مهلت).'), locked_by = null, locked_until = null, run_at = now()
+            where status = 'running' and locked_until < now()
+            """, ct: ct);
+        var last = (await db.Query<(string Kind, DateTime? At)>(
+            "select k, (select max(created_at) from core.jobs where kind = k) from unnest(@kinds::text[]) k",
+            new { kinds = recurring.Select(r => r.Kind).Distinct().ToArray() }, ct)).ToDictionary(x => x.Kind, x => x.At);
+        foreach (var r in recurring) await Schedule(queue, r, last.GetValueOrDefault(r.Kind), ct);
+    }
+
+    private async Task Schedule(JobQueue queue, RecurringJob r, DateTime? last, CancellationToken ct)
+    {
         DateTime? runAt = null;
         if (r.Every is { } every)
         {

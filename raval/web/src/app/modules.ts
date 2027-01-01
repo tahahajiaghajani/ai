@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { RouteObject } from "react-router";
+import { isWeb } from "./edition";
 
 /** Menu groups (the side menu shows only these four). */
 export type NavGroup = "work" | "design" | "insights" | "admin";
@@ -22,6 +23,8 @@ export interface NavItem {
   permission?: string;
   /** any of these global permission codes */
   anyPermission?: string[];
+  /** in the menu of this edition only (edition.ts); absent: of both */
+  edition?: "server" | "web";
 }
 
 export interface Workspace {
@@ -83,7 +86,8 @@ export const modules: RavalModule[] = Object.values(found)
   .map((m) => m.default)
   .filter(Boolean);
 
-export const allNav = (): NavItem[] => modules.flatMap((m) => m.nav ?? []).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+export const allNav = (): NavItem[] =>
+  modules.flatMap((m) => m.nav ?? []).filter((n) => !n.edition || (n.edition === "web") === isWeb()).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 export const allRoutes = (): RouteObject[] => modules.flatMap((m) => m.routes ?? []);
 export const allPublicRoutes = (): RouteObject[] => modules.flatMap((m) => m.publicRoutes ?? []);
 export const allWorkspaceTabs = (): WorkspaceTab[] =>

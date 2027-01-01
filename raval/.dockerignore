@@ -1,0 +1,15 @@
+# what the web edition's image (Dockerfile.vercel) is not made from: on Vercel most of it does not exist, here it is large
+**/bin
+**/obj
+**/node_modules
+**/*.tsbuildinfo
+**/*.gguf
+branding
+packaging/.cache
+packaging/.model-cache
+packaging/dist
+packaging/out
+server/data
+server/tests
+server/tools
+web/dist

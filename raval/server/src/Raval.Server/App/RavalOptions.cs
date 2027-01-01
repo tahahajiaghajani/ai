@@ -19,6 +19,9 @@ public sealed class RavalOptions
     public ResourceOptions Resources { get; set; } = new();
     public StorageOptions Storage { get; set; } = new();
     public OutboundOptions Outbound { get; set; } = new();
+    /// <summary>The web edition (a container on Vercel, the database at Supabase): from the environment only, never in
+    /// raval.json (<see cref="Raval.App.Web.WebEdition"/>, docs/spec/WEB.md).</summary>
+    [JsonIgnore] public WebOptions Web { get; set; } = new();
 
     [JsonIgnore] public string ConfigFile { get; set; } = "";
 
@@ -71,7 +74,38 @@ public sealed class DbOptions
     public string? AdminUsername { get; set; }
     /// <summary>PostgreSQL superuser password written by setup, encrypted with the master key ("v1:…").</summary>
     public string? AdminPassword { get; set; }
+
+    /// <summary>TLS of the database's connections, as libpq names it (disable, prefer, require, verify-full); null: as Npgsql
+    /// does by itself. The web edition's only (DATABASE_URL's sslmode, else require).</summary>
+    [JsonIgnore] public string? SslMode { get; set; }
+    /// <summary>The address is a transaction pooler's (Supabase's, port 6543): a connection there is a session for one
+    /// transaction only, so nothing may be set on it for longer (<see cref="Raval.Core.Data.Db"/>).</summary>
+    [JsonIgnore] public bool Pooled { get; set; }
+    /// <summary>Beside a transaction pooler, the address that gives whole sessions (the pooler's session mode), for what
+    /// needs one: migrations and index builds.</summary>
+    [JsonIgnore] public string? SessionHost { get; set; }
+    [JsonIgnore] public int SessionPort { get; set; }
+
+    /// <summary>The address whose connections are sessions of the database's: for what sets something on its connection and
+    /// counts on it, such as pg_dump (its empty search_path would stay with whoever gets a transaction pooler's session next).</summary>
+    public (string Host, int Port) SessionAddress() => Pooled ? (SessionHost ?? Host, SessionPort > 0 ? SessionPort : Port) : (Host, Port);
 }
+
+/// <summary>What the web edition takes from the environment (<see cref="Raval.App.Web.WebEdition"/>).</summary>
+public sealed class WebOptions
+{
+    /// <summary>The server runs as the web edition.</summary>
+    public bool Enabled { get; set; }
+    /// <summary>What the calls of the timer carry (Authorization: Bearer …; CRON_SECRET).</summary>
+    public string? CronSecret { get; set; }
+    /// <summary>What is missing or wrong in the environment: while there is anything here the server answers every request
+    /// with this list, for whoever is setting it up (the names of the variables, never their values).</summary>
+    public List<WebProblem> Problems { get; } = [];
+}
+
+/// <param name="Variable">the environment variable</param>
+/// <param name="Message">what to do, in Persian</param>
+public sealed record WebProblem(string Variable, string Message);
 
 public sealed class SecurityOptions
 {
@@ -169,11 +203,14 @@ public static class RavalConfig
         o.DataDir = string.IsNullOrWhiteSpace(o.DataDir) ? dataDir : o.DataDir;
         o.ConfigFile = file;
         ApplyEnvironment(o);
+        Raval.App.Web.WebEdition.Apply(o, Environment.GetEnvironmentVariable);
         return o;
     }
 
     public static void Save(RavalOptions o)
     {
+        // it comes from the environment, its secrets included, and the disk is a container's
+        if (o.Web.Enabled) throw new InvalidOperationException("the web edition keeps no configuration file");
         Directory.CreateDirectory(o.DataDir);
         var tmp = o.ConfigFile + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(o, FileJson));

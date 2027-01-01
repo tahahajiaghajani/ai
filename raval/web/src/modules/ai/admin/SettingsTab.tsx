@@ -3,6 +3,7 @@ import { Alert, Button, Card, Col, Collapse, Divider, Form, Input, InputNumber, 
 import { EditOutlined, SaveOutlined, UndoOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
+import { isWeb } from "@/app/edition";
 import { formatJalali } from "@/lib/jalali";
 import { SettingsHistoryButton, fieldLabels } from "@/components/SettingsHistory";
 import { FEATURE_LABELS, featureOn } from "../labels";
@@ -57,7 +58,7 @@ export function SettingsTab() {
       // the whole store: fields of panels never opened are not in validateFields' result
       const body = settingsBody(settings.data!, form.getFieldsValue(true));
       await api.put("/admin/settings/ai", body);
-      message.success("تنظیمات ذخیره شد؛ بخش موتور محلی پس از راه‌اندازی دوبارهٔ مدل اعمال می‌شود.");
+      message.success(isWeb() ? "تنظیمات ذخیره شد." : "تنظیمات ذخیره شد؛ بخش موتور محلی پس از راه‌اندازی دوبارهٔ مدل اعمال می‌شود.");
       await qc.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith("ai-") });
     } catch (e) {
       message.error(errorMessage(e));
@@ -147,7 +148,8 @@ export function SettingsTab() {
                   </Row>
                 ),
               },
-              {
+              // no local runtime in the web edition (its values stay as they are)
+              ...(isWeb() ? [] : [{
                 key: "runtime",
                 label: "موتور محلی (llama.cpp)",
                 forceRender: true,
@@ -177,7 +179,7 @@ export function SettingsTab() {
                     </Col>
                   </Row>
                 ),
-              },
+              }]),
             ]}
           />
         </Form>

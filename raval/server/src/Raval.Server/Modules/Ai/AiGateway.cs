@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using Raval.App;
+using Raval.App.Web;
 using Raval.Core.Ai;
 using Raval.Core.Http;
 using Raval.Core.Resources;
@@ -23,8 +25,13 @@ internal sealed class AiGateway(
     AiQuota quota,
     IAiResources resources,
     AiMetrics metrics,
+    RavalOptions options,
     TimeProvider time) : IAiGateway
 {
+    /// <summary>How long a call may take, its wait in the queue included: as asked, but on the web edition no longer than the
+    /// work around it may (<see cref="WebEdition.ModelLimit"/>).</summary>
+    private TimeSpan Limit(TimeSpan asked) => options.Web.Enabled && asked > WebEdition.ModelLimit ? WebEdition.ModelLimit : asked;
+
     public bool IsAvailable(AiCapability capability)
     {
         if (!settings.Current.Enabled) return false;
@@ -148,7 +155,7 @@ internal sealed class AiGateway(
         var candidates = router.Candidates(capability);
         if (candidates.Count == 0) throw Rejected(caller, Cap(capability), new AiUnavailableException("مدلی برای این کار تعریف نشده است؛ مدیر سامانه باید مدل را راه‌اندازی کند."));
         var cost = TokenEstimator.Estimate(request.Messages) + Math.Min(request.MaxTokens, 32_768);
-        var item = new ChatWork(request, capability, caller, cost, request.Timeout ?? s.TimeoutFor(caller.Priority), visible, ct)
+        var item = new ChatWork(request, capability, caller, cost, Limit(request.Timeout ?? s.TimeoutFor(caller.Priority)), visible, ct)
         {
             OnStatus = static (w, st) => ((ChatWork)w).EmitQueue(st),
             OnFinished = Finished,
@@ -185,6 +192,9 @@ internal sealed class AiGateway(
 
     // ------------------------------------------------------------------------------------------------ embeddings, rerank
 
+    /// <summary>The feature whose embeddings are of searches; every other one's are of documents.</summary>
+    private const string SearchFeature = "docs.search";
+
     public async Task<float[][]> Embed(IReadOnlyList<string> texts, AiCaller caller, CancellationToken ct = default)
     {
         if (texts.Count == 0) return [];
@@ -193,7 +203,7 @@ internal sealed class AiGateway(
         await Admit(caller, s, "embed", ct);
         var candidates = router.Candidates(AiCapability.Embed);
         if (candidates.Count == 0) throw Rejected(caller, "embed", new AiUnavailableException("مدل embedding تعریف نشده است."));
-        var timeout = s.TimeoutFor(caller.Priority);
+        var timeout = Limit(s.TimeoutFor(caller.Priority));
         var size = Math.Clamp(s.EmbedBatchSize, 1, 512);
         var items = new List<EmbedWork>();
         try
@@ -201,7 +211,10 @@ internal sealed class AiGateway(
             for (var i = 0; i < texts.Count; i += size)
             {
                 var part = texts.Skip(i).Take(size).Select(t => string.IsNullOrEmpty(t) ? " " : t).ToList();
-                var w = new EmbedWork(part, caller, part.Sum(TokenEstimator.Estimate), timeout, ct) { OnFinished = Finished, Candidates = candidates };
+                var w = new EmbedWork(part, caller, part.Sum(TokenEstimator.Estimate), timeout, ct)
+                {
+                    OnFinished = Finished, Candidates = candidates, Query = caller.Feature == SearchFeature,
+                };
                 Enqueue(w);
                 items.Add(w);
             }
@@ -223,7 +236,7 @@ internal sealed class AiGateway(
         var candidates = router.Candidates(AiCapability.Rerank);
         if (candidates.Count == 0) throw new AiUnavailableException("مدل rerank تعریف نشده است.");
         var cost = TokenEstimator.Estimate(query) * documents.Count + documents.Sum(TokenEstimator.Estimate);
-        var w = new RerankWork(query, documents, caller, cost, s.TimeoutFor(caller.Priority), ct) { OnFinished = Finished, Candidates = candidates };
+        var w = new RerankWork(query, documents, caller, cost, Limit(s.TimeoutFor(caller.Priority)), ct) { OnFinished = Finished, Candidates = candidates };
         Enqueue(w);
         try { return await w.Result; }
         finally { if (!w.IsFinished) Abandon(w); }

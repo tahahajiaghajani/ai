@@ -451,7 +451,7 @@ public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEma
         foreach (var b in found)
         {
             byte[] content;
-            try { content = await File.ReadAllBytesAsync(blobs.PathOf(b), ct); }
+            try { content = await File.ReadAllBytesAsync(blobs.PathOf(await blobs.Here(b, ct)), ct); }
             catch (IOException e)
             {
                 log.LogWarning(e, "file {Blob} of notification {Notification} could not be read for its email", b.Id, n.Id);

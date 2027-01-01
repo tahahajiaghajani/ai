@@ -34,11 +34,13 @@ public static class ServerHost
 {
     public static WebApplication Build(string[] args, RavalOptions options, Action<IServiceCollection>? configure = null, Action<WebApplicationBuilder>? builderHook = null)
     {
+        // the web edition (App/Web/WebHost.cs): the same server, paused between requests, on a host and a database of others
+        var web = options.Web.Enabled;
         Directory.CreateDirectory(options.DataDir);
-        Directory.CreateDirectory(options.LogsDir);
+        if (!web) Directory.CreateDirectory(options.LogsDir);
         // a restore asked on the Operations page («بازگردانی از فایل») is applied before anything is built: the database it
         // replaces is not opened yet, and a master key it adopts is the one every service starts with
-        if (Raval.Modules.Admin.StagedRestore.HasPending(options)) Raval.Modules.Admin.StagedRestore.ApplyPending(options).GetAwaiter().GetResult();
+        if (!web && Raval.Modules.Admin.StagedRestore.HasPending(options)) Raval.Modules.Admin.StagedRestore.ApplyPending(options).GetAwaiter().GetResult();
         var webRoot = options.Server.WebRoot ?? Path.Combine(AppContext.BaseDirectory, "wwwroot");
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -47,7 +49,7 @@ public static class ServerHost
             WebRootPath = Directory.Exists(webRoot) ? webRoot : null,
         });
         builder.Host.UseWindowsService(o => o.ServiceName = AppInfo.ServiceName);
-        builder.Host.UseSerilog((_, cfg) => ServerLog.Configure(cfg, options.LogsDir));
+        builder.Host.UseSerilog((_, cfg) => ServerLog.Configure(cfg, web ? null : options.LogsDir));
 
         ConfigureKestrel(builder, options);
         builderHook?.Invoke(builder);
@@ -131,11 +133,17 @@ public static class ServerHost
         var modules = ModuleLoader.Discover();
         foreach (var m in modules) m.ConfigureServices(s, options);
         s.TryAddSingleton<IAiGateway, NullAiGateway>();
+        if (web) Raval.App.Web.WebHost.ConfigureServices(s);
         configure?.Invoke(s);
 
         var app = builder.Build();
         app.UseRavalErrors();
-        if (TrustedProxies(options.Server.TrustedProxies) is { } forwarded) app.UseForwardedHeaders(forwarded);
+        if (web)
+        {
+            app.Use(Raval.App.Web.WebHost.Client);
+            app.Use(Raval.App.Web.WebHost.Streamed);
+        }
+        else if (TrustedProxies(options.Server.TrustedProxies) is { } forwarded) app.UseForwardedHeaders(forwarded);
         app.UseResponseCompression();
         app.Use(SecurityHeaders.Middleware);
         if (options.Server.HttpsPort > 0)
@@ -162,22 +170,38 @@ public static class ServerHost
                 {
                     // hashed assets are immutable; index.html must always be revalidated
                     c.Context.Response.Headers.CacheControl = c.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase)
-                        ? "no-cache" : c.Context.Request.Path.StartsWithSegments("/assets") ? "public, max-age=31536000, immutable" : "public, max-age=3600";
+                        ? "no-cache" : c.Context.Request.Path.StartsWithSegments("/assets") ? "public, max-age=31536000, immutable"
+                        : web ? Raval.App.Web.WebHost.StaticFiles : "public, max-age=3600";
                 },
             });
+        }
+        if (web)
+        {
+            // the pages are served at once; the API waits for the database to be ready, and no request is answered from what
+            // another process has changed since
+            app.Use(app.Services.GetRequiredService<Raval.App.Web.WebStart>().Gate);
+            app.Use(app.Services.GetRequiredService<Raval.App.Web.WebWork>().Timer);
+            app.Use(app.Services.GetRequiredService<Raval.App.Web.WebCaches>().Middleware);
+            app.Use(app.Services.GetRequiredService<Raval.App.Web.WebWork>().Middleware);
         }
         app.UseRouting();
         app.UseAuthentication();
         app.UseMiddleware<ActiveRequestMiddleware>();
         app.UseMiddleware<DbPathMiddleware>();
         app.UseMiddleware<RequestGuardMiddleware>();
+        if (web)
+        {
+            app.Use(Raval.App.Web.WebHost.Here);
+            app.Use(app.Services.GetRequiredService<Raval.App.Web.WebUploads>().Middleware);
+        }
         app.UseRateLimiter();
         app.UseAuthorization();
         app.UseMiddleware<NotifierFlushMiddleware>();
 
         var api = app.MapGroup("/api");
         foreach (var m in modules) m.MapEndpoints(api);
-        app.MapHub<LiveHub>(LiveHub.Path);
+        // a connection held open would keep the web edition's process running all day: its browsers ask for the news
+        if (!web) app.MapHub<LiveHub>(LiveHub.Path);
         app.MapFallback(async ctx =>
         {
             if (ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/hubs"))

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -188,11 +189,12 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
     private async Task Dump(string file, CancellationToken ct)
     {
         var o = options.Db;
+        var (host, port) = o.SessionAddress();
         var psi = new ProcessStartInfo(PgDumpPath(options))
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
         };
-        foreach (var a in new[] { "--format=custom", "--compress=6", "--no-password", "--host", o.Host, "--port", o.Port.ToString(), "--username", o.Username,
+        foreach (var a in new[] { "--format=custom", "--compress=6", "--no-password", "--host", host, "--port", port.ToString(CultureInfo.InvariantCulture), "--username", o.Username,
                      "--dbname", o.Database, "--file", file })
             psi.ArgumentList.Add(a);
         psi.Environment["PGPASSWORD"] = o.Password ?? "";

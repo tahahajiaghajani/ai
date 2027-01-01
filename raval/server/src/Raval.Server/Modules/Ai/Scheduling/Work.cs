@@ -176,6 +176,8 @@ internal sealed class EmbedWork(IReadOnlyList<string> texts, AiCaller caller, lo
 {
     public override WorkKind Kind => WorkKind.Embed;
     public IReadOnlyList<string> Texts { get; } = texts;
+    /// <summary>The texts are what someone searches for, not documents: some models embed the two differently.</summary>
+    public bool Query { get; init; }
     private readonly TaskCompletionSource<float[][]> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
     /// <summary>What the caller awaits: the vectors once the call is counted, or its failure. Only the scheduler completes
     /// it, when it ends the call (an executor stores the vectors with <see cref="SetResult"/>).</summary>

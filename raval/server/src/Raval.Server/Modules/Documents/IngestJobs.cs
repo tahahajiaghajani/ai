@@ -110,6 +110,7 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
             try
             {
                 if (blob is null) throw new ExtractionException("فایل این نسخه در مخزن پیدا نشد.");
+                await blobs.Here(blob, ct);
                 x = await Task.Run(() =>
                 {
                     using var stream = blobs.Open(blob);

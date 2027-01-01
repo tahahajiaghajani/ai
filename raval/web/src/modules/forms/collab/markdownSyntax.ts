@@ -86,7 +86,7 @@ export function parseMarkdown(text: string): MdBlock[] {
 }
 
 /** Bold or italics starting at `i` (a «*» or «_»), if the marks there open and close one. */
-function emphasis(s: string, i: number, links: boolean): { node: MdInline; end: number } | null {
+function emphasis(s: string, i: number, links: Links): { node: MdInline; end: number } | null {
   const mark = s[i];
   if (i > 0 && WORDISH.test(s[i - 1])) return null;
   if (s[i + 1] === mark) {
@@ -110,8 +110,13 @@ const BARE = /^https?:\/\/[^\s<>"'()[\]]+/i;
 /** Punctuation that ends a sentence after a bare address rather than belonging to it. */
 const TRAILING = /[.,;:!?،؛»«]+$/;
 
-/** One line's text, marks and links (none inside a link's own text when `links` is false). */
-export function parseInline(s: string, links = true): MdInline[] {
+/** Which links a text may have: those safeHref allows, none (inside a link's own text), or what a page of ours decides
+ *  (the setup guide also has links to its own sections: lib/markdownDoc.ts). */
+export type Links = boolean | ((address: string) => string | null);
+
+/** One line's text, marks and links. */
+export function parseInline(s: string, links: Links = true): MdInline[] {
+  const allowed = typeof links === "function" ? links : safeHref;
   const out: MdInline[] = [];
   let buf = "";
   const flush = () => {
@@ -131,7 +136,7 @@ export function parseInline(s: string, links = true): MdInline[] {
     }
     if (links && c === "[") {
       const m = LINK.exec(s.slice(i));
-      const href = m ? safeHref(m[2]) : null;
+      const href = m ? allowed(m[2]) : null;
       if (m && href) {
         flush();
         out.push({ type: "link", href, children: parseInline(m[1], false) });

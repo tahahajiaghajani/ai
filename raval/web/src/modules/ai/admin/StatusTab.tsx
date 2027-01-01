@@ -3,6 +3,7 @@ import { Alert, Button, Card, Col, Descriptions, Drawer, Empty, Popconfirm, Row,
 import { CaretRightOutlined, FileTextOutlined, PauseOutlined, RedoOutlined, SyncOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
+import { isWeb } from "@/app/edition";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { HARDWARE_TIERS } from "@/modules/admin/shared";
@@ -42,9 +43,9 @@ export function StatusTab() {
   return (
     <Space orientation="vertical" size={16} style={{ width: "100%" }}>
       {!o.status.enabled && <Alert type="warning" showIcon title="هوش مصنوعی در تنظیمات خاموش است؛ همهٔ قابلیت‌ها مسیر بدون هوش مصنوعی را دنبال می‌کنند." />}
-      {!o.runtime.enabled && <Alert type="info" showIcon title="موتور محلی در raval.json خاموش است (ai.runtime = off)؛ فقط سرویس‌های مدل بیرونی به کار می‌روند." />}
+      {!o.runtime.enabled && !isWeb() && <Alert type="info" showIcon title="موتور محلی در raval.json خاموش است (ai.runtime = off)؛ فقط سرویس‌های مدل بیرونی به کار می‌روند." />}
       <Row gutter={[16, 16]}>
-        <Col xs={24} lg={14}>
+        <Col xs={24} lg={isWeb() ? 24 : 14}>
           <Card title="قابلیت‌ها" size="small">
             <Table
               size="small"
@@ -66,7 +67,8 @@ export function StatusTab() {
             </Typography.Paragraph>
           </Card>
         </Col>
-        <Col xs={24} lg={10}>
+        {/* the web edition runs no model: neither the machine nor the local runtime is the administrator's */}
+        {!isWeb() && <Col xs={24} lg={10}>
           <Card title="سخت‌افزار و نمایهٔ منابع" size="small">
             <Descriptions
               size="small"
@@ -86,10 +88,10 @@ export function StatusTab() {
               ]}
             />
           </Card>
-        </Col>
+        </Col>}
       </Row>
 
-      <Card
+      {!isWeb() && <Card
         title="موتور محلی (llama.cpp)"
         size="small"
         extra={
@@ -159,7 +161,7 @@ export function StatusTab() {
                 </Tag>
               ))}
         </Typography.Paragraph>
-      </Card>
+      </Card>}
       <LogDrawer role={log} onClose={() => setLog(null)} />
     </Space>
   );

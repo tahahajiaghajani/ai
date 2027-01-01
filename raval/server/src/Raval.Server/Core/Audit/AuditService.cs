@@ -530,7 +530,7 @@ public sealed class AuditSealer(Db db, AuditService audit, ILogger<AuditSealer> 
         int count;
         var key = audit.Key;
         await using (var c = await db.OpenAsync(ct))
-        await using (var tx = await c.BeginTransactionAsync(ct))
+        await using (var tx = await db.BeginAsync(c, ct: ct))
         {
             if (wait) await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(@k)", new { k = LockKey }, ct));
             else if (!await c.ExecuteScalarAsync<bool>(tx.Cmd("select pg_try_advisory_xact_lock(@k)", new { k = LockKey }, ct))) return 0;

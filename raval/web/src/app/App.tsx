@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { App as AntApp, ConfigProvider } from "antd";
 import { createBrowserRouter, RouterProvider } from "react-router";
 import { AuthProvider } from "./auth";
@@ -7,13 +7,10 @@ import { AppShell } from "./AppShell";
 import { allPublicRoutes, allRoutes } from "./modules";
 import { NotFound } from "@/components/NotFound";
 import { persianPagerDigits } from "./pager";
+import { AppQueryClient } from "./queryClient";
 import { appConfig } from "./theme";
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: { staleTime: 15_000, refetchOnWindowFocus: false, retry: (n, e: any) => n < 2 && !(e?.status >= 400 && e?.status < 500) },
-  },
-});
+const queryClient = new AppQueryClient();
 
 const router = createBrowserRouter([
   // pages for anyone, signed in or not (a printed record's verification): no sign-in, no shell

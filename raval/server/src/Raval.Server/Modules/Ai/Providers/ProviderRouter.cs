@@ -9,11 +9,17 @@ namespace Raval.Modules.Ai.Providers;
 /// <summary>Where a target's calls go right now.</summary>
 internal sealed record TargetConnection(
     string TargetId, Guid ProviderId, string ProviderName, bool Managed, string Role, string Model, OpenAiClient Client,
-    bool External, int ContextTokens, ProviderCaps Caps, CircuitBreaker Breaker);
+    bool External, int ContextTokens, ProviderCaps Caps, CircuitBreaker Breaker)
+{
+    /// <summary>The provider has other models for the same work: one that is refused for a minute hands its calls to the next
+    /// instead of holding them.</summary>
+    public bool Chain { get; init; }
+}
 
 /// <summary>
 /// Turns the providers (ai.providers) and the bundled runtime's roles into scheduler targets — one per provider and
-/// model role — and answers which targets may serve a capability, in fallback order: the providers' order, the
+/// model role, and one for each model of a provider's chain (<see cref="ProviderOptions.ChatFallbacks"/>) — and answers
+/// which targets may serve a capability, in fallback order: the providers' order, a chain's order inside its provider, the
 /// large chat model before the normal one for ChatLarge, and for embeddings only targets running the same model
 /// as the primary (vectors of different models are not comparable). Each target has a circuit breaker.
 /// </summary>
@@ -96,7 +102,13 @@ internal sealed class ProviderRouter
                 // an edited provider (another server, another model, another JSON setting) learns its capabilities afresh
                 foreach (var p in providers)
                 {
-                    if (_capsOf.TryGetValue(p.Id, out var seen) && seen != p.UpdatedAt) _caps.TryRemove(p.Id, out _);
+                    if (_capsOf.TryGetValue(p.Id, out var seen) && seen != p.UpdatedAt)
+                    {
+                        _caps.TryRemove(p.Id, out _);
+                        // and its models are asked again: a new key has quotas of its own (every server hears of the change)
+                        foreach (var (id, breaker) in _breakers)
+                            if (id.StartsWith(p.Id.ToString("N") + ":", StringComparison.Ordinal)) breaker.Reset();
+                    }
                     _capsOf[p.Id] = p.UpdatedAt;
                 }
                 foreach (var (model, size) in dims) _dims[model] = size;
@@ -118,7 +130,7 @@ internal sealed class ProviderRouter
 
     private static TargetAvailability FromBreaker(CircuitBreaker b, string provider) => b.State switch
     {
-        BreakerState.Open => TargetAvailability.Unavailable($"سرویس «{provider}» موقتاً قطع است؛ {b.RetryInSeconds} ثانیهٔ دیگر دوباره امتحان می‌شود."),
+        BreakerState.Open => TargetAvailability.Unavailable(b.RestMessage ?? $"سرویس «{provider}» موقتاً قطع است؛ {b.RetryInSeconds} ثانیهٔ دیگر دوباره امتحان می‌شود."),
         BreakerState.HalfOpen => new TargetAvailability(TargetState.Ready, Probe: true),
         _ => TargetAvailability.Ready,
     };
@@ -141,7 +153,7 @@ internal sealed class ProviderRouter
                         var id = "managed:" + role;
                         var breaker = Breaker(id);
                         var name = p.Name;
-                        specs.Add(new TargetSpec(id, p.Id.ToString(), p.Name, role, KindOf(role), view.Model.Name, view.Parallel, p.Priority,
+                        specs.Add(new TargetSpec(id, p.Id.ToString(), p.Name, role, KindOf(role), view.Model.Name, view.Parallel, GroupOf(p, 0),
                             role == ModelRoles.Embed ? Math.Max(1, s.EmbedBatchSize) : 1, role is ModelRoles.Chat or ModelRoles.ChatLarge, false)
                         {
                             Availability = () =>
@@ -158,19 +170,23 @@ internal sealed class ProviderRouter
                 if (string.IsNullOrWhiteSpace(p.BaseUrl)) continue;
                 foreach (var role in ModelRoles.All)
                 {
-                    var model = p.Models.For(role);
-                    if (string.IsNullOrWhiteSpace(model)) continue;
-                    var id = $"{p.Id:N}:{role}";
-                    var breaker = Breaker(id);
-                    var name = p.Name;
-                    // "concurrent requests" is the server's: one GPU box hosting the chat and the embedding model takes that
-                    // many in all, not that many per model (ProviderCapacity is shared by the provider's targets)
-                    specs.Add(new TargetSpec(id, p.Id.ToString(), p.Name, role, KindOf(role), model, Math.Max(1, p.MaxConcurrency), p.Priority,
-                        role == ModelRoles.Embed ? Math.Max(1, s.EmbedBatchSize) : 1, role is ModelRoles.Chat or ModelRoles.ChatLarge, p.Options.External)
+                    var models = ModelsOf(p, role);
+                    for (var place = 0; place < models.Count; place++)
                     {
-                        Availability = () => FromBreaker(breaker, name),
-                        ProviderCapacity = Math.Max(1, p.MaxConcurrency),
-                    });
+                        var id = TargetId(p, role, models[place]);
+                        var breaker = Breaker(id);
+                        var name = p.Name;
+                        // "concurrent requests" is the server's: one GPU box hosting the chat and the embedding model takes that
+                        // many in all, not that many per model (ProviderCapacity is shared by the provider's targets)
+                        specs.Add(new TargetSpec(id, p.Id.ToString(), p.Name, role, KindOf(role), models[place], Math.Max(1, p.MaxConcurrency), GroupOf(p, place),
+                            role == ModelRoles.Embed ? Math.Max(1, s.EmbedBatchSize) : 1, role is ModelRoles.Chat or ModelRoles.ChatLarge, p.Options.External)
+                        {
+                            Availability = () => FromBreaker(breaker, name),
+                            ProviderCapacity = Math.Max(1, p.MaxConcurrency),
+                        });
+                        // Google is asked for vectors of one size, so it is known before the first answer
+                        if (role == ModelRoles.Embed && GoogleApi.Is(p)) _dims[models[place]] = GoogleApi.Dimensions;
+                    }
                 }
             }
             var embedModel = specs.FirstOrDefault(t => t.Role == ModelRoles.Embed)?.Model;
@@ -179,6 +195,22 @@ internal sealed class ProviderRouter
         try { Changed?.Invoke(); } catch (Exception e) { _log.LogWarning(e, "router change listener failed"); }
         ProbeEmbeddingDimensions();
     }
+
+    /// <summary>The models of a provider for a role, the first asked first.</summary>
+    internal static IReadOnlyList<string> ModelsOf(ProviderConfig p, string role)
+    {
+        if (p.Models.For(role) is not { } first || string.IsNullOrWhiteSpace(first)) return [];
+        return role == ModelRoles.Chat && p.Options.ChatFallbacks is { Count: > 0 } rest
+            ? [first, .. rest.Where(m => !string.IsNullOrWhiteSpace(m) && m != first).Distinct(StringComparer.Ordinal)] : [first];
+    }
+
+    /// <summary>A target's name. Google's carry the model: a quota used up is that model's, wherever it stands in the chain.</summary>
+    internal static string TargetId(ProviderConfig p, string role, string model) =>
+        GoogleApi.Is(p) || model != p.Models.For(role) ? $"{p.Id:N}:{role}:{model}" : $"{p.Id:N}:{role}";
+
+    /// <summary>The place of a model in the order calls are offered: by the provider's, then by the chain's.</summary>
+    private static int GroupOf(ProviderConfig p, int place) => p.Priority * GroupsPerProvider + place;
+    private const int GroupsPerProvider = 100;
 
     /// <summary>Targets that may serve <paramref name="capability"/>, in fallback order (group ascending).</summary>
     public IReadOnlyList<Candidate> Candidates(AiCapability capability)
@@ -214,21 +246,21 @@ internal sealed class ProviderRouter
                 new OpenAiClient(_local, $"http://127.0.0.1:{view.Port}", view.ApiKey, ProviderFlavor.LlamaCpp),
                 false, view.ContextPerSlot, Caps(p.Id), Breaker(targetId));
         }
-        var model = p.Models.For(spec.Role);
-        if (model is null || p.BaseUrl is null) return null;
-        OpenAiClient client;
-        try { client = new OpenAiClient(p.Options.UseProxy ? _proxied : _direct, p.BaseUrl, p.ApiKey, ProviderFlavor.OpenAi); }
-        catch (ProviderException) { return null; }
+        if (spec.Model is not { } model || ClientFor(p) is not { } client) return null;
         var caps = Caps(p.Id);
         caps.Mode = p.Options.JsonSchema is "on" or "off" ? p.Options.JsonSchema : "auto";
-        return new TargetConnection(targetId, p.Id, p.Name, false, spec.Role, model, client, p.Options.External, p.Options.ContextTokens, caps, Breaker(targetId));
+        return new TargetConnection(targetId, p.Id, p.Name, false, spec.Role, model, client, p.Options.External, p.Options.ContextTokens, caps, Breaker(targetId))
+        {
+            Chain = spec.Role == ModelRoles.Chat && p.Options.ChatFallbacks is { Count: > 0 },
+        };
     }
 
-    /// <summary>A client for a provider outside the scheduler (connection test).</summary>
+    /// <summary>A client for a provider's own server (null: its address is no address). The connection test calls it outside
+    /// the scheduler.</summary>
     public OpenAiClient? ClientFor(ProviderConfig p)
     {
         if (p.IsManaged) return null;
-        try { return new OpenAiClient(p.Options.UseProxy ? _proxied : _direct, p.BaseUrl ?? "", p.ApiKey, ProviderFlavor.OpenAi); }
+        try { return new OpenAiClient(p.Options.UseProxy ? _proxied : _direct, p.BaseUrl ?? "", p.ApiKey, GoogleApi.Is(p) ? ProviderFlavor.Google : ProviderFlavor.OpenAi); }
         catch (ProviderException) { return null; }
     }
 
@@ -259,10 +291,32 @@ internal sealed class ProviderRouter
     /// </summary>
     private void ProbeEmbeddingDimensions()
     {
+        if (StartProbe() is { } probe) _probe = probe;
+    }
+
+    /// <summary>The question on its way, or the last one (null: none was needed).</summary>
+    private volatile Task? _probe;
+
+    /// <summary>
+    /// Waits (<see cref="Patience"/> at most) until the size of the embedding model's vectors is known. For the web edition,
+    /// whose process the host pauses once the request that saved a provider is answered: a question still on its way then
+    /// would be lost. Elsewhere nothing waits.
+    /// </summary>
+    public async Task EmbeddingSizeLearned(CancellationToken ct)
+    {
+        if (!WaitsForProbe || _probe is not { IsCompleted: false } probe) return;
+        try { await probe.WaitAsync(Patience, ct); } catch (TimeoutException) { }
+    }
+
+    internal bool WaitsForProbe { get; init; }
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
+
+    private Task? StartProbe()
+    {
         var st = _state;
-        if (st.EmbeddingModel is not { } model || EmbeddingDimensions > 0) return;
+        if (st.EmbeddingModel is not { } model || EmbeddingDimensions > 0) return null;
         var now = _time.GetUtcNow();
-        if (_dimsProbe.TryGetValue(model, out var after) && now < after) return;
+        if (_dimsProbe.TryGetValue(model, out var after) && now < after) return null;
         TargetConnection? conn = null;
         foreach (var spec in st.Specs.Where(t => t.Role == ModelRoles.Embed && t.Model == model))
             if (Connection(spec.Id) is { Managed: false } c)
@@ -270,17 +324,17 @@ internal sealed class ProviderRouter
                 conn = c;
                 break;
             }
-        if (conn is null) return;
+        if (conn is null) return null;
         // a question in flight blocks others until it ends (then: known, or retried after a minute)
         _dimsProbe[model] = now + TimeSpan.FromMinutes(10);
-        _ = Task.Run(async () =>
+        return Task.Run(async () =>
         {
             var retry = _time.GetUtcNow() + TimeSpan.FromMinutes(1);
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
                 var (vectors, _) = await conn.Client.Embed(conn.Model, ["اندازهٔ بردار"], cts.Token);
-                if (vectors.Length > 0) LearnDims(model, vectors[0].Length);
+                if (vectors.Length > 0) await LearnDims(model, vectors[0].Length);
             }
             catch (Exception e) { _log.LogInformation("embedding size of {Model} on {Provider} not learned yet: {Error}", model, conn.ProviderName, e.Message); }
             finally { _dimsProbe[model] = retry; }
@@ -288,11 +342,12 @@ internal sealed class ProviderRouter
     }
 
     /// <summary>Remembers the size of a model's vectors (first answer, or a size change after a model swap).</summary>
-    public void LearnDims(string model, int dims)
+    /// <returns>its keeping in the database (once per size: a failure there is logged, never thrown)</returns>
+    public Task LearnDims(string model, int dims)
     {
-        if (dims <= 0 || _dims.TryGetValue(model, out var known) && known == dims) return;
+        if (dims <= 0 || _dims.TryGetValue(model, out var known) && known == dims) return Task.CompletedTask;
         _dims[model] = dims;
-        _ = Task.Run(async () =>
+        return Task.Run(async () =>
         {
             try
             {

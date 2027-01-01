@@ -23,11 +23,12 @@ public sealed class ReportCatalogTests(TestApp app) : IClassFixture<TestApp>
     private async Task OnAnotherServer(Func<WebApplication, Task> use)
     {
         var o = app.Options;
+        var server = new Npgsql.NpgsqlConnectionStringBuilder(TestDb.ServerConnection); // directly: it listens (RAVAL_TEST_POOLER)
         var options = new RavalOptions
         {
             DataDir = o.DataDir + "-other",
             ConfigFile = Path.Combine(o.DataDir + "-other", "raval.json"),
-            Db = { Host = o.Db.Host, Port = o.Db.Port, Database = o.Db.Database, Username = o.Db.Username, Password = o.Db.Password },
+            Db = { Host = server.Host!, Port = server.Port, Database = o.Db.Database, Username = server.Username!, Password = server.Password },
             Security = { MasterKey = o.Security.MasterKey, WindowsAuth = false },
             Server = { HttpPort = 0, HttpsPort = 0 },
             Ai = { Runtime = "off" },
