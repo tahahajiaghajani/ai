@@ -101,6 +101,8 @@ settings (twice that per person) and are thrown away after an hour.
 Backups, hardware, the key's escrow, antivirus, Active Directory, Windows sign-in, the bundled models and their files:
 their endpoints answer 409 `not_in_web_edition`, and the web app leaves their pages out (`isWeb()`,
 `web/src/app/edition.ts`). Backups are Supabase's, or the owner's own `pg_dump` on port 5432 (the guide's section 6).
+Demo mode has nobody to sign in (its accounts come with the demo package, which only a server of one's own restores): its
+settings are not shown, and no page asks for its accounts.
 
 Nobody is ever at the server's console (`WebHost.Client`): the client's address is the one the host's proxy names, and a
 loopback one is never believed. In place of `raval reset-admin` and `raval reset-security`, the owner of the database runs

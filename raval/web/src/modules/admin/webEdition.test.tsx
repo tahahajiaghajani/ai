@@ -91,6 +91,24 @@ describe("the administration in the web edition", () => {
     expect(tabs((await open()).div)).toEqual(["سیاست امنیتی", "دسترسی اضطراری", "نشست‌ها", "توکن‌های API"]);
   });
 
+  it("asks nothing of a domain, a demo or the server's own console in the security policy", async () => {
+    fakeApi({ "GET /admin/settings/security": () => ({}), "GET /admin/settings/identity": () => ({}), "GET /admin/settings/sharing": () => ({}), "GET /admin/settings/demo": () => ({}) });
+    const text = async () => {
+      const page = await renderRoutes([{ path: "/admin/security", element: <SecurityPage /> }], "/admin/security");
+      await waitFor(() => page.div.textContent!.includes("نشانی‌های مجاز"), "the policy");
+      const t = page.div.textContent!;
+      await page.unmount();
+      return t;
+    };
+    const own = ["ورود با حساب محلی مجاز است", "حالت نمایشی", "localhost"];
+    const server = await text();
+    for (const s of own) expect(server).toContain(s);
+    setEdition("web");
+    const web = await text();
+    for (const s of own) expect(web).not.toContain(s);
+    expect(web).toContain("تفکیک وظایف مدیران سامانه");
+  });
+
   it("explains itself and not a server's command line in the help", async () => {
     fakeApi({ "GET /permission-levels": () => [] });
     const text = async () => {

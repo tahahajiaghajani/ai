@@ -4,6 +4,7 @@
 // the pieces shows.
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiError } from "@/app/api";
+import { isWeb } from "@/app/edition";
 import { normalize } from "@/lib/persian";
 
 export interface DemoAccount {
@@ -33,11 +34,13 @@ export interface DemoInfo {
 /** The query of GET /api/auth/demo; the «حالت نمایشی» settings card refreshes it after a save. */
 export const DEMO_QUERY_KEY = ["demo"] as const;
 
-/** Demo mode as the server tells it: its notice and accounts, or null while it is off (404). */
+/** Demo mode as the server tells it: its notice and accounts, or null while it is off (404). The web edition has none to ask
+ *  for (its accounts come with the demo package, which only a server of one's own restores). */
 export function useDemo() {
   return useQuery({
     queryKey: DEMO_QUERY_KEY,
     queryFn: async (): Promise<DemoInfo | null> => {
+      if (isWeb()) return null;
       try {
         return await api.get<DemoInfo>("/auth/demo");
       } catch (e) {

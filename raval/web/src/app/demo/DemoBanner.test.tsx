@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DemoBanner } from "./DemoBanner";
 import { noticeAfterTitle } from "./demo";
+import { setEdition } from "@/app/edition";
 import { fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
 
 describe("the demo banner", () => {
@@ -20,6 +21,20 @@ describe("the demo banner", () => {
     expect(page.div.querySelector("[role=status]")).toBeNull();
     expect(page.div.textContent).toBe("");
     await page.unmount();
+  });
+
+  it("asks nothing in the web edition, which has no demo mode", async () => {
+    setEdition("web");
+    try {
+      const calls = fakeApi({});
+      const page = await renderRoutes([{ path: "*", element: <DemoBanner /> }], "/");
+      await waitFor(() => page.client.getQueryState(["demo"])?.status === "success", "the answer");
+      expect(calls).toEqual([]);
+      expect(page.div.textContent).toBe("");
+      await page.unmount();
+    } finally {
+      setEdition("server");
+    }
   });
 
   it("says it is the demo version, with the notice", async () => {
