@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { setEdition } from "@/app/edition";
 import { allNav } from "@/app/modules";
 import { button, click, fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
+import AdminHome from "./pages/AdminHome";
 import HelpPage from "./pages/Help";
 import OperationsPage from "./pages/Operations";
 import SecurityPage from "./pages/Security";
@@ -44,6 +45,29 @@ describe("the administration in the web edition", () => {
     expect(web.div.textContent).toContain("APP_SECRET");
     expect(web.div.querySelector("a[href='/admin/setup-guide#backup']")).toBeTruthy();
     expect(calls).toEqual([]); // nothing asks for the backups of a server of one's own
+  });
+
+  it("speaks of no backup and no machine of its own on its home and health pages", async () => {
+    fakeApi({
+      "GET /admin/overview": () => ({ users: {}, lastBackup: null, lastAuditCheck: null }),
+      "GET /admin/health": () => ({ status: "ok", version: "1.0.0", machine: "1df91a9bd51f", uptimeSeconds: 60, checks: [] }),
+    });
+    const text = async (path: string, element: React.ReactElement, until: string) => {
+      const page = await renderRoutes([{ path, element }], path);
+      await waitFor(() => page.div.textContent!.includes(until), until);
+      const t = page.div.textContent!;
+      await page.unmount();
+      return t;
+    };
+    const home = () => text("/admin", <AdminHome />, "رویدادنگار");
+    const health = () => text("/admin/ops", <OperationsPage />, "وضعیت کلی");
+    expect(await home()).toContain("آخرین پشتیبان");
+    expect(await health()).toContain("1df91a9bd51f");
+    setEdition("web");
+    expect(await home()).not.toContain("پشتیبان");
+    const web = await health();
+    expect(web).toContain("نسخهٔ 1.0.0");
+    expect(web).not.toContain("1df91a9bd51f");
   });
 
   it("keeps the thresholds it does not show as they are", async () => {

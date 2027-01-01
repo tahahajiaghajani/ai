@@ -51,13 +51,14 @@ export function StatusTab() {
               size="small"
               rowKey="capability"
               pagination={false}
+              scroll={{ x: true }}
               dataSource={o.status.capabilities}
               columns={[
                 { title: "قابلیت", render: (_, c) => CAPABILITY_LABELS[c.capability] },
                 { title: "وضعیت", render: (_, c) => <Tag color={c.available ? stateColor(c.state) : "red"}>{c.available ? stateLabel(c.state) : "در دسترس نیست"}</Tag> },
                 { title: "مدل", render: (_, c) => (c.model ? <span className="ltr">{c.model}</span> : "—") },
                 { title: "سرویس", dataIndex: "provider", render: (v) => v ?? "—" },
-                { title: "توضیح", dataIndex: "message", render: (v) => <Typography.Text type="secondary">{v}</Typography.Text> },
+                { title: "توضیح", dataIndex: "message", render: (v) => v && <div className="muted" style={{ minWidth: 200 }}>{v}</div> },
               ]}
             />
             <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 0, fontSize: 12 }}>

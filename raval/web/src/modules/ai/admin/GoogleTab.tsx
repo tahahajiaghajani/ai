@@ -100,7 +100,7 @@ export function GoogleTab() {
   const on = connected && d.provider!.enabled && d.aiEnabled && d.allowed;
   return (
     <Space orientation="vertical" size={16} style={{ width: "100%" }}>
-      <Card size="small" title={<Space>اتصال به <span className="ltr">Google AI Studio</span>{connected ? <Tag color={on ? "green" : "default"}>{on ? "وصل" : "خاموش"}</Tag> : <Tag>وصل نشده</Tag>}</Space>}
+      <Card size="small" title={<Space><span className="ltr">Google AI Studio</span>{connected ? <Tag color={on ? "green" : "default"}>{on ? "وصل" : "خاموش"}</Tag> : <Tag>وصل نشده</Tag>}</Space>}
         extra={<Link to={guidePath("google")}>راهنمای گام‌به‌گام</Link>}>
         <Form form={form} layout="vertical" style={{ maxWidth: 760 }} disabled={busy !== null} onFinish={() => submit(true)}>
           <Form.Item name="apiKey" label="کلید API" rules={[{ required: !connected, message: "کلید API را بگذارید." }]}
@@ -152,17 +152,17 @@ export function GoogleTab() {
           <Table size="small" rowKey={(t) => `${t.role}:${t.model}`} pagination={false} scroll={{ x: true }} dataSource={d.targets}
             columns={[
               { title: "کار", render: (_, t) => CAPABILITY_LABELS[t.role] },
-              { title: "مدل", render: (_, t) => <span className="ltr">{t.model}</span> },
+              { title: "مدل", render: (_, t) => <span className="ltr" style={{ whiteSpace: "nowrap" }}>{t.model}</span> },
               {
                 title: "وضعیت",
                 render: (_, t) => (
-                  <Space size={4}>
+                  <Space size={4} style={{ whiteSpace: "nowrap" }}>
                     <Tag color={STATE[t.state]?.color}>{STATE[t.state]?.label ?? t.state}</Tag>
                     {t.until && <Typography.Text type="secondary">تا {formatJalali(t.until, true)}</Typography.Text>}
                   </Space>
                 ),
               },
-              { title: "آخرین خطا", render: (_, t) => <Typography.Text type="secondary">{t.lastError}</Typography.Text> },
+              { title: "آخرین خطا", render: (_, t) => t.lastError && <div className="muted" style={{ minWidth: 200 }}>{t.lastError}</div> },
             ]} />
         </Card>
       )}

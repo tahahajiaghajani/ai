@@ -17,13 +17,13 @@ export function TestChecks({ checks }: { checks: ProviderTestResult["checks"] })
           render: (_, c) => (
             <>
               {c.name === "models" ? "کلید و فهرست مدل‌ها" : CAPABILITY_LABELS[c.name as keyof typeof CAPABILITY_LABELS] ?? c.name}
-              {c.model && <div className="ltr muted" style={{ fontSize: 12, textAlign: "start" }}>{c.model}</div>}
+              {c.model && <div style={{ fontSize: 12, whiteSpace: "nowrap" }}><span className="ltr muted">{c.model}</span></div>}
             </>
           ),
         },
         { title: "نتیجه", dataIndex: "ok", render: (v) => (v ? <Tag color="green">موفق</Tag> : <Tag color="red">ناموفق</Tag>) },
-        { title: "زمان", dataIndex: "ms", render: (v) => msText(v) },
-        { title: "جزئیات", dataIndex: "detail", render: (v) => <span dir="auto" style={{ fontSize: 12 }}>{v}</span> },
+        { title: "زمان", dataIndex: "ms", render: (v) => <span style={{ whiteSpace: "nowrap" }}>{msText(v)}</span> },
+        { title: "جزئیات", dataIndex: "detail", render: (v) => v && <div dir="auto" style={{ fontSize: 12, minWidth: 200 }}>{v}</div> },
       ]}
     />
   );

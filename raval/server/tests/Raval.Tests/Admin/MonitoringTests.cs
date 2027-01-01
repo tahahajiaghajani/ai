@@ -185,6 +185,15 @@ public class HealthRuleTests
         Assert.Equal(TimeSpan.FromMinutes(s.AiDownMinutes), chatDown.Delay);
         Assert.Equal("ai@M", chatDown.Key);
         Assert.Equal("ok", AlertRules.Ai(new AiStatus(true, [Cap(AiCapability.Chat, true)], 0, 0, "normal"), s, "M").Severity);
+
+        // the web edition brings no model along (no machine): one nobody has connected yet is no fault, one that is and does
+        // not answer is
+        AiCapabilityStatus Off(AiCapability c) => new(c, false, null, null, "off", null);
+        var none = new AiStatus(true, [Off(AiCapability.Chat), Off(AiCapability.Embed)], 0, 0, "normal");
+        var web = AlertRules.Ai(none, s, null);
+        Assert.Equal(("ai", "ok"), (web.Key, web.Severity));
+        Assert.Equal("critical", AlertRules.Ai(none, s, "M").Severity);
+        Assert.Equal("critical", AlertRules.Ai(new AiStatus(true, [Cap(AiCapability.Chat, false), Off(AiCapability.Embed)], 0, 0, "normal"), s, null).Severity);
     }
 
     [Fact]

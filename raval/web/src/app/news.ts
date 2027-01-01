@@ -11,7 +11,7 @@ interface News {
   /** more happened than was sent: as if everything had changed */
   missed: boolean;
   events: { id: number; type: string; data: any }[];
-  /** due work has waited a while: nobody, the timer included, asked for a pass over the queue */
+  /** work has waited a while: nobody asked for a pass over the queue (or, for its regular rounds, no timer does) */
   work: boolean;
 }
 

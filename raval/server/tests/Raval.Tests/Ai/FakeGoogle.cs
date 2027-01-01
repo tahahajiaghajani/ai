@@ -50,7 +50,7 @@ public sealed class FakeGoogle
         var body = req.Content is null ? null : JsonNode.Parse(await req.Content.ReadAsStringAsync(ct)) as JsonObject;
         if (path.StartsWith("/v1beta/openai/", StringComparison.Ordinal))
         {
-            if (req.Headers.Authorization?.ToString() != "Bearer " + Key) return Error(400, WrongKey, list: true);
+            if (req.Headers.Authorization?.ToString() != "Bearer " + Key) return Error(400, WrongKey, list: !path.EndsWith("/models", StringComparison.Ordinal));
             return path["/v1beta/openai/".Length..] switch
             {
                 "models" => Json(200, new { @object = "list", data = Models.Select(m => new { id = "models/" + m, @object = "model" }).ToArray() }),
@@ -61,7 +61,7 @@ public sealed class FakeGoogle
         const string models = "/v1beta/models/", embed = ":batchEmbedContents";
         if (!path.StartsWith(models, StringComparison.Ordinal) || !path.EndsWith(embed, StringComparison.Ordinal))
             return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("<html>404</html>", Encoding.UTF8, "text/html") };
-        if (!req.Headers.TryGetValues("x-goog-api-key", out var key) || key.Single() != Key) return Error(400, WrongKey, list: false);
+        if (!req.Headers.TryGetValues("x-goog-api-key", out var key) || key.Single() != Key) return Error(401, WrongKeyOfItsOwn, list: false);
         var model = path[models.Length..^embed.Length];
         Embeds.Enqueue((model, body!));
         if (Refusals.TryGetValue(model, out var refused)) return Error(refused.Status, refused.Error, list: false);
@@ -74,8 +74,11 @@ public sealed class FakeGoogle
         });
     }
 
-    private const string WrongKey = """
-        {"code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT", "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID", "domain": "googleapis.com"}]}
+    /// <summary>What Google answers to a key (AQ.…) that is not one: the compatible endpoint, and its own (read from the real
+    /// service, January 2027; the keys of old, AIza…, are refused with the two other texts of <c>GoogleTests.Refusals</c>).</summary>
+    public const string WrongKey = """{"code": 400, "message": "Invalid Auth key.", "status": "INVALID_ARGUMENT"}""";
+    private const string WrongKeyOfItsOwn = """
+        {"code": 401, "message": "API key not valid. Please pass a valid API key.", "status": "UNAUTHENTICATED", "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "ACCESS_TOKEN_TYPE_UNSUPPORTED", "metadata": {"service": "generativelanguage.googleapis.com"}}]}
         """;
 
     private HttpResponseMessage Chat(JsonObject body)

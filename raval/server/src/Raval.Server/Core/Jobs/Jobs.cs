@@ -270,4 +270,9 @@ public static class JobServiceExtensions
 }
 
 public sealed record JobHandlerRegistration(Type Type);
-public sealed record RecurringJob(string Kind, string Lane, TimeSpan? Every, Func<IServiceProvider, Task<string?>>? DailyAt, int Priority);
+public sealed record RecurringJob(string Kind, string Lane, TimeSpan? Every, Func<IServiceProvider, Task<string?>>? DailyAt, int Priority)
+{
+    /// <summary>What the dedupe key of a regular round's job starts with, and nobody else's (a run of the same kind someone
+    /// asked for has a key of its own, or none).</summary>
+    public const string Key = "recurring:";
+}

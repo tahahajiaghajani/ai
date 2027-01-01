@@ -1,12 +1,13 @@
 // The queue of the web edition (docs/spec/WEB.md). Its server works only while a request is there: a timer asks for a pass
-// over the queue once a minute, and the page of a person whose request queued work asks for one at once (the server marks
-// the answer of such a request with X-Raval-Work), so an import, a document's indexing or a process's next step starts
-// right away. On a server of one's own this does nothing.
+// over the queue once a minute, and the page of a person whose request queued work (or changed something a rule reads) asks
+// for one at once (the server marks the answer of such a request with X-Raval-Work), so an import, a document's indexing or
+// a process's next step starts right away. On a server of one's own this does nothing.
 import { isWeb } from "./edition";
 
 export const WORK_HEADER = "X-Raval-Work";
 
-/** The server's answer to a pass: jobs it ran, whether due work is left, seconds until asking again is worth it. */
+/** The server's answer to a pass: jobs it ran, whether due work is left, seconds until asking again is worth it. Its regular
+ *  rounds, some of which come every few seconds, count in none of them: the timer does those, or a page would never stop. */
 interface Passed {
   ran: number;
   more: boolean;

@@ -327,7 +327,7 @@ function FirstRunPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
           <Input.Password className="ltr" />
         </Form.Item>
         {!token && (
-          <Form.Item name="token" label={isWeb() ? <>کد راه‌اندازی (متغیر <span className="ltr">SETUP_TOKEN</span> در Vercel)</> : "کد راه‌اندازی (از فایل setup-url.txt پوشهٔ داده‌ها)"}>
+          <Form.Item name="token" label={isWeb() ? <span>کد راه‌اندازی (متغیر <span className="ltr">SETUP_TOKEN</span> در Vercel)</span> : "کد راه‌اندازی (از فایل setup-url.txt پوشهٔ داده‌ها)"}>
             <Input className="ltr" />
           </Form.Item>
         )}

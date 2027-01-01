@@ -35,6 +35,7 @@ public sealed class AutomationModule : IModule
         services.AddSingleton<RunQueue>();
         services.AddSingleton<RunLog>();
         services.AddSingleton<Dispatcher>();
+        if (options.Web.Enabled) services.AddSingleton<Raval.App.Web.IWebOutbox>(sp => sp.GetRequiredService<Dispatcher>());
         services.AddSingleton<Scheduler>();
         // scoped: notifications and the process engine are per request/job
         services.AddScoped<RuleRunner>();

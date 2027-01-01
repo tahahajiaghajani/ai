@@ -62,7 +62,7 @@
 
 ```bat
 set RAVAL_SETUP_CERT_PASSWORD=...
-Raval-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-install.log" ^
+Raval-Setup-1.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-install.log" ^
   /DATADIR="D:\RavalData" /HOST=raval.bank.local /HTTPSPORT=443 /HTTPPORT=80 /PGPORT=auto ^
   /AIPROFILE=auto /CERT="C:\certs\raval.pfx"
 set RAVAL_SETUP_CERT_PASSWORD=

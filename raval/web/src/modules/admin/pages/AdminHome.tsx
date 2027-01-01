@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { api } from "@/app/api";
 import { useAuth } from "@/app/auth";
+import { isWeb } from "@/app/edition";
 import { PageHeader } from "@/components/PageHeader";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
@@ -82,18 +83,21 @@ export default function AdminHome() {
             </Card>
           </Col>
           <Col xs={24} lg={12}>
-            <Card size="small" title="پشتیبان و رویدادنگار">
-              <Typography.Paragraph style={{ marginBottom: 4 }}>
-                آخرین پشتیبان:{" "}
-                {d.lastBackup ? (
-                  <>
-                    <Tag color={d.lastBackup.status === "ok" ? "green" : "red"}>{d.lastBackup.status === "ok" ? "موفق" : "ناموفق"}</Tag>
-                    {formatJalali(d.lastBackup.startedAt, true)}
-                  </>
-                ) : (
-                  <Tag color="orange">هنوز گرفته نشده</Tag>
-                )}
-              </Typography.Paragraph>
+            <Card size="small" title={isWeb() ? "رویدادنگار" : "پشتیبان و رویدادنگار"}>
+              {/* the web edition's database is backed up where it is */}
+              {!isWeb() && (
+                <Typography.Paragraph style={{ marginBottom: 4 }}>
+                  آخرین پشتیبان:{" "}
+                  {d.lastBackup ? (
+                    <>
+                      <Tag color={d.lastBackup.status === "ok" ? "green" : "red"}>{d.lastBackup.status === "ok" ? "موفق" : "ناموفق"}</Tag>
+                      {formatJalali(d.lastBackup.startedAt, true)}
+                    </>
+                  ) : (
+                    <Tag color="orange">هنوز گرفته نشده</Tag>
+                  )}
+                </Typography.Paragraph>
+              )}
               <Typography.Paragraph style={{ marginBottom: 0 }}>
                 آخرین بررسی زنجیرهٔ رویدادنگار:{" "}
                 {d.lastAuditCheck ? (

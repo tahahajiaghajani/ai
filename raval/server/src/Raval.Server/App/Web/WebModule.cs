@@ -25,12 +25,13 @@ public sealed class WebModule : IModule
         api.Group("/live", "web").MapGet("/", async (long? after, UserContext who, LiveFeed feed, JobWorker worker, CancellationToken ct) =>
         {
             var news = await feed.Read(who.Id, after, ct);
-            // work that has waited since before the browser's last look: no timer is set up, or the pass that should have
-            // taken it was cut short
-            return Results.Ok(new { last = news.Last, missed = news.Missed, events = news.Events, work = await worker.Waiting(TimeSpan.FromSeconds(10), ct) });
+            // work that has waited since before the browser's last look: the pass that should have taken it was cut short, or
+            // nobody asked for one — and regular rounds the timer should have come for long ago: none is set up
+            var work = await worker.Waiting(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(90), ct);
+            return Results.Ok(new { last = news.Last, missed = news.Missed, events = news.Events, work });
         });
 
-        api.Group("/work", "web").MapPost("/tick", async (WebWork work) => Results.Ok(await work.Run()));
+        api.Group("/work", "web").MapPost("/tick", async (WebWork work) => Results.Ok(await work.Run(wanted: true)));
 
         api.Group("/uploads", "web").MapPut("/{id:guid}/{n:int}", async (Guid id, int n, HttpContext http, UserContext who, WebUploads uploads, CancellationToken ct) =>
         {

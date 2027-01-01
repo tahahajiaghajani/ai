@@ -69,7 +69,7 @@ function Health() {
         <>
           <Space wrap style={{ marginBottom: 12 }}>
             <Tag color={HEALTH[d.status]?.color} style={{ fontSize: 14, padding: "2px 10px" }}>وضعیت کلی: {HEALTH[d.status]?.label}</Tag>
-            <span className="muted">نسخهٔ <Ltr>{d.version}</Ltr> · {d.machine} · روشن از {faNum(Math.round(d.uptimeSeconds / 3600))} ساعت پیش</span>
+            <span className="muted">نسخهٔ <Ltr>{d.version}</Ltr>{!isWeb() && <> · {d.machine} · روشن از {faNum(Math.round(d.uptimeSeconds / 3600))} ساعت پیش</>}</span>
             <Button size="small" icon={<ReloadOutlined />} onClick={() => q.refetch()} loading={q.isFetching}>بررسی دوباره</Button>
           </Space>
           <Row gutter={[12, 12]}>
@@ -101,7 +101,7 @@ function Alerts() {
   if (!items.length) return null;
   return (
     <Card size="small" title="هشدارها" style={{ marginBottom: 12 }}>
-      <Table size="small" rowKey="key" dataSource={items} pagination={{ pageSize: 10, hideOnSinglePage: true }}
+      <Table size="small" rowKey="key" dataSource={items} pagination={{ pageSize: 10, hideOnSinglePage: true }} scroll={{ x: 720 }}
         columns={[
           {
             title: "وضعیت",

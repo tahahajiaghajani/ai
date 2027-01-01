@@ -115,6 +115,8 @@ public class GoogleApiTests
     {
         { 400, """{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT", "details": [{"reason": "API_KEY_INVALID"}]}}""", ProviderErrorKind.Auth, false, "این کلید را نپذیرفت" },
         { 401, """[{"error": {"code": 401, "message": "Request had invalid authentication credentials.", "status": "UNAUTHENTICATED"}}]""", ProviderErrorKind.Auth, false, "تا یک دقیقه" },
+        { 400, "[{\"error\": " + FakeGoogle.WrongKey + "}]", ProviderErrorKind.Auth, false, "این کلید را نپذیرفت" },
+        { 400, """[{"error": {"code": 400, "message": "Please pass a valid API key", "status": "INVALID_ARGUMENT"}}]""", ProviderErrorKind.Auth, false, "این کلید را نپذیرفت" },
         { 403, """{"error": {"code": 403, "message": "Your API key was reported as leaked. Please use another API key.", "status": "PERMISSION_DENIED"}}""", ProviderErrorKind.Auth, false, "افشا شده" },
         { 403, """{"error": {"code": 403, "message": "Project 123456789012 must be verified before it can use the Gemini API Free tier. Verify the project at https://aistudio.google.com/verify?project=123456789012, or set up billing at https://aistudio.google.com/billing.", "details": [{"reason": "FREE_TIER_VERIFICATION_REQUIRED"}]}}""", ProviderErrorKind.Auth, false, "باز کنید: https://aistudio.google.com/verify?project=123456789012" },
         { 400, """{"error": {"code": 400, "message": "User location is not supported for the API use.", "status": "FAILED_PRECONDITION"}}""", ProviderErrorKind.Auth, false, "fra1" },

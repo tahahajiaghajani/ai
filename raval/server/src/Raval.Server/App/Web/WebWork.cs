@@ -14,6 +14,15 @@ public interface IWebFlush
     Task Flush(CancellationToken ct);
 }
 
+/// <summary>What people's requests write for a regular round of a module to read (the rules' outbox). On a server that runs
+/// all day the round comes every few seconds; here the request that wrote it says that a pass is worth asking for.</summary>
+public interface IWebOutbox
+{
+    /// <summary>Whether something is there that no round has read yet. Asked after each request that may have written it,
+    /// so it reads an index, not a table.</summary>
+    Task<bool> Any(CancellationToken ct);
+}
+
 /// <summary>Regular upkeep a module does with a loop of its own on a server that runs all day.</summary>
 public interface IWebUpkeep
 {
@@ -46,38 +55,43 @@ public sealed class WebWork
     private readonly RavalOptions _options;
     private readonly (IWebUpkeep Work, long[] At)[] _upkeep;
     private readonly IWebFlush[] _flushes;
+    private readonly IWebOutbox[] _outboxes;
     private readonly ILogger<WebWork> _log;
     private readonly Lock _sync = new();
-    private bool _running;
+    private bool _running, _wanted;
     private long _asked;
     private long _prunedAt = Environment.TickCount64 - (long)PruneEvery.TotalMilliseconds, _cronAt = long.MinValue / 2;
     private static readonly TimeSpan PruneEvery = TimeSpan.FromMinutes(5);
     private static readonly AsyncLocal<bool[]?> Queued = new();
 
     public WebWork(Db db, JobWorker worker, JobQueue queue, AuditSealer sealer, LiveFeed feed, WebUploads uploads, WebCaches caches, RavalOptions options,
-        IEnumerable<IWebUpkeep> upkeep, IEnumerable<IWebFlush> flushes, ILogger<WebWork> log)
+        IEnumerable<IWebUpkeep> upkeep, IEnumerable<IWebFlush> flushes, IEnumerable<IWebOutbox> outboxes, ILogger<WebWork> log)
     {
         (_db, _worker, _sealer, _feed, _uploads, _caches, _options, _log) = (db, worker, sealer, feed, uploads, caches, options, log);
         // the first round of each a minute after the start, as its loop would
         _upkeep = [.. upkeep.Select(u => (u, new[] { Environment.TickCount64 - (long)u.Every.TotalMilliseconds + 60_000 }))];
-        _flushes = [.. flushes];
+        (_flushes, _outboxes) = ([.. flushes], [.. outboxes]);
         queue.Due = () => { if (Queued.Value is { } flag) flag[0] = true; };
     }
 
-    /// <param name="Ran">jobs this pass ran</param>
+    /// <param name="Ran">jobs this pass ran, the regular rounds not counted</param>
     /// <param name="More">work that is due is left, or another pass is at it: worth asking again after <paramref name="Wait"/></param>
-    /// <param name="Wait">seconds until asking again is worth it; null: nothing is due within the next minute</param>
+    /// <param name="Wait">seconds until asking again is worth it; null: nothing but the regular rounds is due within the next
+    /// minute, and the timer is there for them</param>
     public sealed record Passed(int Ran, bool More, int? Wait);
 
     /// <summary>One pass over the queue, or none when one is under way in this process (it looks once more before it ends).
     /// The work does not stop when whoever asked goes away: a pass is not the asker's alone.</summary>
-    public async Task<Passed> Run()
+    /// <param name="wanted">a person's browser asks, because of something their request wrote: the regular rounds take their
+    /// turn now (<see cref="IWebOutbox"/>)</param>
+    public async Task<Passed> Run(bool wanted = false)
     {
         // what the jobs queue is this pass's own: it says what is left, not the header of the request that asked for it
         Queued.Value = null;
         lock (_sync)
         {
             _asked++;
+            _wanted |= wanted;
             if (_running) return new(0, true, 5);
             _running = true;
         }
@@ -89,11 +103,12 @@ public sealed class WebWork
             while (true)
             {
                 long asked;
-                lock (_sync) asked = _asked;
+                bool now;
+                lock (_sync) (asked, now, _wanted) = (_asked, _wanted, false);
                 // the jobs decide by settings and permissions as a request does: not by what another process has changed since
                 await _caches.Check(CancellationToken.None);
                 var left = Claiming - clock.Elapsed;
-                last = await _worker.Drain(left > TimeSpan.Zero ? left : TimeSpan.Zero, WebEdition.WorkLimit - clock.Elapsed, CancellationToken.None);
+                last = await _worker.Drain(left > TimeSpan.Zero ? left : TimeSpan.Zero, WebEdition.WorkLimit - clock.Elapsed, now, CancellationToken.None);
                 ran += last.Ran;
                 // someone asked while this pass was at its end: what they queued may have come after its last look
                 lock (_sync) if (asked == _asked || clock.Elapsed >= Claiming) break;
@@ -101,7 +116,26 @@ public sealed class WebWork
             await Upkeep();
         }
         finally { lock (_sync) _running = false; }
-        return new(ran, last.More, last.More ? 1 : last.Next is { } next ? Math.Max(1, (int)Math.Ceiling(next.TotalSeconds)) : null);
+        if (last.More) return new(ran, true, 1);
+        if (last.Next is { } next) return new(ran, false, Math.Max(1, (int)Math.Ceiling(next.TotalSeconds)));
+        // a round may have to leave something to its next turn (the rules' reader waits for a change still being written)
+        return new(ran, false, wanted && await Unread(CancellationToken.None) ? 3 : null);
+    }
+
+    /// <summary>Whether a regular round has something to read.</summary>
+    private async Task<bool> Unread(CancellationToken ct)
+    {
+        try
+        {
+            foreach (var o in _outboxes)
+                if (await o.Any(ct)) return true;
+        }
+        catch (Exception e)
+        {
+            // the timer's next pass reads it all the same
+            if (!ct.IsCancellationRequested) _log.LogWarning(e, "could not see whether a regular round has something to read");
+        }
+        return false;
     }
 
     /// <summary>What loops of their own do elsewhere, at the end of a pass: the audit chain sealed, what was kept for the
@@ -165,17 +199,24 @@ public sealed class WebWork
         await ctx.Response.WriteAsJsonAsync(new { ok = true, ran = p.Ran, more = p.More });
     }
 
-    /// <summary>Tells the browser when its request queued work that is due (<see cref="Header"/>), and writes what the
-    /// modules hold before the request ends.</summary>
+    /// <summary>Whether the request may have written something a regular round reads (not a pass itself, a part of an upload
+    /// or a sign-in).</summary>
+    private static bool Wrote(HttpContext ctx) =>
+        !HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method) && ctx.Response.StatusCode < 300
+        && !Quiet.Any(p => ctx.Request.Path.StartsWithSegments(p));
+
+    private static readonly PathString[] Quiet = ["/api/work", "/api/uploads", "/api/auth"];
+
+    /// <summary>Tells the browser when its request queued work that is due or left something for a regular round
+    /// (<see cref="Header"/>), and writes what the modules hold before the request ends.</summary>
     internal async Task Middleware(HttpContext ctx, RequestDelegate next)
     {
         if (!ctx.Request.Path.StartsWithSegments("/api")) { await next(ctx); return; }
         var flag = new bool[1];
         Queued.Value = flag;
-        ctx.Response.OnStarting(() =>
+        ctx.Response.OnStarting(async () =>
         {
-            if (flag[0]) ctx.Response.Headers[Header] = "1";
-            return Task.CompletedTask;
+            if (flag[0] || (Wrote(ctx) && await Unread(ctx.RequestAborted))) ctx.Response.Headers[Header] = "1";
         });
         try { await next(ctx); }
         finally { await Flush(); }

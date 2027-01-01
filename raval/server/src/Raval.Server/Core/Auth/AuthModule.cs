@@ -733,8 +733,16 @@ public sealed class AuthModule : IModule
                 values (gen_random_uuid(), @root, 'user', @id, @lvl, @id, 'first administrator')
                 """, new { root = WellKnown.SystemSecurable, id, lvl = BuiltinLevels.SystemAdmin.Id }, ct));
         }, ct);
+        // the web edition is not told its own address by anything: it is the one its owner opened it by, and who sends this is
+        // the owner (they had the project's code). Emails and the QR of prints lead there; the general settings' page changes it
+        var site = options.Web.Enabled && http.Request.Host.HasValue ? $"{http.Request.Scheme}://{http.Request.Host}" : null;
         // on a copy: the instance Get hands out is the one every request shares
-        if (!string.IsNullOrWhiteSpace(req.OrgName)) await settings.Update<GeneralSettings>(g => g.OrgName = req.OrgName.Trim(), id, ct);
+        if (!string.IsNullOrWhiteSpace(req.OrgName) || site is not null)
+            await settings.Update<GeneralSettings>(g =>
+            {
+                if (!string.IsNullOrWhiteSpace(req.OrgName)) g.OrgName = req.OrgName.Trim();
+                if (site is not null && string.IsNullOrWhiteSpace(g.PublicUrl)) g.PublicUrl = site;
+            }, id, ct);
         if (!string.IsNullOrEmpty(options.Security.SetupToken) && !options.Web.Enabled)
         {
             options.Security.SetupToken = null;

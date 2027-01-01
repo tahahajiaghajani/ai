@@ -230,7 +230,8 @@ internal static class GoogleApi
             return Of(ProviderErrorKind.Auth, $"Google می‌خواهد پروژهٔ این کلید را یک بار با گوشی تأیید کنید. این نشانی را باز کنید: {Link(text) ?? "https://aistudio.google.com/projects"}");
         if (Says("reported as leaked"))
             return Of(ProviderErrorKind.Auth, "Google این کلید را بسته است، چون جایی افشا شده بود. یک کلید تازه بسازید: https://aistudio.google.com/apikey");
-        if (Reason("API_KEY_INVALID") || Says("API key not valid") || Says("API key expired") || Says("valid API key") || status == 401 || Reason("authentication"))
+        // (the compatible endpoint answers a wrong key with 400 and no reason: «Invalid Auth key.», «Please pass a valid API key»)
+        if (Reason("API_KEY_INVALID") || Says("API key not valid") || Says("API key expired") || Says("valid API key") || Says("invalid auth key") || status == 401 || Reason("authentication"))
             return Of(ProviderErrorKind.Auth, "Google این کلید را نپذیرفت. کلید را کامل کپی کنید؛ کلیدی که تازه ساخته شده شاید تا یک دقیقه کار نکند. کلید تازه: https://aistudio.google.com/apikey" + quote);
         if (Reason("SERVICE_DISABLED") || Says("has not been used in project") || Says("API_KEY_SERVICE_BLOCKED") || Reason("API_KEY_SERVICE_BLOCKED"))
             return Of(ProviderErrorKind.Auth, "این کلید اجازهٔ کار با Gemini API را ندارد. کلید را در Google AI Studio بسازید، نه در Google Cloud: https://aistudio.google.com/apikey" + quote);

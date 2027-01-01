@@ -20,7 +20,7 @@ export default function SetupGuidePage() {
       <PageHeader title={title} />
       <Row gutter={16}>
         <Col xs={0} lg={6}>
-          <Anchor offsetTop={16} replace items={body.flatMap((b) => (b.type === "heading" && b.level === 2 ? [{ key: b.id, href: `#${b.id}`, title: plain(b.text) }] : []))} />
+          <Anchor offsetTop={16} targetOffset={72} replace items={body.flatMap((b) => (b.type === "heading" && b.level === 2 ? [{ key: b.id, href: `#${b.id}`, title: plain(b.text) }] : []))} />
         </Col>
         <Col xs={24} lg={18}>
           <Card><DocMarkdown blocks={body} /></Card>
