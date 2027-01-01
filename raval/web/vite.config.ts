@@ -29,6 +29,8 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    // what is read as text from outside this folder: the setup guide (and, in its test, the server's messages)
+    fs: { allow: [".", "../docs", "../server/src", "../server/tests"] },
     proxy: {
       "/api": "http://127.0.0.1:5080",
       "/hubs": { target: "http://127.0.0.1:5080", ws: true },

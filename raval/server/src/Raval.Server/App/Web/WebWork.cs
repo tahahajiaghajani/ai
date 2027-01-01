@@ -111,7 +111,8 @@ public sealed class WebWork
         await Try("sealing the audit log", async () => await _sealer.SealOnce());
         foreach (var (work, at) in _upkeep)
         {
-            if (Environment.TickCount64 - at[0] < work.Every.TotalMilliseconds) continue;
+            // (a timer that calls once a minute is a moment early now and then, and would put it off to the next call)
+            if (Environment.TickCount64 - at[0] < work.Every.TotalMilliseconds - 5_000) continue;
             at[0] = Environment.TickCount64;
             await Try(work.GetType().Name, () => work.Run(CancellationToken.None));
         }

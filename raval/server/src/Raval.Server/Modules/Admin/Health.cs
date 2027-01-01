@@ -159,7 +159,9 @@ public sealed class HealthService(
         var st = ai.Status();
         var available = st.Capabilities.Count(c => c.Available);
         checks.Add(new("ai", "هوش مصنوعی", !st.Enabled ? "warning" : available == 0 ? "warning" : "ok",
-            !st.Enabled ? "هوش مصنوعی فعال نیست؛ قابلیت‌ها بدون آن کار می‌کنند." : $"{Fa(available)} قابلیت در دسترس، {Fa(st.Queued)} درخواست در صف",
+            !st.Enabled ? "هوش مصنوعی فعال نیست؛ قابلیت‌ها بدون آن کار می‌کنند."
+            : web && AlertRules.NotConnected(st) ? "هنوز وصل نشده است؛ کلید را در «هوش مصنوعی ← Google AI Studio» بگذارید."
+            : $"{Fa(available)} قابلیت در دسترس، {Fa(st.Queued)} درخواست در صف",
             new { st.Enabled, st.Queued, st.Running, capabilities = st.Capabilities.Select(c => new { capability = c.Capability.ToString().ToLowerInvariant(), c.Available, c.Model, c.State }) }));
 
         // backup age

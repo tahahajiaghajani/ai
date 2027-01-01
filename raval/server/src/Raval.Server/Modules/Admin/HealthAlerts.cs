@@ -107,18 +107,22 @@ public static class AlertRules
             $"حافظهٔ در استفاده {Fa(r.MemoryLoadPercent)}٪ ({Fa(r.AvailableRamMb)} مگابایت آزاد)؛ کارهای پس‌زمینه تا رفع آن کند یا متوقف‌اند.",
             Perm.ManageSystem, TimeSpan.FromMinutes(s.MemoryPressureMinutes));
 
-    /// <summary>AI switched on but serving nothing (or not chat) for a while; switched off on purpose is no alert.</summary>
-    public static AlertSignal Ai(AiStatus st, MonitoringSettings s, string machine)
+    /// <summary>AI switched on but serving nothing (or not chat) for a while; switched off on purpose is no alert, nor is one
+    /// not connected yet in the web edition (no <paramref name="machine"/>), which brings no model along.</summary>
+    public static AlertSignal Ai(AiStatus st, MonitoringSettings s, string? machine)
     {
         var available = st.Capabilities.Where(c => c.Available).Select(c => c.Capability).ToHashSet();
-        var status = !st.Enabled || st.Capabilities.Count == 0 ? HealthRules.Ok
+        var status = !st.Enabled || st.Capabilities.Count == 0 || machine is null && NotConnected(st) ? HealthRules.Ok
             : available.Count == 0 ? HealthRules.Critical
             : !available.Contains(AiCapability.Chat) ? HealthRules.Warning : HealthRules.Ok;
         var down = st.Capabilities.Where(c => !c.Available).Select(c => c.Capability.ToString().ToLowerInvariant() + (c.Message is { Length: > 0 } m ? $" ({m})" : ""));
-        return new($"ai@{machine}", "ai", status, $"هوش مصنوعی روی {machine} در دسترس نیست",
+        return new(machine is null ? "ai" : $"ai@{machine}", "ai", status, machine is null ? "هوش مصنوعی در دسترس نیست" : $"هوش مصنوعی روی {machine} در دسترس نیست",
             status == HealthRules.Ok ? "مدل‌ها پاسخ می‌دهند." : "قابلیت‌های بدون مدل: " + string.Join("، ", down) + "؛ قابلیت‌ها بدون هوش مصنوعی ادامه می‌دهند.",
             Perm.ManageAi, TimeSpan.FromMinutes(s.AiDownMinutes));
     }
+
+    /// <summary>No model is named for anything.</summary>
+    public static bool NotConnected(AiStatus st) => st.Capabilities.All(c => c.State == "off");
 
     /// <summary>The HTTPS certificate this server serves (no alert when HTTPS is off).</summary>
     public static AlertSignal Certificate(DateTime? notAfterUtc, DateTime now, MonitoringSettings s, string machine)
@@ -203,8 +207,7 @@ public sealed class HealthAlertService(
     ILogger<HealthAlertService> log) : BackgroundService, Raval.App.Web.IWebUpkeep
 {
     public static readonly TimeSpan Every = TimeSpan.FromMinutes(1);
-    // (the web edition's containers come and go with names of their own: one name for all, or an alert would outlive its container)
-    private readonly string _machine = options.Web.Enabled ? "web" : Environment.MachineName;
+    private readonly string _machine = Environment.MachineName;
 
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
@@ -268,7 +271,8 @@ public sealed class HealthAlertService(
         foreach (var channel in await DeliveryHealth.Of(db, notifications, services.GetService<Raval.Core.Security.OutboundGuard>(), ct))
             list.Add(AlertRules.Delivery(channel));
 
-        list.Add(AlertRules.Ai(ai.Status(), s, _machine));
+        // (the web edition's containers come and go with names of their own: an alert naming one would outlive it)
+        list.Add(AlertRules.Ai(ai.Status(), s, options.Web.Enabled ? null : _machine));
         // the machine's own: in the web edition it is the host's, which replaces it
         if (options.Web.Enabled) return list;
         list.Add(AlertRules.Memory(governor.Current, s, _machine));
