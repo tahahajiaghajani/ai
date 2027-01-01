@@ -37,13 +37,22 @@ public sealed class WebCaches(Db db, SettingsService settings, SessionStore sess
     internal Task Start(CancellationToken ct) => Look(ct);
 
     /// <summary>Looks when the last look is older than <see cref="Every"/>; whoever comes meanwhile waits for it.</summary>
-    public async Task Check(CancellationToken ct)
+    public Task Check(CancellationToken ct) => Check(Every, ct);
+
+    /// <summary>Looks now, however short ago the last look was: what is claimed from the queue may have been queued with the
+    /// very change it is about, through another process.</summary>
+    public Task Now(CancellationToken ct) => Check(TimeSpan.Zero, ct);
+
+    private async Task Check(TimeSpan every, CancellationToken ct)
     {
-        if (DateTime.UtcNow - _at < Every) return;
+        var asked = DateTime.UtcNow;
+        bool Recent() => asked - _at < every;
+        if (Recent()) return;
         await _one.WaitAsync(ct);
         try
         {
-            if (DateTime.UtcNow - _at >= Every) await Look(ct);
+            // (a look that began since this was asked is as good)
+            if (!Recent() && _at < asked) await Look(ct);
         }
         catch (Exception e) when (DbErrors.Transient(e))
         {

@@ -15,6 +15,8 @@ using Raval.Core.Ai;
 using Raval.Core.Data;
 using Raval.Core.Jobs;
 using Raval.Core.Security;
+using Raval.Core.Settings;
+using Raval.Tests.Core;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.WebHosting;
@@ -120,6 +122,8 @@ public sealed class Container : IAsyncDisposable
             s.RemoveAll<IAiGateway>();
             s.AddSingleton<IAiGateway>(new FakeAiGateway());
             s.AddJobHandler<ProbeJob>();
+            s.AddJobHandler<EngineProbeJob>();
+            s.AddJobHandler<HangingJob>();
             services?.Invoke(s);
         }, b => b.WebHost.UseTestServer());
         if (warm) await app.StartPatiently();
@@ -166,22 +170,33 @@ public sealed class Container : IAsyncDisposable
     }
 }
 
-/// <summary>A job the tests queue: it says that it ran, and can be held.</summary>
-public sealed class ProbeJob : IJobHandler
+/// <summary>A job the tests queue: it says that it ran and what it knew, and can be held.</summary>
+public class ProbeJob : IJobHandler
 {
     public const string KindName = "test.web_probe";
-    public string Kind => KindName;
-    public string Lane => Lanes.Notify;
+    public virtual string Kind => KindName;
+    public virtual string Lane => Lanes.Notify;
 
     /// <summary>The names of the jobs that ran, and what a job named here waits for.</summary>
     public static readonly ConcurrentQueue<string> Ran = new();
     public static readonly ConcurrentDictionary<string, TaskCompletionSource> Held = new();
+    /// <summary>The organisation's name as the settings of its process had it when a job ran.</summary>
+    public static readonly ConcurrentDictionary<string, string> Knew = new();
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
         var name = job.Get("name", "");
         if (Held.TryGetValue(name, out var gate)) await gate.Task.WaitAsync(ct);
+        Knew[name] = (await job.Services.GetRequiredService<SettingsService>().Get<GeneralSettings>(ct)).OrgName;
         Ran.Enqueue(name);
         return JobOutcome.Done();
     }
+}
+
+/// <summary>The same in a lane of its own.</summary>
+public sealed class EngineProbeJob : ProbeJob
+{
+    public new const string KindName = "test.web_probe_engine";
+    public override string Kind => KindName;
+    public override string Lane => Lanes.Engine;
 }

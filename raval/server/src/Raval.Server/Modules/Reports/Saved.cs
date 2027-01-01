@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -701,7 +702,10 @@ public sealed class ReportBlobAccess(Db db) : IBlobAccess
 /// deterministic narrative of their own result (<see cref="Narrative.Summary"/>), a link to the file and — when the schedule
 /// chose it and the administrator's policy allows (link only, or attachments up to a size) — the file attached. A delivered
 /// file is an export: recipients need the same rights as for «خروجی اکسل» (export on the report or dashboard and on each
-/// sheet's data), and every delivery is audited as one. Then the next run is queued.
+/// sheet's data), and every delivery is audited as one. Then the next run is queued. Recipients are served in the order of
+/// their ids over as many runs as it takes (<see cref="Turn"/>), and the last one served is kept with what they got
+/// (<see cref="JobContext.Keep"/>): a run that fails, is cut by its time limit or ends with the server sends nobody the
+/// file again.
 /// </summary>
 public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine, AccessService access, BlobStore blobs,
     Notifier notifier, AuditService audit, SettingsService settings, ILogger<ScheduleRunJob> log) : IJobHandler
@@ -713,6 +717,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
     /// <summary>The interactive export's rule on a saved report or dashboard (ReportFor/DashboardFor with ExportData).</summary>
     private static bool MayExport(Perm p) => (p.Has(Perm.ViewReports) || p.Has(Perm.ManageReports)) && p.Has(Perm.ExportData);
 
+    /// <summary>How long a run begins further recipients' files (a run has a limit, and the lane others who wait).</summary>
+    internal TimeSpan Turn { get; set; } = TimeSpan.FromMinutes(1);
+
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
         var id = job.Get<Guid>("scheduleId");
@@ -721,6 +728,20 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         if (s is null) return JobOutcome.Done(new JsonObject { ["skipped"] = "deleted" });
         if (runAt is not null && (!s.Enabled || s.NextRunAt is null || Math.Abs((s.NextRunAt.Value - runAt.Value).TotalSeconds) > 60))
             return JobOutcome.Done(new JsonObject { ["skipped"] = "stale" });
+        try { return await Deliver(job, s, runAt is not null, ct); }
+        catch (Exception e) when (job.LastAttempt && (e is not OperationCanceledException || job.OutOfTime))
+        {
+            // given up: the schedule says so and goes on to its next time (left due, it would be queued anew every quarter of
+            // an hour, from its first recipient); the job is recorded as dead with the error
+            await Finish(s, "failed", "ساخت یا ارسال این گزارش پس از چند بار تلاش ناتمام ماند؛ علت در «صف کارها» آمده است.", runAt is not null, CancellationToken.None);
+            throw;
+        }
+        finally { await notifier.Flush(); } // whoever was served sees it at once, also when the run failed after them
+    }
+
+    private async Task<JobOutcome> Deliver(JobContext job, ScheduleRow s, bool scheduledRun, CancellationToken ct)
+    {
+        var clock = Stopwatch.StartNew();
         var title = s.Title;
         string link;
         Guid? workspaceId;
@@ -730,7 +751,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         if (s.ReportId is { } rid)
         {
             var report = await store.Report(rid, ct);
-            if (report is null) return await Finish(s, "skipped", "گزارش حذف شده است.", runAt is not null, ct);
+            if (report is null) return await Finish(s, "skipped", "گزارش حذف شده است.", scheduledRun, ct);
             title ??= report.Title;
             link = $"/reports/{rid}";
             workspaceId = report.WorkspaceId;
@@ -751,7 +772,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         else if (s.DashboardId is { } did)
         {
             var dash = await store.Dashboard(did, ct);
-            if (dash is null) return await Finish(s, "skipped", "داشبورد حذف شده است.", runAt is not null, ct);
+            if (dash is null) return await Finish(s, "skipped", "داشبورد حذف شده است.", scheduledRun, ct);
             title ??= dash.Title;
             link = $"/dashboards/{did}";
             workspaceId = dash.WorkspaceId;
@@ -768,16 +789,30 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         else return JobOutcome.Done();
 
         var users = await ReportRecipients.Expand(db, s.Recipients, ct);
-        var sent = 0;
-        var skipped = 0;
+        // where the run before this one stopped, and what was done until then
+        var after = job.Get<Guid?>("after");
+        var sent = job.Get("sent", 0);
+        var skipped = job.Get("skipped", 0);
+        var here = 0;
         PdfBrand? brand = null;
         foreach (var u in users)
         {
+            if (after is { } last && u.Id.CompareTo(last) <= 0) continue;
+            if (here++ > 0 && clock.Elapsed > Turn)
+            {
+                (job.Payload["after"], job.Payload["sent"], job.Payload["skipped"]) = (after, sent, skipped);
+                return JobOutcome.Continue(TimeSpan.Zero, job.Payload);
+            }
             var who = UserContext.For(new SessionUser(u.Id, u.Username, u.DisplayName, u.OrgUnitId, u.IsSystemAdmin, true, false, "schedule"));
             try
             {
                 var built = await build(who);
-                if (built is null) { skipped++; continue; }
+                if (built is null)
+                {
+                    skipped++;
+                    after = u.Id;
+                    continue;
+                }
                 var bytes = pdf
                     ? ReportPdf.Document(new ReportPdfHeader(built.Name, brand ??= await PdfBrand.Load(settings, blobs, ct), u.DisplayName, built.Subtitle), built.Sheets)
                     : ExcelExport.Workbook(built.Sheets, u.DisplayName);
@@ -800,19 +835,21 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                     // the recipient received the data as a file: the same audit as their own export
                     await audit.Write(who, s.ReportId is not null ? "report.exported" : "dashboard.exported", s.ReportId is not null ? "report" : "dashboard",
                         (s.ReportId ?? s.DashboardId).ToString(), new { title, rows, sheets = built.Reports, schedule = s.Id, file = blob.Id, format = pdf ? "pdf" : "xlsx" }, workspaceId, tx, ct);
+                    await job.Keep(tx, new JsonObject { ["after"] = u.Id, ["sent"] = sent + 1, ["skipped"] = skipped });
                 }, ct);
                 sent++;
+                after = u.Id;
             }
             catch (ApiException e)
             {
                 skipped++;
+                after = u.Id;
                 log.LogInformation("scheduled report {Schedule} skipped for {User}: {Message}", s.Id, u.Id, e.Message);
             }
         }
-        await notifier.Flush();
         return await Finish(s, sent > 0 || users.Count == 0 ? "ok" : "failed",
             sent == 0 && users.Count > 0 ? "هیچ گیرنده‌ای دسترسی مشاهده و «خروجی و چاپ» این گزارش را نداشت."
-            : skipped > 0 ? $"{Periods.Fa(skipped)} گیرنده دسترسی مشاهده یا «خروجی و چاپ» این گزارش را نداشت." : null, runAt is not null, ct,
+            : skipped > 0 ? $"{Periods.Fa(skipped)} گیرنده دسترسی مشاهده یا «خروجی و چاپ» این گزارش را نداشت." : null, scheduledRun, ct,
             new JsonObject { ["sent"] = sent, ["skipped"] = skipped });
     }
 

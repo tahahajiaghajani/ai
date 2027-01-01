@@ -11,7 +11,8 @@ namespace Raval.App.Web;
 /// Request bodies larger than the host takes (Vercel refuses one over 4.5 MB before the server sees it): the browser sends
 /// the body in parts (<c>PUT /api/uploads/{id}/{n}</c>) and then the request itself without one, naming the parts
 /// (<see cref="Header"/>); this puts the body together, so the endpoint reads it as if it had come whole. The parts are the
-/// uploader's alone, count toward one person's limit while they wait, and go when they were used or after an hour.
+/// uploader's alone, count toward one person's limit while they wait, and go when they were used or given up
+/// (<see cref="Waits"/>).
 /// </summary>
 public sealed class WebUploads(Db db, SettingsService settings)
 {
@@ -19,6 +20,9 @@ public sealed class WebUploads(Db db, SettingsService settings)
     /// <summary>The largest part, under the host's limit; the browser cuts at 4 MB (web: <c>app/uploads.ts</c>).</summary>
     public const int MaxPart = 4_400_000;
     private const int MaxParts = 100;
+    /// <summary>An upload (of part p) that got no part for ten minutes is given up: it counts no more, and the next round of
+    /// <see cref="Prune"/> throws it away. Judged by the upload, not by the part: a slow one keeps its first parts.</summary>
+    private const string Waits = "exists (select 1 from core.upload_parts l where l.upload_id = p.upload_id and l.created_at > now() - interval '10 minutes')";
 
     public async Task Put(Guid user, Guid upload, int n, Stream body, CancellationToken ct)
     {
@@ -35,9 +39,9 @@ public sealed class WebUploads(Db db, SettingsService settings)
         // given up half-way beside the one sent again), the browser sends its others after them
         var megabytes = (await settings.Get<StorageSettings>(ct)).MaxUploadMb;
         var most = (megabytes + 2L) * 1024 * 1024;
-        var (mine, all) = await db.One<(long, long)>("""
+        var (mine, all) = await db.One<(long, long)>($"""
             select coalesce(sum(length(data)) filter (where upload_id = @upload), 0)::bigint, coalesce(sum(length(data)), 0)::bigint
-            from core.upload_parts where user_id = @user and not (upload_id = @upload and n = @n) and created_at > now() - interval '10 minutes'
+            from core.upload_parts p where user_id = @user and not (upload_id = @upload and n = @n) and (upload_id = @upload or {Waits})
             """, new { user, upload, n }, ct);
         if (mine + part.Length > most)
             throw ApiException.BadRequest($"حجم فایل بیش از {PersianText.ToPersianDigits(megabytes.ToString(System.Globalization.CultureInfo.InvariantCulture))} مگابایت است.", "too_large");
@@ -75,7 +79,7 @@ public sealed class WebUploads(Db db, SettingsService settings)
             ? (id, count) : throw ApiException.BadRequest("نشانی بارگذاری درست نیست.");
     }
 
-    internal Task Prune(CancellationToken ct) => db.Exec("delete from core.upload_parts where created_at < now() - interval '1 hour'", ct: ct);
+    internal Task Prune(CancellationToken ct) => db.Exec($"delete from core.upload_parts p where not {Waits}", ct: ct);
 
     /// <summary>The parts of an upload one after another, each read from the database when the one before it was used up.</summary>
     private sealed class Parts(Db db, Guid upload, int count) : Stream

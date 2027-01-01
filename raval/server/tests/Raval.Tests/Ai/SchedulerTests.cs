@@ -978,6 +978,58 @@ public class SchedulerTests
         Assert.Single(_exec.Started);
     }
 
+    private static EmbedWork Search(int user, params string[] targets) =>
+        new(["شرایط وام"], new AiCaller(Users[user], "docs.search", AiPriority.Interactive), 10, TimeSpan.FromMinutes(5), default)
+        {
+            Candidates = [.. targets.Select((t, i) => new Candidate(t, i))], Query = true,
+        };
+
+    [Fact]
+    public async Task ASearchDoesNotWaitOutAProvidersPauseAndADocumentDoes()
+    {
+        Targets(Target("e1", kind: WorkKind.Embed));
+        var document = Embed(1, 1);
+        _s.Enqueue(document);
+        await Wait.Until(() => _exec.IsRunning(document), what: "the document on its way");
+        var behind = Search(2, "e1");
+        _s.Enqueue(behind); // the only place is taken
+        Assert.False(behind.IsFinished);
+        // the document used the minute's quota up: the search waiting behind it hears it, and so does one that comes now
+        _exec.Finish(document, ExecResult.Retry(new AiBusyException(17, "شلوغ"), TimeSpan.FromSeconds(17)));
+        Assert.Equal("شلوغ", (await Assert.ThrowsAsync<AiBusyException>(() => behind.Result)).Message);
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Search(3, "e1")));
+        Assert.Equal(1, _s.Waiting);
+        // what is left of a pause is waited out when it is short
+        _time.Advance(TimeSpan.FromSeconds(15));
+        var patient = Search(4, "e1");
+        _s.Enqueue(patient);
+        Assert.Single(_exec.Started);
+        _time.Advance(TimeSpan.FromSeconds(2));
+        _s.Tick();
+        await Release(patient);
+        await Release(document);
+        await Wait.Until(() => patient.IsFinished && document.IsFinished, what: "both done");
+        Assert.Equal((WorkOutcome.Ok, WorkOutcome.Ok), (patient.Outcome, document.Outcome));
+    }
+
+    [Fact]
+    public async Task ASearchGoesToAnotherProviderOfTheModelInsteadOfWaitingForTheFirst()
+    {
+        Targets(Target("e1", kind: WorkKind.Embed), Target("e2", group: 1, kind: WorkKind.Embed));
+        var first = Search(1, "e1", "e2");
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first), what: "asked of e1");
+        _exec.Finish(first, ExecResult.Retry(new AiBusyException(17, "شلوغ"), TimeSpan.FromSeconds(17)));
+        await Wait.Until(() => _exec.IsRunning(first) && first.Target?.Id == "e2", what: "asked of e2");
+        var second = Search(2, "e1", "e2"); // e1 still rests
+        _s.Enqueue(second);
+        Assert.Equal("e2", second.Target?.Id);
+        await Release(first);
+        await Release(second);
+        await Wait.Until(() => first.IsFinished && second.IsFinished, what: "both done");
+        Assert.Equal((WorkOutcome.Ok, WorkOutcome.Ok), (first.Outcome, second.Outcome));
+    }
+
     [Fact]
     public async Task TimeOnAFailedProviderIsNotQueueTime()
     {

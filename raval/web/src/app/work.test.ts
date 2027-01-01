@@ -80,13 +80,24 @@ describe("passes over the queue (web edition)", () => {
   it("tell who listens when one begins and ends", async () => {
     server({ ran: 1, more: false, wait: null });
     const { tick, passing, onPass } = await load();
-    const seen: boolean[] = [];
-    const stop = onPass(() => seen.push(passing()));
+    const seen: [number | null, boolean][] = [];
+    const stop = onPass((ran) => seen.push([ran, passing()]));
     tick();
     await vi.advanceTimersByTimeAsync(1000);
     stop();
     tick();
     await vi.advanceTimersByTimeAsync(1000);
-    expect(seen).toEqual([true, false]);
+    expect(seen).toEqual([[null, true], [1, false]]);
+  });
+
+  it("are not hurried by news of work that waits", async () => {
+    // every place of its lane is taken, for minutes
+    const asked = server({ ran: 0, more: true, wait: 5 });
+    const { tickForWaiting } = await load();
+    for (let s = 0; s < 60; s++) {
+      tickForWaiting();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(asked).toEqual([0, 5000, 10_000, 20_000, 40_000]);
   });
 });

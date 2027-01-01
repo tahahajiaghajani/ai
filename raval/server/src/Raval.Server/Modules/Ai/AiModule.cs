@@ -185,7 +185,6 @@ public sealed class AiModule : IModule
     }
 }
 
-/// <summary>Every second: settings, memory pressure, provider changes (every 10 s) and the scheduler's tick.</summary>
 /// <summary>The AI settings and the providers in the web edition: read before the first request is answered, and again when
 /// another process changed them (<see cref="AiBackground"/> looks every few seconds, but only while the process runs).</summary>
 internal sealed class AiWebCache(AiSettingsCache settings, ProviderRouter router) : Raval.App.Web.IWebCache
@@ -197,6 +196,7 @@ internal sealed class AiWebCache(AiSettingsCache settings, ProviderRouter router
     }
 }
 
+/// <summary>Every second: settings, memory pressure, provider changes (every 10 s) and the scheduler's tick.</summary>
 internal sealed class AiBackground(AiSettingsCache settings, IAiResources resources, ProviderRouter router, AiScheduler scheduler, ILogger<AiBackground> log) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stop)

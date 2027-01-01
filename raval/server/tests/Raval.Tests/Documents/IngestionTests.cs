@@ -103,6 +103,33 @@ public class IngestionTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task AVersionWhoseLastAttemptTheTimeLimitCutIsMarkedFailed()
+    {
+        var (admin, _, lib) = await Setup("cut", new { });
+        var doc = await UploadId(admin, lib, "یادداشت.txt", "متن یکتای آزمون مهلت اجرا " + Guid.NewGuid());
+        await WaitJobs(app);
+        var db = app.Database.Db;
+        var version = await db.Scalar<Guid>("select current_version_id from docs.documents where id = @doc", new { doc });
+        async Task<string> Cut(int attempt, bool outOfTime)
+        {
+            await db.Exec("update docs.document_versions set index_status = 'indexing' where id = @version; update docs.documents set index_status = 'indexing' where id = @doc", new { version, doc });
+            using var scope = app.Services.CreateScope();
+            using var over = new CancellationTokenSource();
+            over.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scope.ServiceProvider.GetRequiredService<IngestJob>().Handle(new JobContext
+            {
+                Id = Guid.NewGuid(), Kind = IngestJob.KindName, Lane = Lanes.Ingest, Attempt = attempt, MaxAttempts = 3, Services = scope.ServiceProvider,
+                Payload = new JsonObject { ["versionId"] = version }, TimeUp = () => outOfTime,
+            }, over.Token));
+            return (await admin.GetJson($"/api/documents/{doc}"))["indexStatus"]!.GetValue<string>();
+        }
+        // another attempt follows, and after the server's stop the same one again
+        Assert.Equal("indexing", await Cut(2, outOfTime: true));
+        Assert.Equal("indexing", await Cut(3, outOfTime: false));
+        Assert.Equal("failed", await Cut(3, outOfTime: true));
+    }
+
+    [DbFact]
     public async Task AVersionWhoseFileIsGoneFailsAtOnceAndNoSummaryWaitsForIt()
     {
         var (admin, _, lib) = await Setup("gone", new { aiEnabled = true });

@@ -106,7 +106,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
     {
         var clash = await c.QueryFirstOrDefaultAsync<(string? U, string? N, string? E)>(tx.Cmd("""
             select
-              (select display_name from iam.users where username = @Username and deleted_at is null and id is distinct from @self limit 1),
+              (select display_name from iam.users where username = @Username::citext and deleted_at is null and id is distinct from @self limit 1),
               (select display_name from iam.users where national_code = @NationalCode and deleted_at is null and id is distinct from @self limit 1),
               (select display_name from iam.users where employee_no = @EmployeeNo and deleted_at is null and id is distinct from @self limit 1)
             """, new { p.Username, p.NationalCode, p.EmployeeNo, self }, ct));
@@ -148,11 +148,11 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         // empty filters (?status=&source=) are no filters
         status = IdentityText.Trim(status);
         source = IdentityText.Trim(source);
-        const string where = """
+        const string where = $"""
             where u.deleted_at is null
               and (@term::text is null or core.fa_normalize(u.display_name || ' ' || u.username::text || ' ' || coalesce(u.employee_no, '') || ' ' ||
                    coalesce(u.national_code, '') || ' ' || coalesce(u.email::text, '') || ' ' || coalesce(u.mobile, '') || ' ' || coalesce(u.title, '')) like @term)
-              and (@status::text is null or (@status = 'locked' and u.locked_until > now()) or (@status in ('active', 'disabled') and u.status = @status)
+              and (@status::text is null or (@status = 'locked' and {SignInLock.Account}) or (@status in ('active', 'disabled') and u.status = @status)
                    or (@status = 'mfa' and u.mfa_enabled) or (@status = 'admin' and u.is_system_admin))
               and (@source::text is null or u.source = @source)
               and (@unit::uuid is null or u.org_unit_id = @unit or (@subtree and @unit = any(ou.path)))
@@ -164,7 +164,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         var items = await db.Rows($"""
             select u.id, u.username::text as username, u.display_name, u.email::text as email, u.mobile, u.title, u.employee_no, u.national_code,
                    u.org_unit_id, ou.name as org_unit_name, u.source, u.status, u.is_service, u.is_system_admin, u.mfa_enabled, u.demo,
-                   coalesce(u.locked_until > now(), false) as locked, u.last_login_at, u.created_at
+                   {SignInLock.Account} as locked, u.last_login_at, u.created_at
             from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id
             {where}
             order by u.display_name, u.username
@@ -176,11 +176,11 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
 
     public async Task<JsonObject> Get(Guid id, CancellationToken ct)
     {
-        var u = await db.Row("""
+        var u = await db.Row($"""
             select u.id, u.username::text as username, u.display_name, u.email::text as email, u.mobile, u.national_code, u.employee_no, u.title,
                    u.org_unit_id, ou.name as org_unit_name, u.manager_id, m.display_name as manager_name, u.source, u.external_id, u.directory_dn,
                    u.status, u.status_reason, u.status_changed_at, u.is_service, u.is_system_admin, u.mfa_enabled, u.demo, u.must_change_password,
-                   u.failed_logins, u.locked_until, coalesce(u.locked_until > now(), false) as locked, u.last_login_at, u.password_changed_at,
+                   u.failed_logins, u.locked_until, {SignInLock.Account} as locked, u.last_login_at, u.password_changed_at,
                    u.attributes, u.created_at, u.updated_at, u.last_synced_at,
                    (select array_agg(a.name order by array_position(ou.path, a.id)) from iam.org_units a where a.id = any(ou.path)) as org_unit_path
             from iam.users u

@@ -3,9 +3,11 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.App.Web;
 using Raval.Core.Access;
+using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Jobs;
@@ -174,6 +176,9 @@ public class WebServerTests(WebApp web) : IClassFixture<WebApp>
     private Task<Guid> Queue(Container at, string name, DateTime? runAt = null, int priority = 0) =>
         at.Get<JobQueue>().Enqueue(Lanes.Notify, ProbeJob.KindName, new { name }, new EnqueueOptions(priority, runAt));
 
+    /// <summary>The same in another lane, whose workers are its own.</summary>
+    private Task<Guid> QueueBeside(Container at, string name) => at.Get<JobQueue>().Enqueue(Lanes.Engine, EngineProbeJob.KindName, new { name });
+
     /// <summary>Until nothing anyone queued is left or due within the minute.</summary>
     private static Task Quiet(HttpClient c) => WebApp.Soon(async () => await Pass(c) == (0, false, null), "nobody's work is left");
 
@@ -272,20 +277,90 @@ public class WebServerTests(WebApp web) : IClassFixture<WebApp>
     }
 
     [DbFact]
-    public async Task OnePassAtATimeInAProcess()
+    public async Task APassUnderWayDoesWhatIsQueuedMeanwhileAlsoWhileItWaitsForALongRun()
     {
         var admin = await Admin(web.One);
+        await Quiet(admin);
         var name = Name("slow");
         var gate = ProbeJob.Held[name] = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var job = await Queue(web.One, name);
         var first = Pass(admin);
-        await WebApp.Soon(async () => await Status(job) == "running", "the pass has taken the job");
-        // who asks meanwhile is told to come back, and the pass looks once more for what they queued
-        Assert.Equal((0, true, 5), await Pass(admin));
-        var second = await Queue(web.One, name + "-2");
-        gate.SetResult();
-        Assert.True((await first).Ran >= 1);
-        await WebApp.Soon(async () => { await Pass(admin); return await Status(second) == "done"; }, "the second job is done");
+        try
+        {
+            await WebApp.Soon(async () => await Status(job) == "running", "the pass has taken the job");
+            var second = await QueueBeside(web.One, name + "-2");
+            // who asks is told to come back: the pass under way looks at the queue again at once
+            Assert.Equal((0, true, 5), await Pass(admin));
+            await WebApp.Soon(async () => await Status(second) == "done", "the second job is done", 10);
+            Assert.Equal("running", await Status(job));
+            Assert.False(first.IsCompleted);
+        }
+        finally { gate.TrySetResult(); }
+        Assert.True((await first).Ran >= 2);
+        Assert.Equal("done", await Status(job));
+    }
+
+    [DbFact]
+    public async Task APassThatOnlyWaitsForItsRunsKeepsNobodyFromMakingAnother()
+    {
+        await Quiet(await Admin(web.One));
+        var worker = web.One.Get<JobWorker>();
+        Task<JobWorker.Drained> Drain(JobWorker.Intake intake) => worker.Drain(intake, TimeSpan.FromMinutes(1), null, default);
+        var name = Name("long");
+        var gate = ProbeJob.Held[name] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = await Queue(web.One, name);
+        var short_ = new JobWorker.Intake(TimeSpan.FromMilliseconds(500), false);
+        var first = Drain(short_);
+        try
+        {
+            await WebApp.Soon(async () => await Status(job) == "running", "the pass has taken the job");
+            await WebApp.Soon(() => Task.FromResult(!short_.Ask(false)), "it takes up nothing any more");
+            var second = await QueueBeside(web.One, name + "-2");
+            Assert.True((await Drain(new(TimeSpan.FromSeconds(25), false))).Ran >= 1);
+            Assert.Equal("done", await Status(second));
+            Assert.False(first.IsCompleted);
+        }
+        finally { gate.TrySetResult(); }
+        Assert.Equal(1, (await first).Ran);
+        Assert.Equal("done", await Status(job));
+    }
+
+    [DbFact]
+    public async Task AJobRunsWithWhatItWasQueuedWithInAnotherProcess()
+    {
+        var (admin, name, org) = (await Admin(web.One), Name("informed"), Name("بانک "));
+        await Quiet(admin);
+        // this process has just looked at the changes of others, and holds the settings of before
+        await web.One.Get<WebCaches>().Now(default);
+        Assert.NotEqual(org, (await web.One.Get<SettingsService>().Get<GeneralSettings>()).OrgName);
+        await web.Two.Get<SettingsService>().Update<GeneralSettings>(g => g.OrgName = org, null);
+        var job = await Queue(web.Two, name);
+        await Pass(admin);
+        Assert.Equal("done", await Status(job));
+        Assert.Equal(org, ProbeJob.Knew[name]);
+    }
+
+    [DbFact]
+    public async Task ARunThatNeverFitsIntoAPassIsAFailedAttemptAndNotBegunAgainForEver()
+    {
+        var admin = await Admin(web.One);
+        // (its limit is a second; the edition's own is where the limits come from: JobLimitsTests)
+        var job = await web.One.Get<JobQueue>().Enqueue(Lanes.System, "test.hang", new { }, new EnqueueOptions(MaxAttempts: 2));
+        async Task<(string Status, int Attempts, string? Error)> State() =>
+            await web.Db.One<(string, int, string?)>("select status, attempts, last_error from core.jobs where id = @job", new { job });
+        await WebApp.Soon(async () => { await Pass(admin); return (await State()).Attempts == 1; }, "a pass has tried it");
+        var (status, _, error) = await State();
+        Assert.Equal("queued", status);
+        Assert.Contains("مهلت اجرا", error);
+        await web.Db.Exec("update core.jobs set run_at = now() where id = @job", new { job });
+        await WebApp.Soon(async () => { await Pass(admin); return (await State()).Status == "dead"; }, "its attempts have run out");
+
+        // the queue page shows what decides here
+        var limits = await admin.GetJson("/api/admin/queue/limits");
+        Assert.Equal(WebEdition.RunLimit.TotalMinutes, limits["longestMinutes"]!.GetValue<double>());
+        var kinds = limits["kinds"]!.AsArray();
+        Assert.All(kinds, k => Assert.InRange(k!["minutes"]!.GetValue<double>(), 0, WebEdition.RunLimit.TotalMinutes));
+        Assert.Contains(kinds, k => k!["source"]!.GetValue<string>() == "edition");
     }
 
     [DbFact]
@@ -408,11 +483,19 @@ public class WebServerTests(WebApp web) : IClassFixture<WebApp>
             Assert.Equal((200, null), await Put(other, b, 0, part));
             Assert.Equal((200, null), await Put(other, b, 1, part));
             Assert.Equal((429, "upload_busy"), await Put(other, c, 0, part));
-            // parts nobody came back for stop counting, and are thrown away
-            await web.Db.Exec("update core.upload_parts set created_at = now() - interval '2 hours' where upload_id = any(@old)", new { old = new[] { a, b } });
+            async Task<List<Guid>> Left()
+            {
+                await web.One.Get<WebUploads>().Prune(default);
+                return [.. await web.Db.Query<Guid>("select distinct upload_id from core.upload_parts where upload_id = any(@all)", new { all = new[] { a, b, c } })];
+            }
+            // a slow upload keeps its first parts as long as others arrive, and they count
+            await web.Db.Exec("update core.upload_parts set created_at = now() - interval '2 hours' where upload_id = any(@old) and n = 0", new { old = new[] { a, b } });
+            Assert.Equal((429, "upload_busy"), await Put(other, c, 0, part));
+            Assert.Equal(new[] { a, b }.Order(), (await Left()).Order());
+            // one nobody sends a part of any more is given up: it stops counting, and is thrown away
+            await web.Db.Exec("update core.upload_parts set created_at = now() - interval '11 minutes' where upload_id = @a", new { a });
             Assert.Equal((200, null), await Put(other, c, 0, part));
-            await web.One.Get<WebUploads>().Prune(default);
-            Assert.Equal(1, await web.Db.Scalar<long>("select count(*) from core.upload_parts where upload_id = any(@all)", new { all = new[] { a, b, c } }));
+            Assert.Equal(new[] { b, c }.Order(), (await Left()).Order());
         }
         finally { await settings.Update<StorageSettings>(s => s.MaxUploadMb = 100, null); }
     }
@@ -433,6 +516,38 @@ public class WebServerTests(WebApp web) : IClassFixture<WebApp>
         Assert.Contains("db", checks);
         Assert.DoesNotContain(checks, k => k.StartsWith("disk") || k is "backup" or "key_escrow" or "tls" or "clients");
         Assert.True(await web.One.Get<ResourceGovernor>().BulkMayRun());
+    }
+
+    [DbFact]
+    public async Task TheAuditLogIsKeptForEver()
+    {
+        var admin = await Admin(web.One);
+        // (every event three years old and the chain sealed anew, as OperationsTests.RewindAuditLog: what a server of one's own
+        // would put into an archive file and delete)
+        await web.Db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(@k)", new { k = AuditSealer.LockKey }));
+            await c.ExecuteAsync(tx.Cmd("""
+                alter table core.audit_log disable trigger audit_log_guard;
+                alter table core.audit_anchors disable trigger audit_anchors_append_only;
+                update core.audit_log set at = now() - interval '3 years', seq = null, prev_hash = null, hash = null;
+                delete from core.audit_anchors where kind = 'head';
+                alter table core.audit_anchors enable trigger audit_anchors_append_only;
+                alter table core.audit_log enable trigger audit_log_guard;
+                """));
+        });
+        await web.One.Get<AuditSealer>().SealOnce();
+        var before = await web.Db.Scalar<long>("select count(*) from core.audit_log");
+        var settings = web.One.Get<SettingsService>();
+        await settings.Update<RetentionSettings>(s => s.AuditYears = 1, null);
+        try
+        {
+            var job = (await admin.PostJson("/api/admin/retention/run", new { }))["jobId"]!.GetValue<Guid>();
+            await WebApp.Soon(async () => { await Pass(admin); return await Status(job) == "done"; }, "the cleanup is done");
+            Assert.Equal("""{"skipped": "not in the web edition"}""", await web.Db.Scalar<string>("select result->>'audit' from core.jobs where id = @job", new { job }));
+            Assert.True(await web.Db.Scalar<long>("select count(*) from core.audit_log") >= before);
+        }
+        finally { await settings.Update<RetentionSettings>(s => s.AuditYears = 0, null); }
     }
 
     [DbFact]

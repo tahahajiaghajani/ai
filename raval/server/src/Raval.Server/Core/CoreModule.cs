@@ -410,10 +410,11 @@ public sealed class CoreModule : IModule
         });
         // the time limit of one run per lane and per kind (Core/Jobs/JobLimits.cs), for the queue page's settings
         g.MapGet("/queue/limits", async (UserContext who, AccessService access, SettingsService settings, JobRegistry registry, HardwareProfile profile,
-            Backlog backlog, CancellationToken ct) =>
+            RavalOptions options, Backlog backlog, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageQueue, ct);
             var q = await settings.Get<QueueSettings>(ct);
+            var longest = JobLimits.Longest(options);
             var (perOwner, perLane) = await backlog.Caps(ct);
             return Results.Ok(new
             {
@@ -425,9 +426,11 @@ public sealed class CoreModule : IModule
                     defaultMinutes = JobLimits.LaneDefault(l).TotalMinutes,
                     minutes = q.TimeLimitMinutes.TryGetValue(l, out var m) && m > 0 ? m : (int?)null,
                 }),
+                // the longest run whatever these say (the web edition's: its work runs inside requests)
+                longestMinutes = longest?.TotalMinutes,
                 kinds = registry.Limits.OrderBy(k => k.Lane).ThenBy(k => k.Kind).Select(k =>
                 {
-                    var (limit, source) = JobLimits.For(k.Kind, k.Lane, k.TimeLimit, q);
+                    var (limit, source) = JobLimits.For(k.Kind, k.Lane, k.TimeLimit, q, longest);
                     return new { kind = k.Kind, lane = k.Lane, handlerMinutes = k.TimeLimit?.TotalMinutes, minutes = limit.TotalMinutes, source };
                 }),
             });

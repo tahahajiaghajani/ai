@@ -143,6 +143,17 @@ public static class EmergencyAccess
             "اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند: آن نشانی‌ها را بررسی کنید."), ct);
     }
 
+    /// <summary>The web edition: wrong passwords have closed an emergency account to the network they came from
+    /// (<see cref="SignInLock"/>; it stays open from every other). The security officers are told once per lockout window and
+    /// server, from however many networks it is guessed.</summary>
+    public static async Task Guessed(IServiceProvider sp, Guid userId, string username, string? ip, SecuritySettings s, CancellationToken ct)
+    {
+        if (!FirstIn(GuessesTold, userId, TimeSpan.FromMinutes(Math.Max(1, s.LockoutMinutes)))) return;
+        await Alert(sp, new SecurityAlert($"گذرواژهٔ حساب اضطراری «{username}» حدس زده می‌شود",
+            $"پس از {Fa(s.LockoutThreshold)} تلاش ناموفق از نشانی {ip ?? "نامعلوم"}، ورود با حساب اضطراری «{username}» از آن شبکه برای {Fa(s.LockoutMinutes)} دقیقه " +
+            "بسته شد؛ از شبکه‌های دیگر باز است. اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند."), ct);
+    }
+
     /// <summary>True for the first caller in <paramref name="window"/> for <paramref name="key"/> (atomic).</summary>
     private static bool FirstIn(ConcurrentDictionary<Guid, DateTime> told, Guid key, TimeSpan window)
     {
@@ -173,8 +184,8 @@ public static class EmergencyAccess
             await access.DemandGlobal(who, Perm.ManageSecurity, ct);
             var s = await settings.Get<SecuritySettings>(ct);
             // a sealed password that signed in since is no longer a secret: the page asks for a new seal
-            var items = await db.Rows("""
-                select u.id, u.username::text as username, u.display_name, u.is_system_admin, u.status, coalesce(u.locked_until > now(), false) as locked,
+            var items = await db.Rows($"""
+                select u.id, u.username::text as username, u.display_name, u.is_system_admin, u.status, {SignInLock.Account} as locked,
                        u.mfa_enabled, u.emergency_sealed_at as sealed_at, b.display_name as sealed_by_name, u.emergency_used_at as used_at,
                        coalesce(u.emergency_used_at > u.emergency_sealed_at, false) as used_since_sealed, u.last_login_at,
                        (select count(*) from iam.sessions x where x.user_id = u.id and x.revoked_at is null and x.expires_at > now())::int as open_sessions

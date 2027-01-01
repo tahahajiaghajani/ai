@@ -77,8 +77,26 @@ public sealed class JobContext
     public Guid? OwnerId { get; init; }
     public required IServiceProvider Services { get; init; }
     internal Func<object, Task>? ProgressWriter { get; init; }
+    internal Func<NpgsqlTransaction, JsonObject, Task>? StateWriter { get; init; }
+    internal Func<bool>? TimeUp { get; init; }
 
     public Task Progress(object progress) => ProgressWriter?.Invoke(progress) ?? Task.CompletedTask;
+
+    /// <summary>Keeps in the payload how far the job has come, in the transaction of the step it is about: a later run (after
+    /// <see cref="JobOutcome.Continue"/>, a failure, a time limit, a restart) goes on from there and repeats nothing. Throws
+    /// when the job is no longer this run's (cancelled, or taken back): the step is rolled back, whoever has the job does it.</summary>
+    public async Task Keep(NpgsqlTransaction tx, JsonObject state)
+    {
+        foreach (var (k, v) in state) Payload[k] = v?.DeepClone();
+        if (StateWriter is { } write) await write(tx, Payload);
+    }
+
+    /// <summary>The last attempt: a failure of this run is the job's.</summary>
+    public bool LastAttempt => Attempt >= MaxAttempts;
+
+    /// <summary>The run's time limit has come (its token is cancelled) — not the server's stop, after which the job runs again,
+    /// nor its cancellation.</summary>
+    public bool OutOfTime => TimeUp?.Invoke() == true;
     public T Get<T>(string key, T fallback = default!) =>
         Payload.TryGetPropertyValue(key, out var v) && v is not null ? v.Deserialize<T>(Json.Options) ?? fallback : fallback;
 }

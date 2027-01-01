@@ -6,6 +6,10 @@ namespace Raval.Core.Data;
 /// <summary>What a database error says about trying again.</summary>
 public static class DbErrors
 {
+    /// <summary>What a write is answered while the database takes none (SQLSTATE 25006: a standby, or Supabase's once its disk is
+    /// nearly full).</summary>
+    public const string ReadOnly = "پایگاه داده فقط‌خواندنی شده است و چیزی ذخیره نمی‌شود؛ معمولاً یعنی دیسک آن پر شده است. به مدیر سامانه خبر دهید.";
+
     /// <summary>
     /// The database is busy or out of reach for now, so the same request may succeed shortly: no pooled connection free
     /// in time, a broken or refused connection, the server starting or shutting down, too many connections or too little

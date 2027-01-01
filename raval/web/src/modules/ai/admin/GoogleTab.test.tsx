@@ -24,8 +24,12 @@ const connection = (provider: Partial<NonNullable<GoogleConnection["provider"]>>
   ] : [],
 } as GoogleConnection);
 
-const passed: GoogleTest = { ok: true, checks: [{ name: "models", model: null, ok: true, ms: 120, detail: "۱۴ مدل" }, { name: "chat", model: "gemini-helium", ok: true, ms: 800, detail: "سلام" }], available: ["gemini-helium", "gemini-9-new"] } as any;
-const keyRefused: GoogleTest = { ok: false, checks: [{ name: "models", model: null, ok: false, ms: 90, detail: "کلید پذیرفته نشد." }], available: [] } as any;
+const passed: GoogleTest = { ok: true, taken: true, checks: [{ name: "models", model: null, ok: true, ms: 120, detail: "۱۴ مدل" }, { name: "chat", model: "gemini-helium", ok: true, ms: 800, detail: "سلام" }], available: ["gemini-helium", "gemini-9-new"] } as any;
+const keyRefused: GoogleTest = { ok: false, taken: false, checks: [{ name: "models", model: null, ok: false, ms: 90, detail: "کلید پذیرفته نشد." }], available: [] } as any;
+
+/** Google lists the models for the key, and every one of them refuses it. */
+const knownOnly: GoogleTest = { ok: false, taken: false, checks: [{ name: "models", model: null, ok: true, ms: 90, detail: null }, { name: "chat", model: "gemini-helium", ok: false, ms: 70, detail: "پروژهٔ این کلید را تأیید کنید." }], available: ["gemini-helium"] } as any;
+const oneRests: GoogleTest = { ok: false, taken: true, checks: [{ name: "models", model: null, ok: true, ms: 90, detail: null }, { name: "chat", model: "gemini-helium", ok: false, ms: 70, detail: "سهمیهٔ امروز تمام شده است." }], available: ["gemini-helium"] } as any;
 
 let calls: ApiCall[];
 async function open(stored: GoogleConnection, test: () => unknown, put: (body: any) => unknown = () => stored) {
@@ -86,6 +90,25 @@ describe("the connection to Google AI Studio", () => {
     await click(button(page.div, "با این حال ذخیره شود"));
     await waitFor(() => sent("PUT").length === 1, "the save");
     expect(sent("PUT")[0].body.apiKey).toBe("AQ.wrong");
+  });
+
+  it("does not put a key no model answers in the place of one that works", async () => {
+    const page = await open(connection({}), () => knownOnly);
+    await type(page.div, "AQ.unverified");
+    await click(button(page.div, "آزمایش و ذخیره"));
+    await waitFor(() => page.div.textContent!.includes("هیچ مدل گفتگویی با آن پاسخ نداد. چیزی ذخیره نشد."), "the result");
+    expect(page.div.textContent).toContain("پروژهٔ این کلید را تأیید کنید.");
+    expect(sent("PUT")).toHaveLength(0);
+    await click(button(page.div, "با این حال ذخیره شود"));
+    await waitFor(() => sent("PUT").length === 1, "the save");
+  });
+
+  it("is kept when its models only rest for now", async () => {
+    const page = await open(connection({}), () => oneRests);
+    await type(page.div, "AQ.used-up-today");
+    await click(button(page.div, "آزمایش و ذخیره"));
+    await waitFor(() => page.div.textContent!.includes("کلید پذیرفته شد، ولی همهٔ مدل‌ها پاسخ ندادند. ذخیره شد."), "the result");
+    expect(sent("PUT")[0].body.apiKey).toBe("AQ.used-up-today");
   });
 
   it("keeps the stored key when none is typed, and only tests when asked to", async () => {

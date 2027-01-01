@@ -8,6 +8,10 @@ web edition is the **same server** for who has no server: a container on **Verce
 One code base, two editions: nothing is ported, no second web app. What differs is decided by `RavalOptions.Web.Enabled`
 and lives in `App/Web`. A server of one's own runs none of it.
 
+It is for getting to know Raval, for showing it and for small groups. Vercel's container runtime is still **Beta**, which
+Vercel does not recommend for full production on any plan, and the data leaves the organisation's network: an
+organisation's own work belongs on a server of its own, and the guide says so first.
+
 ## 1. What the host is like
 
 | | Consequence |
@@ -15,9 +19,11 @@ and lives in `App/Web`. A server of one's own runs none of it.
 | A process is **paused between requests**, stopped when nobody asks for five minutes, and there may be several | No loop, no timer, no held connection (hub, `LISTEN`) works. Work is done inside requests (§5), what other processes change is read from the database (§4) |
 | Its disk is its own and goes with it | Files live in the database, the disk is a cache (§7) |
 | A request body is at most 4.5 MB, and so is an answer, except a streamed one | Large uploads come in parts (§7); `WebHost.Streamed` drops the length of a large answer so that it is streamed |
-| A request may take 300 s | A pass gives back what still runs at 240 s (`WebEdition.WorkLimit`); calls to a model end before |
+| A request may take 300 s | A pass ends within 240 s (`WebEdition.WorkLimit`), a job's run within 3 min (`RunLimit`), a call to a model within 150 s (`ModelLimit`): §5 |
 | Supabase is reached through its **transaction pooler** (6543): no session state, no prepared statements | `DbOptions.Pooled`; what needs a session (advisory locks of a session, `pg_dump`) goes to port 5432 (`DbOptions.SessionAddress`) |
+| The way there is the Internet | The connection is encrypted (`sslmode=require` when the address says nothing); the database server's certificate is **not checked**, as Supabase signs it with a root of its own. The guide says so; `sslmode=verify-full` with a root certificate is not offered |
 | The free plans have limits per month (requests, processor time, memory) | Nothing asks for work or news without a reason (§5, §6) |
+| Supabase turns a database whose disk is nearly full read-only | Whoever is signed in goes on reading (`Sessions`, `DbErrors.ReadOnly`), what writes answers 503 `db_readonly` and says so; the health page warns from 400 MB on (`HealthRules.FreePlan`) |
 
 `Dockerfile.vercel` is the image (Vercel picks the file by its name when the project's Root Directory is `raval`), and
 `vercel.json` the region (`fra1`), the daily call of the timer and the Ignored Build Step. `functions` is left out on
@@ -62,7 +68,22 @@ registers an `IWebCache`, and its table gets a trigger in a new migration.
 
 `JobWorker`'s loops do not run. A **pass** (`WebWork.Run` → `JobWorker.Drain`) does the queue's upkeep, runs what is due
 in every lane by the same rules as the loops, then what other modules do in loops (`IWebUpkeep`), and writes what they
-hold in memory (`IWebFlush`, also at the end of every request). Who asks for one:
+hold in memory (`IWebFlush`, also at the end of every request).
+
+A pass takes up new jobs for 25 s (`Claiming`), then waits for those it runs. A run lasts three minutes at most
+(`RunLimit`, whatever the kind's own limit is) and its grace 18 s, so the last one taken up has ended before the pass does
+(25 + 180 + 18 < 240): work that never fits is a failed attempt and, after the last, a dead job that is told, instead of
+beginning again in every pass. **Work that may take longer goes on in steps**: a handler does a part, keeps how far it came
+with what it did (`JobContext.Keep(tx, state)`, in the transaction of the step) and returns `JobOutcome.Continue`; so do
+the nightly insights and a scheduled report with many recipients. `JobContext.OutOfTime` and `LastAttempt` tell a handler
+that must leave something behind (a document marked as failed) why it ends.
+
+Whoever asks while a pass of this process still takes up jobs is heard by it (`JobWorker.Intake`: it looks at the queue
+again at once, also while it waits for a long run) and told to come back (`{ran: 0, more: true, wait: 5}`). Past its 25 s
+a second pass runs beside it: a person's upload does not wait for somebody else's long summary. Before the jobs a pass
+claimed run, it reads what other processes changed (§4): a job may have been queued together with the change it is about.
+
+Who asks for a pass:
 
 - **the timer**: `pg_cron` with `pg_net` in the Supabase project calls `/api/cron/tick` every minute with `CRON_SECRET`
   (Vercel's own, once a day on the free plan, is the fallback). The health page warns when it does not come;
@@ -73,7 +94,8 @@ hold in memory (`IWebFlush`, also at the end of every request). Who asks for one
 
 Regular rounds (`AddRecurringJob`) count neither in `ran` nor in `wait`: some keep themselves going every few seconds,
 and a page that asked again for their sake would never stop. They run in every pass; a pass a browser asks for lets them
-take their turn at once.
+take their turn at once. A page that hears `more` and sees nothing run waits longer each time (up to 30 s) and stops after
+six such answers: the next request that queues work, or the timer, starts it again.
 
 A new hosted service goes into `WebHost.On` (it may run while requests are served) or `WebHost.Off` (with what does its
 work here); `WebHostTests` fails until it is in one of them.
@@ -83,7 +105,8 @@ work here); `WebHostTests` fails until it is in one of them.
 No hub. `LiveFeed` keeps each event for 15 minutes in `core.live_events`; `GET /api/live?after=<id>` answers
 `{last, missed, events, work}`: this person's events and everyone's, those of the last seconds again (one committed late
 may have a lower id), 200 at most, `missed` when there were more. Pages ask every 20 s, every 45 s when nobody has touched
-them for five minutes, never while the tab is hidden (`web/src/app/news.ts`, behind the same `useLiveEvent`).
+them for five minutes, never while the tab is hidden (`web/src/app/news.ts`, behind the same `useLiveEvent`). Events of one
+answer come together: a handler without an argument is called once for all of them.
 
 ## 7. Files
 
@@ -94,13 +117,15 @@ file goes through `Here` (or `ReadAll`).
 An upload larger than about 4 MB is sent in parts: `PUT /api/uploads/{id}/{n}` (4.4 MB each, 100 at most), then the
 request itself without a body and with `X-Raval-Upload: {id}/{count}` and `X-Raval-Upload-Type`
 (`web/src/app/uploads.ts` does it for `api.upload`). Parts belong to who sent them, count against the largest file of the
-settings (twice that per person) and are thrown away after an hour.
+settings (twice that per person) and are given up, all of an upload together, when none came for ten minutes.
 
 ## 8. What is not here
 
 Backups, hardware, the key's escrow, antivirus, Active Directory, Windows sign-in, the bundled models and their files:
 their endpoints answer 409 `not_in_web_edition`, and the web app leaves their pages out (`isWeb()`,
 `web/src/app/edition.ts`). Backups are Supabase's, or the owner's own `pg_dump` on port 5432 (the guide's section 6).
+The audit log is never shortened: old events are deleted only once they are archived in a file, and there is no folder
+for it (`AuditChain.Prune`); the retention page says so.
 Demo mode has nobody to sign in (its accounts come with the demo package, which only a server of one's own restores): its
 settings are not shown, and no page asks for its accounts.
 
@@ -109,13 +134,22 @@ loopback one is never believed. In place of `raval reset-admin` and `raval reset
 `select iam.reset_admin('admin')` and `select iam.reset_security()` in Supabase's SQL editor (audited and announced like
 the commands; only the database's owner may call them).
 
+**The sign-in page is open to the whole Internet**, so wrong passwords do not lock an account there as on a server of
+one's own, where anybody who knows a name could keep its owner out (`Core/Auth/SignInLock.cs`, table
+`iam.sign_in_failures`): the policy's number of tries locks the name for the network they came from alone (an IPv4
+address, an IPv6 /64), twenty times as many from everywhere together lock it for all, never an emergency account. Names
+that nobody has are counted alike. The audit log lists the first 50 refused tries of a network within the lockout's minutes
+and then one `auth.login_flood`: it takes no deletion, and a stranger must not fill the database with their tries.
+
 ## 9. Google AI Studio
 
-One card of the AI page («مدیریت» ← «هوش مصنوعی» ← «Google AI Studio», both editions; the web edition opens with it):
-paste the key, choose models in order, test. `GoogleAdmin` (`/api/ai/admin/google`) writes ordinary rows of
-`ai.providers` and `ai.models`, so routing, limits and the queue are those of every service: chat through Google's
-OpenAI-compatible address, embeddings through `:batchEmbedContents` (`GoogleApi`). A model whose quota is used up rests
-until Google says and the next of the list answers. `ConnectionTest` says in Persian what Google answered.
+One card of the AI page («مدیریت» ← «هوش مصنوعی» ← «Google AI Studio»), in the web edition, whose AI page opens with it; a
+server of one's own that may reach Google adds it like any other service. Paste the key, choose models in order, test: the
+key is kept when a chat model answers, or would if it did not rest just now. `GoogleAdmin` (`/api/ai/admin/google`) writes
+ordinary rows of `ai.providers` and `ai.models`, so routing, limits and the queue are those of every service: chat through
+Google's OpenAI-compatible address, embeddings through `:batchEmbedContents` (`GoogleApi`). A model whose quota is used up
+rests until Google says and the next of the list answers; what Google's rules on content refuse is refused once, not asked
+of every model in turn. `ConnectionTest` says in Persian what Google answered.
 
 ## 10. Checks
 

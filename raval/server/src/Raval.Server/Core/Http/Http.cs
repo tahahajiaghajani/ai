@@ -146,6 +146,7 @@ public static class ErrorHandling
         PostgresException { SqlState: "57014" } => (503, "db_timeout", "اجرای این درخواست از مهلت پایگاه داده گذشت؛ اگر فهرست یا جستجوی بزرگی است آن را محدودتر کنید، وگرنه کمی بعد دوباره تلاش کنید.", null, null),
         // a wait for a row or table that another transaction holds past its limit (a long import, a busy case)
         PostgresException { SqlState: "55P03" } => (503, "db_locked", "داده‌ای که این درخواست لازم دارد در دست کار دیگری است؛ کمی بعد دوباره تلاش کنید.", null, null),
+        PostgresException { SqlState: PostgresErrorCodes.ReadOnlySqlTransaction } => (503, "db_readonly", DbErrors.ReadOnly, null, null),
         // only a busy or unreachable database is "unavailable" (with Retry-After): a request the database refuses for its
         // content is refused again on every try
         NpgsqlException n when DbErrors.Transient(n) => (503, "db_unavailable", "پایگاه داده در دسترس نیست؛ کمی بعد دوباره تلاش کنید.", null, null),

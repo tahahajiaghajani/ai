@@ -15,27 +15,28 @@ interface Passed {
 }
 
 /** Seconds to wait after that many passes in a row that ran nothing (work another process has in hand, a paused lane);
- *  after the last of them the page stops asking: the timer, or the next news (live.ts), takes it up. */
+ *  after the last of them the page stops asking: the timer, or the next news (news.ts), takes it up. */
 const IDLE = [0, 2, 5, 10, 20, 30];
 
 let busy = false;
 let asked = false;
 let underway = false;
 let wake: (() => void) | null = null;
-const listeners = new Set<() => void>();
+type Listener = (ran: number | null) => void;
+const listeners = new Set<Listener>();
 
-/** A pass this tab asked for is running: pages change soon, so the news is read more often (live.ts). */
+/** A pass this tab asked for is running: pages change soon, so the news is read more often (news.ts). */
 export const passing = (): boolean => underway;
 
-/** Hears when a pass begins and when it ends. */
-export function onPass(listener: () => void): () => void {
+/** Hears when a pass begins (null) and, when it ends, how many jobs it ran. */
+export function onPass(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
 
-function tell(now: boolean) {
-  underway = now;
-  listeners.forEach((l) => l());
+function tell(ran: number | null) {
+  underway = ran === null;
+  listeners.forEach((l) => l(ran));
 }
 
 /** Asks for a pass over the queue: now, or as soon as the one under way has ended. */
@@ -44,6 +45,12 @@ export function tick(): void {
   asked = true;
   wake?.();
   if (!busy) void passes();
+}
+
+/** The news says that work waits. Unlike work this tab has just queued it may have to wait on (for a lane whose places are
+ *  all taken), so it never cuts short the pauses between the passes of a tab that is already asking. */
+export function tickForWaiting(): void {
+  if (!busy) tick();
 }
 
 /** An answer of the API: one marked with WORK_HEADER queued work that is due. */
@@ -57,8 +64,9 @@ async function passes() {
   try {
     while (asked) {
       asked = false;
-      tell(true);
-      const passed = await pass().finally(() => tell(false));
+      tell(null);
+      const passed = await pass();
+      tell(passed?.ran ?? 0);
       if (!passed) {
         asked = false;
         return;

@@ -251,7 +251,8 @@ internal sealed class ProviderRouter
         caps.Mode = p.Options.JsonSchema is "on" or "off" ? p.Options.JsonSchema : "auto";
         return new TargetConnection(targetId, p.Id, p.Name, false, spec.Role, model, client, p.Options.External, p.Options.ContextTokens, caps, Breaker(targetId))
         {
-            Chain = spec.Role == ModelRoles.Chat && p.Options.ChatFallbacks is { Count: > 0 },
+            // (behind Google's strong model stand its chat models, each with a quota of its own)
+            Chain = spec.Role == ModelRoles.Chat && p.Options.ChatFallbacks is { Count: > 0 } || spec.Role == ModelRoles.ChatLarge && GoogleApi.Is(p),
         };
     }
 

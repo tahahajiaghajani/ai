@@ -13,7 +13,7 @@ namespace Raval.Modules.Ai.Providers;
 /// to JSON instructions).</summary>
 public enum ProviderFlavor { LlamaCpp, OpenAi, Google }
 
-public enum ProviderErrorKind { Transport, Timeout, Auth, NotFound, BadRequest, ContextLength, RateLimited, Server, Protocol }
+public enum ProviderErrorKind { Transport, Timeout, Auth, NotFound, BadRequest, ContextLength, Withheld, RateLimited, Server, Protocol }
 
 /// <summary>A failed provider call. <see cref="IsProviderFault"/> errors count against the circuit breaker and fall
 /// back to the next provider; bad requests do not (another provider would refuse them too).</summary>
@@ -26,7 +26,11 @@ public sealed class ProviderException(ProviderErrorKind kind, string message, in
     public TimeSpan? RetryAfter { get; init; }
     /// <summary>A rate limit of the day: the model takes no more calls until the provider counts anew.</summary>
     public bool Daily { get; init; }
-    public bool IsProviderFault => Kind is not (ProviderErrorKind.BadRequest or ProviderErrorKind.ContextLength or ProviderErrorKind.RateLimited);
+    /// <summary>The account's plan does not have the model: waiting does not help.</summary>
+    public bool NotInPlan { get; init; }
+    public bool IsProviderFault => Kind is not (ProviderErrorKind.BadRequest or ProviderErrorKind.ContextLength or ProviderErrorKind.Withheld or ProviderErrorKind.RateLimited);
+    /// <summary>Would the same call be answered later, with nothing changed (a used-up quota, a busy or silent server)?</summary>
+    public bool Passes => !NotInPlan && Kind is ProviderErrorKind.RateLimited or ProviderErrorKind.Server or ProviderErrorKind.Timeout or ProviderErrorKind.Transport;
 }
 
 internal sealed record ChatCall(string Model, IReadOnlyList<ChatMessage> Messages, double Temperature, int MaxTokens, JsonNode? JsonSchema, IReadOnlyList<string>? Stop);
@@ -388,6 +392,7 @@ internal sealed class OpenAiClient
             if (delta?["reasoning_content"] is JsonValue rv && rv.TryGetValue<string>(out var r) && r.Length > 0) yield return new TextEvent(r, Reasoning: true);
             if (delta?["content"] is JsonValue cv && cv.TryGetValue<string>(out var t) && t.Length > 0) yield return new TextEvent(t);
             else if (c["text"] is JsonValue tv && tv.TryGetValue<string>(out var t2) && t2.Length > 0) yield return new TextEvent(t2);
+            RefuseWithheld(c);
         }
         if (n["usage"] is JsonObject u)
         {
@@ -409,9 +414,18 @@ internal sealed class OpenAiClient
         {
             if (m["reasoning_content"] is JsonValue rv && rv.TryGetValue<string>(out var r) && r.Length > 0) list.Add(new TextEvent(r, true));
             if (m["content"] is JsonValue cv && cv.TryGetValue<string>(out var t)) list.Add(new TextEvent(t));
+            RefuseWithheld(choices[0]!);
         }
         if (n?["usage"] is JsonObject u) list.Add(new UsageEvent(Int(u["prompt_tokens"]), Int(u["completion_tokens"])));
         return list;
+    }
+
+    /// <summary>An answer the provider's rules on content ended (<c>finish_reason</c>: <c>content_filter</c>, at Google with its own
+    /// reason after it) is no answer, however much of it came.</summary>
+    private static void RefuseWithheld(JsonNode choice)
+    {
+        if (choice["finish_reason"] is JsonValue v && v.TryGetValue<string>(out var reason) && reason.StartsWith("content_filter", StringComparison.OrdinalIgnoreCase))
+            throw new ProviderException(ProviderErrorKind.Withheld, $"سرویس مدل محتوای این متن را نپذیرفت ({reason}).");
     }
 
     private static int Int(JsonNode? n)

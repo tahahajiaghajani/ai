@@ -283,7 +283,9 @@ function JobDetails({ id, onClose }: { id: string | null; onClose: () => void })
 }
 
 /** Where a kind's time limit comes from (server: JobLimits.For). */
-const LIMIT_SOURCE: Record<string, string> = { kind: "تنظیم همین نوع", handler: "پیش‌فرض همین نوع", lane: "تنظیم خط", default: "پیش‌فرض خط" };
+const LIMIT_SOURCE: Record<string, string> = {
+  kind: "تنظیم همین نوع", handler: "پیش‌فرض همین نوع", lane: "تنظیم خط", default: "پیش‌فرض خط", edition: "سقف نسخهٔ وب",
+};
 const MAX_LIMIT_MINUTES = 7 * 24 * 60;
 
 type Limits = {
@@ -291,6 +293,8 @@ type Limits = {
   backlog?: { perOwner: number; perLane: number; defaultPerOwner: number; defaultPerLane: number };
   lanes: { lane: string; defaultMinutes: number; minutes?: number | null }[];
   kinds: { kind: string; lane: string; handlerMinutes?: number | null; minutes: number; source: string }[];
+  /** The longest run there is whatever the others say: the web edition's, whose work runs inside requests. */
+  longestMinutes?: number | null;
 };
 
 function QueueSettingsForm() {
@@ -349,6 +353,7 @@ function QueueSettingsForm() {
         <ErrorAlert error={limits.error} />
         <Typography.Paragraph type="secondary">
           کاری که از مهلت خود بگذرد متوقف می‌شود و تا پایان تلاش‌هایش دوباره اجرا می‌شود. مهلت یک نوع کار بر مهلت خط آن مقدم است.
+          {limits.data?.longestMinutes ? ` در نسخهٔ وب هیچ اجرایی بیش از ${faNum(limits.data.longestMinutes)} دقیقه نیست، هرچه اینجا نوشته شود.` : ""}
         </Typography.Paragraph>
         <Row gutter={12}>
           {Object.entries(LANES).map(([l, label]) => (

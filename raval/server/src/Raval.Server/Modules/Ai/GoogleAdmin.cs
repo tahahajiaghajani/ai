@@ -11,7 +11,7 @@ namespace Raval.Modules.Ai;
 /// <summary>What the connection page of Google AI Studio sends.</summary>
 /// <param name="ApiKey">the key (empty or the mask: the stored one)</param>
 /// <param name="Models">chat models in the order they are asked</param>
-/// <param name="Large">a stronger model for the heavy work (none: the chat models do it too)</param>
+/// <param name="Large">a stronger model for the assistant's «دقیق» mode (none: the chat models answer there too)</param>
 /// <param name="Embed">the model of the documents' semantic search (none: search by words only)</param>
 public sealed record GoogleInput(string? ApiKey, List<string>? Models, string? Large, string? Embed, bool Enabled = true);
 
@@ -142,8 +142,12 @@ internal sealed class GoogleAdmin(ProviderStore store, ProviderRouter router, Ai
         scheduler.Pump();
     }
 
-    /// <summary>Lists the key's models, then asks each configured one (at once: a page waits for the answer). A key Google does
-    /// not take is told once, not once per model.</summary>
+    /// <summary>
+    /// Lists the key's models, then asks each configured one (at once: a page waits for the answer). A key Google does not take is
+    /// told once, not once per model. <c>taken</c>: the key is worth keeping — a chat model answered, or would but for something that
+    /// passes. Google lists its models for every key there is, also for one whose every question it refuses (a project still to be
+    /// verified, no credit left): such a key must not take the place of one that works.
+    /// </summary>
     private async Task<object> Test(ProviderConfig p, CancellationToken ct)
     {
         var client = router.ClientFor(p)!;
@@ -156,9 +160,13 @@ internal sealed class GoogleAdmin(ProviderStore store, ProviderRouter router, Ai
             available = await client.Models(cts.Token);
             return null;
         }, ct);
-        if (!account.Ok) return new { ok = false, checks = new[] { account }, available };
+        if (!account.Ok) return new { ok = false, taken = false, checks = new[] { account }, available };
         var checks = await Task.WhenAll(ConnectionTest.Of(p).Select(c => ConnectionTest.Run(c.Name, c.Model, () => ConnectionTest.Ask(client, c.Name, c.Model, caps, cts.Token), ct)));
-        return new { ok = checks.All(c => c.Ok), checks = checks.Prepend(account), available = available.Where(IsChat).ToList() };
+        return new
+        {
+            ok = checks.All(c => c.Ok), taken = checks.Any(c => c.Name == Runtime.ModelRoles.Chat && (c.Ok || c.Passes)),
+            checks = checks.Prepend(account), available = available.Where(IsChat).ToList(),
+        };
     }
 
     /// <summary>A model that answers in text (the list also has those that make pictures, speech, vectors …).</summary>

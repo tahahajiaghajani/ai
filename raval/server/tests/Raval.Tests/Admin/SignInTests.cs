@@ -101,6 +101,36 @@ public class WindowsSignOnTests(AdminApp app) : IClassFixture<AdminApp>
     }
 }
 
+/// <summary>A user name is the same in any case, as Windows and the directory have it (the column is citext, and every lookup
+/// by a name compares it so): a phone writes the first letter of what is typed large.</summary>
+public class UsernameCaseTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    [DbFact]
+    public async Task ANameIsTheSameInAnyCase()
+    {
+        var local = await app.User("case.local", admin: true);
+        var me = await (await app.Login("Case.Local")).GetJson("/api/auth/me");
+        Assert.Equal((local.ToString(), "case.local"), (me["user"].Str("id"), me["user"].Str("username")));
+
+        // a taken name is named as taken, and not only refused by the index
+        var admin = await app.Login("case.local");
+        var (status, body) = await admin.Send(HttpMethod.Post, "/api/admin/users", new { username = "CASE.local", displayName = "همنام" });
+        Assert.Equal((409, "duplicate_username"), (status, body.Str("code")));
+
+        // accounts of the directory, where a sign-in makes none that is not there yet
+        await SignInKit.Directory(app);
+        app.Ldap.AddUser("case.domain", "Case Domain", "Case-Pass-1");
+        var domain = await SignInKit.DirectoryUser(app, "case.domain");
+        me = await (await app.Login("Case.Domain", "Case-Pass-1")).GetJson("/api/auth/me");
+        Assert.Equal(domain.ToString(), me["user"].Str("id"));
+        Assert.Equal(domain, await app.Get<DirectoryService>().ResolveWindowsUser("BANK\\CASE.DOMAIN", default));
+
+        RavalConfig.Save(app.Options);
+        Assert.Equal(0, await Cli.ResetAdmin(["Case.Local", "--data-dir", app.Options.DataDir]));
+        Assert.True(await app.Db.Scalar<bool>("select must_change_password from iam.users where id = @local", new { local }));
+    }
+}
+
 public class IpAllowListTests(AdminApp app) : IClassFixture<AdminApp>
 {
     [Theory]

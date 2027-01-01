@@ -30,9 +30,15 @@ public static class WebEdition
     /// that what it did is recorded before the host ends it.</summary>
     public static readonly TimeSpan RequestLimit = TimeSpan.FromSeconds(300), WorkLimit = TimeSpan.FromSeconds(240);
 
-    /// <summary>Longest call to a model: one begun by the last job a pass takes up (<see cref="WebWork"/>) ends before the
-    /// pass does, so the job hears that the model did not answer instead of being given back and asking again.</summary>
-    public static readonly TimeSpan ModelLimit = TimeSpan.FromSeconds(200);
+    /// <summary>How long a pass over the queue takes up new jobs (<see cref="WebWork"/>), and the longest run of one: the last
+    /// it takes up reaches its limit, and the grace after it (<see cref="Core.Jobs.JobLimits.Grace"/>), before the pass ends.
+    /// So work that never fits is a failed attempt, dead after the last and told, as on a server of one's own; given back at
+    /// the end of the pass it would begin again in every pass, and use up the month's processor time.</summary>
+    public static readonly TimeSpan Claiming = TimeSpan.FromSeconds(25), RunLimit = TimeSpan.FromMinutes(3);
+
+    /// <summary>Longest call to a model: it ends before the run that made it does, which then hears that the model did not
+    /// answer (and goes on without it) instead of being stopped.</summary>
+    public static readonly TimeSpan ModelLimit = TimeSpan.FromSeconds(150);
 
     /// <summary>Turns the options into the web edition's when the image asks for it (<see cref="Switch"/>).</summary>
     public static void Apply(RavalOptions o, Func<string, string?> env)

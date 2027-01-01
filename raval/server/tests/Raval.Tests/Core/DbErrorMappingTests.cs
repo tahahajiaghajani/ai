@@ -72,6 +72,14 @@ public class DbErrorMappingTests(TestApp app) : IClassFixture<TestApp>
             do $$ begin raise exception 'duplicate' using errcode = '23505'; end $$
             """));
         Assert.Equal((409, "duplicate"), (Status(duplicate), Code(duplicate)));
+        // a database that takes no writes (its disk is nearly full): it says so, and trying again soon helps nobody
+        var readOnly = await Assert.ThrowsAsync<PostgresException>(() => db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("set transaction read only"));
+            await c.ExecuteAsync(tx.Cmd("insert into core.settings (key, value) values ('test.readonly', '{}'::jsonb)"));
+        }));
+        Assert.Equal((503, "db_readonly"), (Status(readOnly), Code(readOnly)));
+        Assert.False(DbErrors.Transient(readOnly));
         var timeout = await Assert.ThrowsAsync<PostgresException>(() => db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("set local statement_timeout = 50"));

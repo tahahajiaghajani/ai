@@ -128,7 +128,7 @@ public sealed class WebStart(Db db, AccessService access, JobWorker worker, WebC
                 case PostgresException { SqlState: PostgresErrorCodes.InvalidCatalogName }:
                     return new("db_name", "پایگاه داده‌ای که در آخر نشانی DATABASE_URL آمده وجود ندارد؛ در Supabase نام آن postgres است.");
                 case PostgresException { SqlState: PostgresErrorCodes.ReadOnlySqlTransaction }:
-                    return new("db_readonly", "پایگاه دادهٔ Supabase فقط‌خواندنی شده است؛ معمولاً یعنی حجم آن از سقف پلن گذشته است.");
+                    return new("db_readonly", DbErrors.ReadOnly);
                 case SocketException { SocketErrorCode: SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain }:
                     return new("db_host", "میزبان پایگاه داده پیدا نشد؛ نشانی DATABASE_URL را دوباره کامل از Supabase کپی کنید (روش Transaction pooler).");
                 case SocketException or TimeoutException:

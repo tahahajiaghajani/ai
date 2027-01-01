@@ -1,5 +1,6 @@
 using Raval.App;
 using Raval.Core.Audit;
+using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
@@ -34,17 +35,15 @@ public interface IWebUpkeep
 /// The queue's work in a process that only runs while a request is there (the web edition). A pass (<see cref="Run"/>) is
 /// made by whoever asks for one: the timer, which the database calls every minute (<see cref="CronPath"/>: pg_cron; the
 /// host's own timer once a day besides), and the browser of a person whose request queued something due
-/// (<see cref="Header"/>, then <c>POST /api/work/tick</c>). One pass at a time in each process; several processes share the
-/// queue as the lanes' loops of several servers do.
+/// (<see cref="Header"/>, then <c>POST /api/work/tick</c>). While a pass takes up work it hears whoever asks for one in its
+/// process (<see cref="JobWorker.Intake"/>); one that only waits for what it took up does not stand in the way of the next.
+/// Several processes share the queue as the lanes' loops of several servers do.
 /// </summary>
 public sealed class WebWork
 {
     /// <summary>On an answer: the request queued work that is due now, so a pass is worth asking for.</summary>
     public const string Header = "X-Raval-Work";
     public const string CronPath = "/api/cron/tick";
-
-    /// <summary>How long a pass takes up new jobs. What it started may go on until <see cref="WebEdition.WorkLimit"/>.</summary>
-    private static readonly TimeSpan Claiming = TimeSpan.FromSeconds(25);
 
     private readonly Db _db;
     private readonly JobWorker _worker;
@@ -58,8 +57,8 @@ public sealed class WebWork
     private readonly IWebOutbox[] _outboxes;
     private readonly ILogger<WebWork> _log;
     private readonly Lock _sync = new();
-    private bool _running, _wanted;
-    private long _asked;
+    private JobWorker.Intake? _intake;
+    private readonly SemaphoreSlim _upkeeping = new(1, 1);
     private long _prunedAt = Environment.TickCount64 - (long)PruneEvery.TotalMilliseconds, _cronAt = long.MinValue / 2;
     private static readonly TimeSpan PruneEvery = TimeSpan.FromMinutes(5);
     private static readonly AsyncLocal<bool[]?> Queued = new();
@@ -75,51 +74,39 @@ public sealed class WebWork
     }
 
     /// <param name="Ran">jobs this pass ran, the regular rounds not counted</param>
-    /// <param name="More">work that is due is left, or another pass is at it: worth asking again after <paramref name="Wait"/></param>
+    /// <param name="More">work that is due is left, or a pass under way takes it up: worth asking again after <paramref name="Wait"/></param>
     /// <param name="Wait">seconds until asking again is worth it; null: nothing but the regular rounds is due within the next
     /// minute, and the timer is there for them</param>
     public sealed record Passed(int Ran, bool More, int? Wait);
 
-    /// <summary>One pass over the queue, or none when one is under way in this process (it looks once more before it ends).
-    /// The work does not stop when whoever asked goes away: a pass is not the asker's alone.</summary>
+    /// <summary>One pass over the queue, or none when one that still takes up work is under way in this process: it looks at
+    /// the queue again at once. The work does not stop when whoever asked goes away: a pass is not the asker's alone.</summary>
     /// <param name="wanted">a person's browser asks, because of something their request wrote: the regular rounds take their
     /// turn now (<see cref="IWebOutbox"/>)</param>
     public async Task<Passed> Run(bool wanted = false)
     {
         // what the jobs queue is this pass's own: it says what is left, not the header of the request that asked for it
         Queued.Value = null;
+        JobWorker.Intake intake;
         lock (_sync)
         {
-            _asked++;
-            _wanted |= wanted;
-            if (_running) return new(0, true, 5);
-            _running = true;
+            if (_intake?.Ask(wanted) == true) return new(0, true, 5);
+            _intake = intake = new(WebEdition.Claiming, wanted);
         }
-        var ran = 0;
-        JobWorker.Drained last;
+        JobWorker.Drained done;
         try
         {
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            while (true)
-            {
-                long asked;
-                bool now;
-                lock (_sync) (asked, now, _wanted) = (_asked, _wanted, false);
-                // the jobs decide by settings and permissions as a request does: not by what another process has changed since
-                await _caches.Check(CancellationToken.None);
-                var left = Claiming - clock.Elapsed;
-                last = await _worker.Drain(left > TimeSpan.Zero ? left : TimeSpan.Zero, WebEdition.WorkLimit - clock.Elapsed, now, CancellationToken.None);
-                ran += last.Ran;
-                // someone asked while this pass was at its end: what they queued may have come after its last look
-                lock (_sync) if (asked == _asked || clock.Elapsed >= Claiming) break;
-            }
-            await Upkeep();
+            // the jobs decide by settings and permissions as a request does: not by what another process has changed since
+            await _caches.Check(CancellationToken.None);
+            done = await _worker.Drain(intake, WebEdition.WorkLimit, () => Try("reading what other processes changed", () => _caches.Now(CancellationToken.None)),
+                CancellationToken.None);
         }
-        finally { lock (_sync) _running = false; }
-        if (last.More) return new(ran, true, 1);
-        if (last.Next is { } next) return new(ran, false, Math.Max(1, (int)Math.Ceiling(next.TotalSeconds)));
+        finally { intake.End(); }
+        await Upkeep();
+        if (done.More) return new(done.Ran, true, 1);
+        if (done.Next is { } next) return new(done.Ran, false, Math.Max(1, (int)Math.Ceiling(next.TotalSeconds)));
         // a round may have to leave something to its next turn (the rules' reader waits for a change still being written)
-        return new(ran, false, wanted && await Unread(CancellationToken.None) ? 3 : null);
+        return new(done.Ran, false, wanted && await Unread(CancellationToken.None) ? 3 : null);
     }
 
     /// <summary>Whether a regular round has something to read.</summary>
@@ -138,28 +125,34 @@ public sealed class WebWork
         return false;
     }
 
-    /// <summary>What loops of their own do elsewhere, at the end of a pass: the audit chain sealed, what was kept for the
-    /// browsers and the uploads thrown away, the modules' own.</summary>
+    /// <summary>What loops of their own do elsewhere, at the end of a pass (of one at a time: passes may end together): the
+    /// audit chain sealed, what was kept for the browsers and the uploads thrown away, the modules' own.</summary>
     private async Task Upkeep()
     {
-        await Try("sealing the audit log", async () => await _sealer.SealOnce());
-        foreach (var (work, at) in _upkeep)
+        await _upkeeping.WaitAsync();
+        try
         {
-            // (a timer that calls once a minute is a moment early now and then, and would put it off to the next call)
-            if (Environment.TickCount64 - at[0] < work.Every.TotalMilliseconds - 5_000) continue;
-            at[0] = Environment.TickCount64;
-            await Try(work.GetType().Name, () => work.Run(CancellationToken.None));
-        }
-        if (Environment.TickCount64 - _prunedAt >= PruneEvery.TotalMilliseconds)
-        {
-            _prunedAt = Environment.TickCount64;
-            await Try("throwing old rows away", async () =>
+            await Try("sealing the audit log", async () => await _sealer.SealOnce());
+            foreach (var (work, at) in _upkeep)
             {
-                await _feed.Prune(CancellationToken.None);
-                await _uploads.Prune(CancellationToken.None);
-                await _db.Exec("delete from core.change_events where at < now() - interval '30 minutes'");
-            });
+                // (a timer that calls once a minute is a moment early now and then, and would put it off to the next call)
+                if (Environment.TickCount64 - at[0] < work.Every.TotalMilliseconds - 5_000) continue;
+                at[0] = Environment.TickCount64;
+                await Try(work.GetType().Name, () => work.Run(CancellationToken.None));
+            }
+            if (Environment.TickCount64 - _prunedAt >= PruneEvery.TotalMilliseconds)
+            {
+                _prunedAt = Environment.TickCount64;
+                await Try("throwing old rows away", async () =>
+                {
+                    await _feed.Prune(CancellationToken.None);
+                    await _uploads.Prune(CancellationToken.None);
+                    await _db.Exec("delete from core.change_events where at < now() - interval '30 minutes'");
+                    await SignInLock.Prune(_db, CancellationToken.None);
+                });
+            }
         }
+        finally { _upkeeping.Release(); }
         await Flush();
     }
 

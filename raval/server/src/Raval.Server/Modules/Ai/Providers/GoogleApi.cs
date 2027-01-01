@@ -221,9 +221,11 @@ internal static class GoogleApi
         var words = text.Length > 300 ? text[..300] + "…" : text;
         var quote = words.Length == 0 ? "" : $" (پیام Google: {words})";
 
-        ProviderException Of(ProviderErrorKind kind, string message, TimeSpan? wait = null, bool daily = false) =>
-            new(kind, message, status) { RetryAfter = wait, Daily = daily };
+        ProviderException Of(ProviderErrorKind kind, string message, TimeSpan? wait = null, bool daily = false, bool notInPlan = false) =>
+            new(kind, message, status) { RetryAfter = wait, Daily = daily, NotInPlan = notInPlan };
 
+        // (the word of a generation its rules ended, where others say finish_reason: content_filter)
+        if (Blocked.Contains(code)) return Of(ProviderErrorKind.Withheld, $"Google محتوای این متن را نپذیرفت ({code}).");
         if (Says("location is not supported") || Says("country, region, or territory"))
             return Of(ProviderErrorKind.Auth, "Google به درخواست‌های این کشور پاسخ نمی‌دهد. درخواست باید از کشوری فرستاده شود که Gemini در آن باز است (نسخهٔ وب: منطقهٔ fra1 در Vercel).");
         if (Reason("FREE_TIER_VERIFICATION_REQUIRED") || Says("must be verified"))
@@ -237,14 +239,16 @@ internal static class GoogleApi
             return Of(ProviderErrorKind.Auth, "این کلید اجازهٔ کار با Gemini API را ندارد. کلید را در Google AI Studio بسازید، نه در Google Cloud: https://aistudio.google.com/apikey" + quote);
         if (status == 402 || Reason("payment_required"))
             return Of(ProviderErrorKind.Auth, "اعتبار پیش‌پرداخت حساب Google تمام شده است؛ آن را در https://aistudio.google.com/billing پر کنید یا کلید یک پروژهٔ رایگان را بگذارید.");
+        if (Says("spending cap") || Says("spend cap"))
+            return Of(ProviderErrorKind.Auth, "سقف هزینهٔ ماهانهٔ این پروژه در Google پر شده است؛ آن را در https://aistudio.google.com/spend بالا ببرید یا تا آغاز ماه بعد صبر کنید.");
         if (status == 403) return Of(ProviderErrorKind.Auth, "Google اجازهٔ این کار را به کلید نداد." + quote);
         if (status == 404)
             return Of(ProviderErrorKind.NotFound, model is null ? "نشانی سرویس Google درست نیست." + quote : $"{named} پیدا نشد یا برای این کلید باز نیست؛ نام آن را بررسی کنید.");
         if (status == 429)
         {
-            if (Says("limit: 0")) return Of(ProviderErrorKind.RateLimited, $"{named} در پلن رایگان Google نیست؛ مدل دیگری انتخاب کنید یا برای پروژه صورت‌حساب بسازید.", daily: true);
+            if (Says("limit: 0")) return Of(ProviderErrorKind.RateLimited, $"{named} در پلن رایگان Google نیست؛ مدل دیگری انتخاب کنید یا برای پروژه صورت‌حساب بسازید.", daily: true, notInPlan: true);
             if (IsDaily(error, code, text)) return Of(ProviderErrorKind.RateLimited, $"سهمیهٔ امروز {named} در Google تمام شده است.", daily: true);
-            return Of(ProviderErrorKind.RateLimited, $"درخواست‌های {named} از سقف هر دقیقهٔ Google بیشتر شد.", retryAfter ?? RetryDelay(error));
+            return Of(ProviderErrorKind.RateLimited, $"درخواست‌های {named} از سقف هر دقیقهٔ Google بیشتر شد." + (Quotas(error).Any() || code.Length > 0 ? "" : quote), retryAfter ?? RetryDelay(error));
         }
         if (status >= 500) return Of(ProviderErrorKind.Server, $"{named} در سمت Google پاسخ نداد (HTTP {status})." + quote, retryAfter);
         return Of(OpenAiClient.IsContextError(text) ? ProviderErrorKind.ContextLength : ProviderErrorKind.BadRequest, $"Google درخواست را نپذیرفت (HTTP {status})." + quote);
@@ -273,12 +277,18 @@ internal static class GoogleApi
     private static bool IsDaily(JsonObject? error, string code, string text)
     {
         if (code.Equals("quota_exceeded", StringComparison.OrdinalIgnoreCase)) return true;
-        var quotas = Details(error).SelectMany(d => d["violations"] is JsonArray v ? v.OfType<JsonObject>() : [])
-            .Select(v => $"{v["quotaId"]} {v["quotaMetric"]}").ToList();
         static bool Day(string s) => s.Contains("PerDay", StringComparison.OrdinalIgnoreCase) || s.Contains("per day", StringComparison.OrdinalIgnoreCase)
             || s.Contains("per_day", StringComparison.OrdinalIgnoreCase) || s.Contains("daily", StringComparison.OrdinalIgnoreCase);
-        return quotas.Any(Day) || Day(text);
+        return Quotas(error).Any(Day) || Day(text);
     }
+
+    /// <summary>The names of the quotas a refusal says were passed.</summary>
+    private static IEnumerable<string> Quotas(JsonObject? error) =>
+        Details(error).SelectMany(d => d["violations"] is JsonArray v ? v.OfType<JsonObject>() : []).Select(v => $"{v["quotaId"]} {v["quotaMetric"]}");
+
+    /// <summary>Google's words for a generation its rules on content ended (aistudio.google.com/docs/api-errors).</summary>
+    private static readonly HashSet<string> Blocked = new(StringComparer.OrdinalIgnoreCase)
+        { "safety", "recitation", "language", "prohibited_content", "spii", "blocklist", "content_blocked" };
 
     /// <summary>RetryInfo's delay ("39s", "1.5s").</summary>
     private static TimeSpan? RetryDelay(JsonObject? error)

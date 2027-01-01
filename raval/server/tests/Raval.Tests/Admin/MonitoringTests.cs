@@ -147,6 +147,13 @@ public class HealthRuleTests
     public void DiskSpace(double freeGb, double totalGb, string expected) =>
         Assert.Equal(expected, HealthRules.Disk((long)(freeGb * Gb), (long)(totalGb * Gb), new MonitoringSettings()));
 
+    [Theory]
+    [InlineData(399, HealthRules.Ok)]
+    [InlineData(450, HealthRules.Warning)]
+    [InlineData(560, HealthRules.Warning)] // past it: the organisation has some days left
+    [InlineData(2100, HealthRules.Ok)]
+    public void TheSizeOfAFreeProjectsDatabase(long megabytes, string expected) => Assert.Equal(expected, HealthRules.FreePlan(megabytes * 1048576));
+
     [Fact]
     public void TheThresholdsFollowTheSettings()
     {

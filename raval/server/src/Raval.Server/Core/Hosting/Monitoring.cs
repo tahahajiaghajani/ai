@@ -76,6 +76,11 @@ public static class HealthRules
     public static string Certificate(double daysLeft, MonitoringSettings s) =>
         daysLeft < 7 ? Critical : daysLeft < s.CertificateWarnDays ? Warning : Ok;
 
+    /// <summary>The web edition's database near the size of Supabase's free plan or past it (500 MB for all the projects of an
+    /// organisation together, attachments included: past it the organisation is restricted, some days after a notice). One
+    /// larger than a free project's whole disk of 2 GB is on a paid plan.</summary>
+    public static string FreePlan(long databaseBytes) => databaseBytes is > 400L * 1048576 and < 2048L * 1048576 ? Warning : Ok;
+
     /// <summary>Free and total bytes of the volume a folder is on (it is created when missing), or null: the folder's own
     /// volume, not its path's root (<see cref="Volumes"/>).</summary>
     public static (long Free, long Total)? Volume(string folder)

@@ -89,12 +89,12 @@ public sealed class AdminModule : IModule
             return Results.Ok(new
             {
                 permissions = Perms.Codes(global),
-                users = await db.Row("""
+                users = await db.Row($"""
                     select count(*) filter (where status = 'active')::int as active, count(*) filter (where status <> 'active')::int as disabled,
-                           count(*) filter (where locked_until > now())::int as locked, count(*) filter (where source = 'ldap')::int as directory,
+                           count(*) filter (where {SignInLock.Account})::int as locked, count(*) filter (where source = 'ldap')::int as directory,
                            count(*) filter (where is_service)::int as service, count(*) filter (where is_system_admin)::int as admins,
                            count(*) filter (where mfa_enabled)::int as mfa, count(*) filter (where last_login_at > now() - interval '30 days')::int as active_last_month
-                    from iam.users where deleted_at is null
+                    from iam.users u where deleted_at is null
                     """, ct: ct),
                 groups = await db.Scalar<long>("select count(*) from iam.groups where deleted_at is null", ct: ct),
                 units = await db.Scalar<long>("select count(*) from iam.org_units where deleted_at is null", ct: ct),

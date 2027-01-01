@@ -88,6 +88,18 @@ public class GoogleApiTests
         Assert.Contains("The model is overloaded.", busy.Message);
     }
 
+    [Theory] // (Google writes its own reason after the word)
+    [InlineData("content_filter")]
+    [InlineData("content_filter: PROHIBITED_CONTENT")]
+    public async Task AnAnswerItsRulesEndedIsNoAnswer(string ending)
+    {
+        _google.Endings["gemini-helium"] = ending;
+        var e = await Assert.ThrowsAsync<ProviderException>(() => Chat(Client()));
+        Assert.Equal((ProviderErrorKind.Withheld, false), (e.Kind, e.IsProviderFault));
+        _google.Endings["gemini-helium"] = "length"; // cut at its limit: still an answer
+        Assert.Equal("پاسخ gemini-helium", await Chat(Client()));
+    }
+
     [Fact]
     public async Task EachTextGetsAVectorOfItsOwnInBatchesOfAHundred()
     {
@@ -122,11 +134,14 @@ public class GoogleApiTests
         { 400, """{"error": {"code": 400, "message": "User location is not supported for the API use.", "status": "FAILED_PRECONDITION"}}""", ProviderErrorKind.Auth, false, "fra1" },
         { 403, """{"error": {"code": 403, "message": "Generative Language API has not been used in project 1 before or it is disabled.", "details": [{"reason": "SERVICE_DISABLED"}]}}""", ProviderErrorKind.Auth, false, "Google AI Studio" },
         { 402, """{"error": {"code": "payment_required", "message": "Prepaid credits are depleted."}}""", ProviderErrorKind.Auth, false, "billing" },
+        { 429, """{"error": {"code": 429, "message": "Your project has exceeded its monthly spending cap. Please go to AI Studio to manage your project spend cap.", "status": "RESOURCE_EXHAUSTED"}}""", ProviderErrorKind.Auth, false, "سقف هزینهٔ ماهانهٔ این پروژه" },
         { 404, """[{"error": {"code": 404, "message": "models/gemini-x is not found", "status": "NOT_FOUND"}}]""", ProviderErrorKind.NotFound, false, "«gemini-x»" },
         { 429, "[{\"error\": " + FakeGoogle.Daily("gemini-x") + "}]", ProviderErrorKind.RateLimited, true, "سهمیهٔ امروز مدل «gemini-x»" },
         { 429, "{\"error\": " + FakeGoogle.Minute("gemini-x") + "}", ProviderErrorKind.RateLimited, false, "هر دقیقهٔ" },
         { 429, """{"error": {"code": "quota_exceeded", "message": "Daily limit reached."}}""", ProviderErrorKind.RateLimited, true, "سهمیهٔ امروز" },
         { 429, """{"error": {"code": 429, "message": "Quota exceeded for metric: free_tier_requests, limit: 0, model: gemini-x", "status": "RESOURCE_EXHAUSTED"}}""", ProviderErrorKind.RateLimited, true, "پلن رایگان Google نیست" },
+        { 429, """{"error": {"code": 429, "message": "Resource has been exhausted.", "status": "RESOURCE_EXHAUSTED"}}""", ProviderErrorKind.RateLimited, false, "Resource has been exhausted." },
+        { 400, """{"error": {"code": "prohibited_content", "message": "Prohibited content guidelines blocked the request."}}""", ProviderErrorKind.Withheld, false, "محتوای این متن را نپذیرفت" },
         { 503, """{"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}""", ProviderErrorKind.Server, false, "The model is overloaded." },
         { 400, """{"error": {"code": 400, "message": "The input token count (2000000) exceeds the maximum number of tokens allowed.", "status": "INVALID_ARGUMENT"}}""", ProviderErrorKind.BadRequest, false, "HTTP 400" },
         { 502, "<html>bad gateway</html>", ProviderErrorKind.Server, false, "HTTP 502" },
@@ -279,6 +294,85 @@ public class GoogleConnectionTests(AiTestApp app) : IClassFixture<AiTestApp>
         var rests = (await admin.GetJson("/api/ai/admin/google"))["targets"]!.AsArray().Single(t => t!["model"]!.GetValue<string>() == "gemini-helium")!;
         Assert.Equal("resting", rests["state"]!.GetValue<string>());
         Assert.InRange((rests["until"]!.GetValue<DateTime>() - DateTime.UtcNow).TotalSeconds, 0, 18);
+    }
+
+    [DbFact]
+    public async Task TheStrongModelRefusedForAMinuteHandsItsCallToTheChatModels()
+    {
+        var (google, admin) = await Start();
+        await admin.PutJson("/api/ai/admin/google", new { models = Chain, large = "gemini-4-neon", embed = "gemini-embedding-2" });
+        google.Refusals["gemini-4-neon"] = (429, FakeGoogle.Minute("gemini-4-neon"));
+        Assert.Equal("پاسخ gemini-helium", await Ask(capability: AiCapability.ChatLarge).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["gemini-4-neon", "gemini-helium"], google.Asked);
+    }
+
+    [DbFact]
+    public async Task ASearchDoesNotWaitOutAMinutesQuota()
+    {
+        var (google, _) = await Start();
+        google.Refusals["gemini-embedding-2"] = (429, FakeGoogle.Minute("gemini-embedding-2"));
+        var person = Guid.CreateVersion7();
+        Task<float[][]> Search() => app.Ai.Embed(["شرایط وام"], new AiCaller(person, "docs.search", AiPriority.Interactive)).WaitAsync(TimeSpan.FromSeconds(10));
+        // the one Google refuses, and the next, while the model still rests: each is told at once, and the document waits
+        await Assert.ThrowsAsync<AiBusyException>(Search);
+        using var gone = new CancellationTokenSource();
+        var document = app.Ai.Embed(["متن سند"], new AiCaller(person, "docs.embed", AiPriority.Background), gone.Token);
+        await Assert.ThrowsAsync<AiBusyException>(Search);
+        Assert.Single(google.Embeds);
+        Assert.False(document.IsCompleted);
+        gone.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => document);
+    }
+
+    [DbFact]
+    public async Task AnAnswerWithoutWordsIsNoAnswerAndTheNextModelIsAsked()
+    {
+        var (google, _) = await Start();
+        google.Reply = body => body["model"]!.GetValue<string>() == "gemini-helium" ? "" : "پاسخ";
+        Assert.Equal("پاسخ", await Ask());
+        Assert.Equal(["gemini-helium", "gemini-4-hydrogen"], google.Asked);
+
+        // none of them has a word to say: told, not shown as an empty answer
+        google.Reply = _ => "";
+        Assert.Contains("پاسخی ننوشت", (await Assert.ThrowsAsync<AiUnavailableException>(() => Ask())).Message);
+
+        // what its rules refuse is asked of no other model, and the model stays in use for everyone else
+        google.Chats.Clear();
+        google.Reply = _ => "آغاز پاسخ";
+        google.Endings["gemini-helium"] = "content_filter";
+        for (var i = 0; i < 4; i++) Assert.Contains("محتوای آن را نپذیرفت", (await Assert.ThrowsAsync<AiUnavailableException>(() => Ask())).Message);
+        Assert.Equal(["gemini-helium", "gemini-helium", "gemini-helium", "gemini-helium"], google.Asked);
+        google.Endings.Clear();
+        Assert.Equal("آغاز پاسخ", await Ask());
+        Assert.Equal("gemini-helium", google.Asked.Last());
+    }
+
+    [DbFact]
+    public async Task AKeyIsWorthKeepingOnlyWhenAModelAnswersWithIt()
+    {
+        var (google, admin) = await Start();
+        async Task<(bool Ok, bool Taken)> Test()
+        {
+            var t = await admin.PostJson("/api/ai/admin/google/test", new { models = Chain, embed = "gemini-embedding-2" });
+            return (t["ok"]!.GetValue<bool>(), t["taken"]!.GetValue<bool>());
+        }
+        Assert.Equal((true, true), await Test());
+        // Google lists its models for the key, and refuses it to every one of them
+        foreach (var m in Chain) google.Refusals[m] = (403, """{"code": 403, "message": "Project 1 must be verified before it can use the Gemini API Free tier.", "status": "PERMISSION_DENIED"}""");
+        Assert.Equal((false, false), await Test());
+        // not in the plan of the key's project: no model of the list will ever answer
+        foreach (var m in Chain) google.Refusals[m] = (429, $$"""{"code": 429, "message": "Quota exceeded, limit: 0, model: {{m}}", "status": "RESOURCE_EXHAUSTED"}""");
+        Assert.Equal((false, false), await Test());
+        // used up for today: the key is good, and tomorrow they answer
+        foreach (var m in Chain) google.Refusals[m] = (429, FakeGoogle.Daily(m));
+        Assert.Equal((false, true), await Test());
+        // one that answers is enough
+        google.Refusals.Remove("gemini-4-hydrogen", out _);
+        Assert.Equal((false, true), await Test());
+        // an empty answer is none
+        google.Refusals.Clear();
+        google.Reply = _ => "";
+        Assert.Equal((false, false), await Test());
     }
 
     [DbFact]

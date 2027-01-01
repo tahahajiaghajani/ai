@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -117,14 +118,38 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
     public string Kind => KindName;
     public string Lane => Lanes.Reports;
 
+    /// <summary>How long a run begins further calls of the model: each may take minutes, and a run has a limit (three minutes
+    /// in the web edition).</summary>
+    internal TimeSpan Turn { get; set; } = TimeSpan.FromSeconds(20);
+
+    /// <summary>The numbers first, stored at once; then the model's advice, process by process and each stored as it comes,
+    /// over as many runs as it takes (what is left is in the payload): a slow model costs neither the insights nor the
+    /// advice it gave before.</summary>
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
+        var clock = Stopwatch.StartNew();
         var s = await settings.Get<ReportSettings>(ct);
         if (!s.InsightsEnabled && !job.Get("force", false)) return JobOutcome.Done(new JsonObject { ["skipped"] = "disabled" });
-        var drafts = await Generate(ct);
-        if (s.AiRecommendations && ai.IsAvailable(AiCapability.Chat)) drafts.AddRange(await Recommend(drafts, ct));
-        await store.Save(drafts, ct);
-        return JobOutcome.Done(new JsonObject { ["insights"] = drafts.Count });
+        var state = job.Payload;
+        var stepped = false; // every run comes a step further, however long it took
+        if (state["advise"] is not JsonArray advise)
+        {
+            var drafts = await Generate(ct);
+            await store.Save(drafts, ct);
+            state["advise"] = advise = Advisable(drafts);
+            state["insights"] = drafts.Count;
+            stepped = true;
+        }
+        while (advise.Count > 0 && s.AiRecommendations && ai.IsAvailable(AiCapability.Chat))
+        {
+            if (stepped && clock.Elapsed > Turn) return JobOutcome.Continue(TimeSpan.Zero, state);
+            stepped = true;
+            if (await Recommend(advise[0]!.AsObject(), ct) is not { } advice) break;
+            await store.Save(advice, ct);
+            state["insights"] = job.Get("insights", 0) + advice.Count;
+            advise.RemoveAt(0);
+        }
+        return JobOutcome.Done(new JsonObject { ["insights"] = job.Get("insights", 0) });
     }
 
     private static JsonObject ScopeOf(ProcessRow p) => new() { ["processId"] = p.Id.ToString(), ["processName"] = p.Name };
@@ -244,46 +269,60 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         return list;
     }
 
-    /// <summary>Up to three recommendations per process from its warning insights; a recommendation is kept only when it keeps
-    /// to them (<see cref="FactCheck"/>: their numbers, each with its process, step or day, and their directions).</summary>
-    private async Task<List<InsightDraft>> Recommend(List<InsightDraft> drafts, CancellationToken ct)
-    {
-        var result = new List<InsightDraft>();
-        foreach (var g in drafts.Where(d => d.Severity is "warning" or "critical" && d.Scope["processId"] is not null).GroupBy(d => d.Scope["processId"]!.ToString()).Take(20))
-        {
-            var facts = g.Select(d => new Fact(d.Kind, d.Title + ": " + d.Body)).ToList();
-            var schema = JsonNode.Parse("""
-                {"type":"object","properties":{"recommendations":{"type":"array","maxItems":3,"items":{"type":"object",
-                 "properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"]}}},"required":["recommendations"]}
-                """)!;
-            try
+    /// <summary>What the model is asked about: the processes with warning insights (twenty at most), each with its findings.</summary>
+    private static JsonArray Advisable(List<InsightDraft> drafts) =>
+        new([.. drafts.Where(d => d.Severity is "warning" or "critical" && d.Scope["processId"] is not null)
+            .GroupBy(d => d.Scope["processId"]!.ToString()).Take(20)
+            .Select(g => (JsonNode)new JsonObject
             {
-                var answer = await ai.ChatJson([
-                    ChatMessage.System("""
-                        تو مشاور بهبود فرایندهای یک بانک هستی. از روی یافته‌ها حداکثر سه پیشنهاد عملی و کوتاه به فارسی بده.
-                        هیچ عدد تازه‌ای ننویس؛ اگر عددی می‌آوری باید دقیقاً همان عدد یافته‌ها باشد، با رقم (نه با حروف) و کنار همان
-                        فرایند، مرحله یا روزی که در یافته‌ها کنارش آمده؛ نسبت تازه مثل «دو برابر» یا «نیمی» نساز و افزایش و کاهشِ یافته‌ها
-                        را وارونه نگو.
-                        """),
-                    ChatMessage.User("یافته‌ها:\n" + string.Join("\n", facts.Select(f => "- " + f.Text))),
-                ], schema, new AiCaller(null, "reports.insights", AiPriority.Background), 600, ct: ct);
-                var first = g.First();
-                var i = 0;
-                foreach (var rec in answer["recommendations"] as JsonArray ?? [])
-                {
-                    var title = PersianText.Clean(rec.Str("title"));
-                    var body = PersianText.Clean(rec.Str("body"));
-                    if (title.Length == 0 || title.Length > 200 || body.Length > 1000) continue;
-                    if (FactCheck.Problem(title + "\n" + body, facts, advice: true) is { } problem)
-                    {
-                        log.LogDebug("AI recommendation «{Title}» dropped: {Problem}", title, problem);
-                        continue;
-                    }
-                    result.Add(new InsightDraft("recommendation", $"recommendation:{g.Key}:{i++}", (JsonObject)first.Scope.DeepClone(), first.SecurableId, title, body,
-                        new JsonObject { ["source"] = "ai" }, "info", TimeSpan.FromDays(2)));
-                }
+                ["scope"] = g.First().Scope.DeepClone(),
+                ["securableId"] = g.First().SecurableId?.ToString(),
+                ["facts"] = new JsonArray([.. g.Select(d => (JsonNode)new JsonObject { ["kind"] = d.Kind, ["text"] = d.Title + ": " + d.Body })]),
+            })]);
+
+    /// <summary>Up to three recommendations for one process from its findings (<see cref="Advisable"/>); a recommendation is
+    /// kept only when it keeps to them (<see cref="FactCheck"/>: their numbers, each with its process, step or day, and their
+    /// directions). Null when the model cannot answer now.</summary>
+    private async Task<List<InsightDraft>?> Recommend(JsonObject about, CancellationToken ct)
+    {
+        var scope = about["scope"]!.AsObject();
+        Guid? securableId = Guid.TryParse(about.Str("securableId"), out var sid) ? sid : null;
+        var facts = about["facts"]!.AsArray().Select(f => new Fact(f.Str("kind") ?? "", f.Str("text") ?? "")).ToList();
+        var schema = JsonNode.Parse("""
+            {"type":"object","properties":{"recommendations":{"type":"array","maxItems":3,"items":{"type":"object",
+             "properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"]}}},"required":["recommendations"]}
+            """)!;
+        JsonNode answer;
+        try
+        {
+            answer = await ai.ChatJson([
+                ChatMessage.System("""
+                    تو مشاور بهبود فرایندهای یک بانک هستی. از روی یافته‌ها حداکثر سه پیشنهاد عملی و کوتاه به فارسی بده.
+                    هیچ عدد تازه‌ای ننویس؛ اگر عددی می‌آوری باید دقیقاً همان عدد یافته‌ها باشد، با رقم (نه با حروف) و کنار همان
+                    فرایند، مرحله یا روزی که در یافته‌ها کنارش آمده؛ نسبت تازه مثل «دو برابر» یا «نیمی» نساز و افزایش و کاهشِ یافته‌ها
+                    را وارونه نگو.
+                    """),
+                ChatMessage.User("یافته‌ها:\n" + string.Join("\n", facts.Select(f => "- " + f.Text))),
+            ], schema, new AiCaller(null, "reports.insights", AiPriority.Background), 600, ct: ct);
+        }
+        catch (Exception e) when (e is AiUnavailableException or AiBusyException or ApiException)
+        {
+            log.LogDebug(e, "AI recommendations skipped");
+            return null;
+        }
+        var result = new List<InsightDraft>();
+        foreach (var rec in answer["recommendations"] as JsonArray ?? [])
+        {
+            var title = PersianText.Clean(rec.Str("title"));
+            var body = PersianText.Clean(rec.Str("body"));
+            if (title.Length == 0 || title.Length > 200 || body.Length > 1000) continue;
+            if (FactCheck.Problem(title + "\n" + body, facts, advice: true) is { } problem)
+            {
+                log.LogDebug("AI recommendation «{Title}» dropped: {Problem}", title, problem);
+                continue;
             }
-            catch (Exception e) when (e is AiUnavailableException or AiBusyException or ApiException) { log.LogDebug(e, "AI recommendations skipped"); break; }
+            result.Add(new InsightDraft("recommendation", $"recommendation:{scope["processId"]}:{result.Count}", (JsonObject)scope.DeepClone(), securableId, title, body,
+                new JsonObject { ["source"] = "ai" }, "info", TimeSpan.FromDays(2)));
         }
         return result;
     }

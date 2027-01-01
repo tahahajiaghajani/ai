@@ -265,7 +265,7 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
       {error && <Alert type="error" title={error} style={{ marginBottom: 12 }} />}
       <Form form={form} layout="vertical" onFinish={submit} disabled={loading}>
         <Form.Item name="username" label="نام کاربری" rules={[{ required: true, message: "نام کاربری را وارد کنید" }]}>
-          <Input autoFocus className="ltr" autoComplete="username" />
+          <Input autoFocus className="ltr" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} />
         </Form.Item>
         <Form.Item name="password" label="گذرواژه" rules={[{ required: true, message: "گذرواژه را وارد کنید" }]}>
           <Input.Password className="ltr" autoComplete="current-password" />
@@ -318,7 +318,7 @@ function FirstRunPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
           <Input />
         </Form.Item>
         <Form.Item name="username" label="نام کاربری مدیر" rules={[{ required: true }]}>
-          <Input className="ltr" />
+          <Input className="ltr" autoCapitalize="none" autoCorrect="off" spellCheck={false} />
         </Form.Item>
         <Form.Item name="password" label="گذرواژه" rules={[{ required: true }]}>
           <Input.Password className="ltr" />

@@ -24,6 +24,8 @@ public sealed class FakeGoogle
     /// <summary>Schemas it cannot compile.</summary>
     public Func<JsonObject, bool> TooDeep { get; set; } = _ => false;
     public Func<JsonObject, string> Reply { get; set; } = body => "پاسخ " + body["model"];
+    /// <summary>Why a model ends its answer, when it does not simply finish (finish_reason).</summary>
+    public ConcurrentDictionary<string, string> Endings { get; } = new();
     public List<string> Models { get; } = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-neon", "gemini-embedding-2", "gemini-3.1-flash-image"];
     public ConcurrentQueue<JsonObject> Chats { get; } = new();
     public ConcurrentQueue<(string Model, JsonObject Body)> Embeds { get; } = new();
@@ -96,6 +98,7 @@ public sealed class FakeGoogle
             return Error(400, """{"code": 400, "message": "Please ensure that the last turn is a user turn.", "status": "INVALID_ARGUMENT"}""", list: true);
         var events = new List<object> { new { choices = new[] { new { index = 0, delta = new { role = "assistant", content = Reply(body) } } } } };
         if (StreamErrors.TryGetValue(model, out var inside)) events = [JsonNode.Parse("[{\"error\": " + inside + "}]")!];
+        else events.Add(new { choices = new[] { new { index = 0, delta = new { }, finish_reason = Endings.GetValueOrDefault(model, "stop") } } });
         events.Add(new { choices = Array.Empty<object>(), usage = new { prompt_tokens = 9, completion_tokens = 5, total_tokens = 400 } });
         var text = string.Concat(events.Select(e => "data: " + (e is JsonNode n ? n.ToJsonString() : JsonSerializer.Serialize(e)) + "\n\n")) + "data: [DONE]\n\n";
         return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(text, Encoding.UTF8, "text/event-stream") };

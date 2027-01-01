@@ -30,7 +30,7 @@ const STATE: Record<string, { label: string; color: string }> = {
 /**
  * «Google AI Studio»: the web edition's AI service as one thing (server: GoogleAdmin) — a key, the chat models in the order
  * they are asked, the model of the documents' semantic search. «آزمایش و ذخیره» asks Google first and keeps what it took:
- * a key Google refuses never takes the place of one that works.
+ * a key Google refuses, or whose every question it refuses, never takes the place of one that works.
  */
 export function GoogleTab() {
   const qc = useQueryClient();
@@ -69,10 +69,9 @@ export function GoogleTab() {
     setBusy(save ? "save" : "test");
     try {
       const result = await api.post<GoogleTest>("/ai/admin/google/test", body(v));
-      // the first check is the key itself; a model that did not answer is told, and the rest work without it
-      const taken = result.checks[0]?.ok === true;
-      if (save && taken) await keep(v);
-      setTest({ result, saved: save && taken });
+      // a model that did not answer is told, and the rest work without it
+      if (save && result.taken) await keep(v);
+      setTest({ result, saved: save && result.taken });
     } catch (e) {
       refused(e);
     } finally {
@@ -115,9 +114,9 @@ export function GoogleTab() {
             <Select allowClear placeholder="بدون جست‌وجوی معنایی" options={embeds.map(option)} />
           </Form.Item>
           <Collapse ghost size="small" style={{ marginInlineStart: -12 }} items={[{
-            key: "more", label: "مدل قوی‌تر برای کارهای سنگین (اختیاری)", forceRender: true,
+            key: "more", label: "مدل قوی‌تر برای حالت «دقیق» دستیار (اختیاری)", forceRender: true,
             children: (
-              <Form.Item name="large" extra="برای ساخت فرایند و بازبینی؛ خالی یعنی همان مدل‌های گفتگو." style={{ marginBottom: 0 }}>
+              <Form.Item name="large" extra="وقتی کسی در «دستیار هوشمند» حالت «دقیق» را انتخاب کند، این مدل پاسخ می‌دهد. خالی یعنی همان مدل‌های گفتگو." style={{ marginBottom: 0 }}>
                 <Select allowClear showSearch placeholder="همان مدل‌های گفتگو" options={[...chat.map(option), ...others.map((id) => ({ value: id, label: <span className="ltr">{id}</span> }))]} />
               </Form.Item>
             ),
@@ -139,10 +138,11 @@ export function GoogleTab() {
 
       {test && (
         <Card size="small" title="نتیجهٔ آزمایش">
-          <Alert showIcon style={{ marginBottom: 12 }} type={test.result.ok ? "success" : test.result.checks[0]?.ok ? "warning" : "error"}
+          <Alert showIcon style={{ marginBottom: 12 }} type={test.result.ok ? "success" : test.result.taken ? "warning" : "error"}
             title={test.result.ok ? (test.saved ? "همه‌چیز کار می‌کند و ذخیره شد." : "همه‌چیز کار می‌کند.")
-              : test.result.checks[0]?.ok ? `کلید پذیرفته شد، ولی همهٔ مدل‌ها پاسخ ندادند.${test.saved ? " ذخیره شد." : ""}` : "اتصال برقرار نشد و چیزی ذخیره نشد."}
-            action={!test.result.checks[0]?.ok && !test.saved ? <Button size="small" onClick={() => saveAnyway(true)} disabled={busy !== null}>با این حال ذخیره شود</Button> : undefined} />
+              : test.result.taken ? `کلید پذیرفته شد، ولی همهٔ مدل‌ها پاسخ ندادند.${test.saved ? " ذخیره شد." : ""}`
+              : test.result.checks[0]?.ok ? "Google کلید را شناخت، ولی هیچ مدل گفتگویی با آن پاسخ نداد. چیزی ذخیره نشد." : "اتصال برقرار نشد و چیزی ذخیره نشد."}
+            action={!test.result.taken && !test.saved ? <Button size="small" onClick={() => saveAnyway(true)} disabled={busy !== null}>با این حال ذخیره شود</Button> : undefined} />
           <TestChecks checks={test.result.checks} />
         </Card>
       )}

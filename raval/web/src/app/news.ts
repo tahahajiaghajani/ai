@@ -3,7 +3,7 @@
 // every 45 once nobody has touched it for five minutes, often while work it asked for is running, never while its tab is
 // out of sight — and at once when the tab comes back.
 import { api, ApiError } from "./api";
-import { onPass, passing, tick } from "./work";
+import { onPass, passing, tickForWaiting } from "./work";
 
 interface News {
   /** where to go on from */
@@ -35,6 +35,8 @@ let had = new Set<number>();
 let asking = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let heardAt = 0;
+/** when the last answer came, or the last failure to get one */
+let askedAt = 0;
 let touchedAt = Date.now();
 let failures = 0;
 let lookedWhileWorking = 0;
@@ -54,10 +56,10 @@ export function listenToNews(h: Handlers): void {
     });
     window.addEventListener("online", () => soon(0));
     for (const e of ["pointerdown", "keydown", "wheel"]) window.addEventListener(e, touched, { passive: true, capture: true });
-    onPass(() => {
+    onPass((ran) => {
       lookedWhileWorking = 0;
-      // a pass began: look again soon; it ended: what it did is there now
-      soon(passing() ? WORKING[0] : 0);
+      // a pass began: look again soon; it ended: what it did is there now (and if it did nothing, nothing is)
+      soon(ran === null ? WORKING[0] : ran > 0 ? 0 : rest());
     });
   }
   if (timer === undefined && !asking) {
@@ -73,12 +75,13 @@ function touched() {
   if (away) soon(0);
 }
 
-/** When to ask next, or null: not now (the tab is out of sight, nobody listens, the server said no). */
+/** How long until the next question, or null: not now (the tab is out of sight, nobody listens, the server said no). */
 function rest(): number | null {
   if (document.hidden || refused || ![...handlers.values()].some((s) => s.size > 0)) return null;
-  if (failures > 0) return FAILED[Math.min(failures, FAILED.length) - 1];
-  if (passing()) return WORKING[Math.min(lookedWhileWorking++, WORKING.length - 1)];
-  return Date.now() - touchedAt > IDLE_AFTER ? IDLE : ACTIVE;
+  const every = failures > 0 ? FAILED[Math.min(failures, FAILED.length) - 1]
+    : passing() ? WORKING[Math.min(lookedWhileWorking++, WORKING.length - 1)]
+    : Date.now() - touchedAt > IDLE_AFTER ? IDLE : ACTIVE;
+  return Math.max(0, askedAt + every - Date.now());
 }
 
 function soon(ms: number | null) {
@@ -99,16 +102,29 @@ async function ask() {
     failures = 0;
     last = news.last;
     if (away || news.missed) everythingChanged();
-    else for (const e of news.events) if (!had.has(e.id)) handlers.get(e.type)?.forEach((h) => h(e.data));
+    else tell(news.events.filter((e) => !had.has(e.id)));
     had = new Set(news.events.map((e) => e.id));
-    if (news.work) tick();
+    if (news.work) tickForWaiting();
   } catch (e) {
     if (e instanceof ApiError && (e.status === 401 || e.status === 403)) refused = true;
     else failures++;
   } finally {
     asking = false;
+    askedAt = Date.now();
     soon(rest());
   }
+}
+
+/** Each event to those who listen to its kind. A handler that takes no argument does not read what happened, it reads its
+ *  page again: once for all that came together (a folder of documents indexed is an event for each of them). */
+function tell(events: News["events"]) {
+  const called = new Set<(data: any) => void>();
+  for (const e of events)
+    handlers.get(e.type)?.forEach((h) => {
+      if (h.length === 0 && called.has(h)) return;
+      called.add(h);
+      h(e.data);
+    });
 }
 
 /** What was missed cannot be named: every page that listens reads its own again (`all`: the kartable's word for it). */

@@ -125,7 +125,9 @@ public static class AiGatewayExtensions
         if (TryParse(r.Content) is { } ok) return ok;
         var retry = new ChatRequest
         {
-            Messages = [.. req.Messages, ChatMessage.Assistant(r.Content), ChatMessage.User("پاسخ قبلی JSON معتبر نبود. فقط JSON معتبر مطابق ساختار خواسته‌شده بنویس.")],
+            // (an empty turn is no turn: some services refuse a conversation that has one)
+            Messages = string.IsNullOrWhiteSpace(r.Content) ? req.Messages
+                : [.. req.Messages, ChatMessage.Assistant(r.Content), ChatMessage.User("پاسخ قبلی JSON معتبر نبود. فقط JSON معتبر مطابق ساختار خواسته‌شده بنویس.")],
             JsonSchema = schema, MaxTokens = maxTokens, Temperature = 0, Capability = capability,
         };
         var r2 = await ai.Chat(retry, caller, ct);

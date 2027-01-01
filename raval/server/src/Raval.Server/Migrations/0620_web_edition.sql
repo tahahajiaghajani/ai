@@ -1,7 +1,8 @@
 -- 0620 packaging: what the web edition (docs/spec/WEB.md: the server as a container on Vercel, its database at Supabase) keeps
 -- in the database, because its processes are paused between requests, lose their disk and may be several at once. On a
--- server of one's own these tables stay empty: the server writes none of them, and the triggers below return at once
--- while core.web_state has no row 'edition', which only the web edition writes at its start.
+-- server of one's own these tables stay empty: the server writes none of them, the triggers that note a change return at
+-- once while core.web_state has no row 'edition' (only the web edition writes it, at its start), and the one that forgets
+-- an account's wrong passwords finds none to delete.
 
 create table if not exists core.web_state (
   key    text primary key,
@@ -107,6 +108,30 @@ create trigger note_forms_trg after insert or delete or update of key, title, st
 drop trigger if exists note_ai_providers_trg on ai.providers;
 create trigger note_ai_providers_trg after insert or update or delete on ai.providers
   for each statement execute function core.note_change('ai');
+
+-- wrong passwords until a moment, by the name they were for (one that exists or not; '': all names together) and the network
+-- they came from (an IPv4 address or an IPv6 /64; 0.0.0.0/0: all networks together). The sign-in page of the web edition is
+-- open to the Internet: locked as on a server of one's own, by the account alone, anybody who knows a name could keep its
+-- owner out (Core/Auth/SignInLock.cs).
+create table if not exists iam.sign_in_failures (
+  username      text not null,
+  network       cidr not null,
+  failures      integer not null default 1,
+  counts_until  timestamptz not null,
+  locked_until  timestamptz,
+  primary key (username, network)
+);
+
+-- whatever lifts the lock of an account (its owner's sign-in, an administrator's unlock or reset, iam.reset_admin) lifts these
+create or replace function iam.forget_sign_in_failures() returns trigger
+language plpgsql as $$
+begin
+  delete from iam.sign_in_failures where username = left(lower(new.username::text), 64);
+  return null;
+end $$;
+drop trigger if exists forget_sign_in_failures_trg on iam.users;
+create trigger forget_sign_in_failures_trg after update of locked_until on iam.users
+  for each row when (new.locked_until is null) execute function iam.forget_sign_in_failures();
 
 -- The web edition has no command line: what «raval reset-admin» and «raval reset-security» do on a server of one's own, for
 -- administrators shut out of it, the owner of the database does in Supabase's SQL editor with «select iam.reset_admin('name')»

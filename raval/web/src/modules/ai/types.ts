@@ -287,6 +287,8 @@ export interface GoogleConnection {
   targets: { role: ModelRole; model: string; state: "ready" | "resting" | "failing"; until?: string | null; lastError?: string | null }[];
 }
 export interface GoogleTest extends ProviderTestResult {
+  /** the key is worth keeping: a chat model answered, or would but for something that passes (a used-up quota) */
+  taken: boolean;
   /** chat models the key may use */
   available: string[];
 }

@@ -5,14 +5,14 @@ const news = (last: number, ...events: [id: number, type: string, data?: any][])
   last, missed: false, work: false, events: events.map(([id, type, data]) => ({ id, type, data: data ?? null })),
 });
 
-/** The server: what it answers to GET /api/live, and when it was asked with which `after`. */
-function server(answer: (after: string | null, n: number) => object | number) {
+/** The server: what it answers to GET /api/live and to a pass, and when it was asked with which `after`. */
+function server(answer: (after: string | null, n: number) => object | number, passed: object = { ran: 1, more: false, wait: null }) {
   const asked: [at: number, after: string | null][] = [];
   const ticks: number[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     if (url === "/api/work/tick") {
       ticks.push(Date.now());
-      return { ok: true, status: 200, json: async () => ({ ran: 1, more: false, wait: null }) };
+      return { ok: true, status: 200, json: async () => passed };
     }
     const after = new URL(url, "http://raval.test").searchParams.get("after");
     expect(url.split("?")[0]).toBe("/api/live");
@@ -146,6 +146,30 @@ describe("live news (web edition)", () => {
     listenToNews(new Map([["a", new Set([() => {}])]]) as Handlers);
     await vi.advanceTimersByTimeAsync(50_000);
     expect(ticks).toEqual([1_020_000]);
+  });
+
+  it("does not ask on and on while work waits for a lane whose places are all taken", async () => {
+    const { asked, ticks } = server(() => ({ ...news(1), work: true }), { ran: 0, more: true, wait: 5 });
+    const { listenToNews } = await load();
+    listenToNews(new Map([["a", new Set([() => {}])]]) as Handlers);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(at(asked)).toEqual([0, 20, 40, 60]);
+    expect(at(ticks.map((t) => [t, null]))).toEqual([0, 5, 10, 20, 40]);
+    // the tab's round of passes has ended by then: the news begins another, as slow
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(ticks.length).toBeLessThanOrEqual(25);
+    expect(asked.length).toBeLessThanOrEqual(16);
+  });
+
+  it("is told once to a handler that only reads its page again, and each event to one that reads what happened", async () => {
+    const many = Array.from({ length: 50 }, (_, i): [number, string, any] => [i + 2, "documents.changed", { documentId: `d${i}` }]);
+    server((_, n) => (n === 1 ? news(1) : news(51, ...many)));
+    const { listenToNews } = await load();
+    let refreshed = 0;
+    const read: string[] = [];
+    listenToNews(new Map([["documents.changed", new Set([() => void refreshed++, (d: any) => void read.push(d.documentId)])]]) as Handlers);
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect([refreshed, read.length, new Set(read).size]).toEqual([1, 50, 50]);
   });
 
   it("is asked for more seldom after a failure, and not at all once signed out, until a page subscribes", async () => {

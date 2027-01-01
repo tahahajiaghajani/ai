@@ -1,5 +1,7 @@
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.App;
+using Raval.App.Web;
 using Raval.Core.Data;
 using Raval.Core.Hosting;
 using Raval.Core.Jobs;
@@ -209,6 +211,47 @@ public class JobTimeLimitTests(TestApp app) : IClassFixture<TestApp>
     }
 }
 
+/// <summary>What a pass over the queue hears while it takes up work (the web edition's: <see cref="JobWorker.Intake"/>).</summary>
+public class JobIntakeTests
+{
+    [Fact]
+    public void WhoeverAsksIsHeardUntilThePassHasFoundNothingMore()
+    {
+        var pass = new JobWorker.Intake(TimeSpan.FromMinutes(1), wanted: true);
+        Assert.Equal((true, true), pass.Look());
+        Assert.Equal((true, false), pass.Look()); // (the rounds are wanted once)
+        Assert.False(pass.Asked.IsCompleted);
+
+        Assert.True(pass.Ask(false));
+        Assert.True(pass.Asked.IsCompleted);
+        Assert.False(pass.Done()); // asked since its last look
+        Assert.Equal((true, false), pass.Look());
+        Assert.False(pass.Asked.IsCompleted);
+        Assert.True(pass.Ask(true));
+        Assert.True(pass.Ask(false));
+        Assert.Equal((true, true), pass.Look());
+
+        Assert.True(pass.Done());
+        Assert.False(pass.Ask(true)); // whoever asks now makes a pass of their own
+        Assert.Equal((false, false), pass.Look());
+    }
+
+    [Fact]
+    public async Task ItHearsNobodyOnceItTakesUpNothing()
+    {
+        var pass = new JobWorker.Intake(TimeSpan.FromMilliseconds(50), wanted: false);
+        Assert.True(pass.Ask(false));
+        await Task.Delay(80);
+        Assert.False(pass.Ask(false));
+        Assert.False(pass.Look().Open);
+        Assert.True(pass.Done());
+
+        var broken = new JobWorker.Intake(TimeSpan.FromMinutes(1), wanted: false);
+        broken.End();
+        Assert.False(broken.Ask(true));
+    }
+}
+
 /// <summary>Where the limit of a run comes from, and how it is told.</summary>
 public class JobLimitsTests
 {
@@ -228,6 +271,30 @@ public class JobLimitsTests
         // only by its own
         q.TimeLimitMinutes["admin.backup"] = 24 * 60;
         Assert.Equal((TimeSpan.FromHours(24), "kind"), JobLimits.For("admin.backup", Lanes.System, TimeSpan.FromHours(12), q));
+    }
+
+    [Fact]
+    public void NoRunOfTheWebEditionIsLongerThanARequestAllows()
+    {
+        var q = new QueueSettings();
+        q.TimeLimitMinutes[Lanes.Reports] = 1;
+        q.TimeLimitMinutes["docs.ingest"] = 600;
+        var most = WebEdition.RunLimit;
+        // whatever a lane, a handler or the settings allow
+        Assert.Equal((most, "edition"), JobLimits.For("process.step", Lanes.Engine, null, q, most));
+        Assert.Equal((most, "edition"), JobLimits.For("admin.cleanup", Lanes.System, TimeSpan.FromHours(12), q, most));
+        Assert.Equal((most, "edition"), JobLimits.For("docs.ingest", Lanes.Ingest, null, q, most));
+        // a shorter one holds
+        Assert.Equal((TimeSpan.FromMinutes(1), "lane"), JobLimits.For("report.render", Lanes.Reports, null, q, most));
+        Assert.Equal((TimeSpan.FromSeconds(5), "handler"), JobLimits.For("test.quick", Lanes.Reports, TimeSpan.FromSeconds(5), q, most));
+
+        // a server of one's own knows no such limit
+        Assert.Null(JobLimits.Longest(new RavalOptions()));
+        Assert.Equal(most, JobLimits.Longest(new RavalOptions { Web = { Enabled = true } }));
+        // a call to a model ends before the run that makes it, and the last run a pass takes up, with its grace, before the pass does
+        Assert.True(WebEdition.ModelLimit < most);
+        Assert.True(WebEdition.Claiming + most + JobLimits.Grace(most) < WebEdition.WorkLimit);
+        Assert.True(WebEdition.WorkLimit < WebEdition.RequestLimit);
     }
 
     [Fact]

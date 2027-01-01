@@ -45,7 +45,7 @@ public sealed class HealthService(
             """, ct: ct);
         var now = DateTime.UtcNow;
         var over = running
-            .Select(r => (Run: r, Limit: JobLimits.For(r.Kind, r.Lane, own.GetValueOrDefault(r.Kind), q).Limit))
+            .Select(r => (Run: r, Limit: JobLimits.For(r.Kind, r.Lane, own.GetValueOrDefault(r.Kind), q, JobLimits.Longest(options)).Limit))
             .Where(x => now - x.Run.Started > x.Limit + JobLimits.Grace(x.Limit))
             .OrderBy(x => x.Run.Started).ToList();
         var abandoned = worker.Abandoned();
@@ -83,11 +83,9 @@ public sealed class HealthService(
             var size = await db.Scalar<long>("select pg_database_size(current_database())", ct: ct);
             var conns = await db.Scalar<int>("select count(*)::int from pg_stat_activity where datname = current_database()", ct: ct);
             var version = await db.Scalar<string>("select current_setting('server_version')", ct: ct);
-            // near the size of Supabase's free plan (500 MB, attachments included), past which the database turns read-only; one
-            // well beyond it is on a paid plan
-            var full = options.Web.Enabled && size is > 400L * 1048576 and < 520L * 1048576;
-            checks.Add(new("db", "پایگاه داده", ms > 500 || full ? "warning" : "ok", $"پاسخ در {Fa(ms, 1)} میلی‌ثانیه، حجم {Fa(size / 1048576.0)} مگابایت"
-                + (full ? "؛ سقف پلن رایگان Supabase پانصد مگابایت است و پس از آن پایگاه داده فقط‌خواندنی می‌شود." : ""),
+            var plan = options.Web.Enabled ? HealthRules.FreePlan(size) : HealthRules.Ok;
+            checks.Add(new("db", "پایگاه داده", ms > 500 ? HealthRules.Warning : plan, $"پاسخ در {Fa(ms, 1)} میلی‌ثانیه، حجم {Fa(size / 1048576.0)} مگابایت"
+                + (plan != HealthRules.Ok ? "؛ در پلن رایگان Supabase همهٔ پروژه‌های یک سازمان با هم ۵۰۰ مگابایت جا دارند و سازمانی که از آن بگذرد محدود می‌شود (در پلن Pro این هشدار بی‌اثر است)." : ""),
                 new { latencyMs = Math.Round(ms, 1), sizeBytes = size, connections = conns, version }));
         }
         catch (Exception e)

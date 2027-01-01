@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Dapper;
 using Microsoft.AspNetCore.Authentication.Negotiate;
+using Microsoft.AspNetCore.Mvc;
 using Raval.App;
 using Raval.Core.Access;
 using Raval.Core.Audit;
@@ -51,7 +52,7 @@ public sealed class AuthModule : IModule
     {
         var g = api.MapGroup("/auth").WithTags("auth");
 
-        g.MapPost("/login", Login).AllowAnonymous().RequireRateLimiting("login");
+        g.MapPost("/login", Login).AllowAnonymous().RequireRateLimiting("login").WithMetadata(FromStrangers);
         g.MapPost("/logout", async (HttpContext http, UserContext who, SessionStore sessions) =>
         {
             // the session the cookie names ends wherever the sign-out comes from: from an address the network policy
@@ -96,8 +97,15 @@ public sealed class AuthModule : IModule
 
         EmergencyAccess.Map(api);
         api.MapGet("/meta", Meta).AllowAnonymous();
-        api.MapPost("/setup/first-admin", FirstAdmin).AllowAnonymous().RequireRateLimiting("login");
+        api.MapPost("/setup/first-admin", FirstAdmin).AllowAnonymous().RequireRateLimiting("login").WithMetadata(FromStrangers);
     }
+
+    /// <summary>A name, a password and a code are all that is read from someone not yet signed in: never a body as large as
+    /// the uploads may be.</summary>
+    internal static readonly RequestSizeLimitAttribute FromStrangers = new(64 * 1024);
+
+    /// <summary>No account's name is longer, a directory's included.</summary>
+    private const int LongestName = 256;
 
     /// <summary>The session cookie of every sign-in (password, Windows, first run, demo mode).</summary>
     internal static CookieOptions CookieFor(HttpContext http) => new()
@@ -118,15 +126,27 @@ public sealed class AuthModule : IModule
         var ip = client.Address?.ToString();
         var username = (req.Username ?? "").Trim();
         if (username.Contains('\\')) username = username[(username.IndexOf('\\') + 1)..];
+        // refused before anything of it is kept: a failed sign-in is audited with its name, and the audit log takes no deletion
+        if (username.Length > LongestName) throw ApiException.BadRequest("نام کاربری بیش از اندازه بلند است.", "name_too_long");
+        // the web edition's sign-in page is open to the Internet: of a network's tries only so many are listed one by one
+        var web = sp.GetRequiredService<RavalOptions>().Web.Enabled;
+        async Task<bool> Listed()
+        {
+            if (!web) return true;
+            var tries = await SignInLock.FromHere(db, s, ip, ct);
+            if (tries == SignInLock.Listed) await audit.Write(who, "auth.login_flood", "network", ip, new { ip, tries, minutes = s.LockoutMinutes }, ct: ct);
+            return tries < SignInLock.Listed;
+        }
         // the network policy before any password is tried: from where the allow list or a rule naming the account does
         // not allow, neither a guess is checked nor a failure counted (an outsider cannot lock an administrator out)
         async Task<ApiException> NetworkRefused(Guid? uid, NetworkRefusal refusal)
         {
-            await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: ct);
+            if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: ct);
             await RefusalPause(started, ct);
             return NetworkNotAllowed();
         }
-        var u = username.Length == 0 ? null : await db.One<LoginRow>($"{LoginRow.Select} where username = @username and deleted_at is null", new { username }, ct);
+        // (the parameter is text: compared as citext, or «Admin», as a phone writes it, would be nobody's name)
+        var u = username.Length == 0 ? null : await db.One<LoginRow>($"{LoginRow.Select} where username = @username::citext and deleted_at is null", new { username }, ct);
         // an emergency account signs in wherever the policy shuts everyone else out (EmergencyAccess): every sign-in of it
         // is alerted, and its session is short. From there it gets past the policy with its password only: anything else is
         // answered exactly as for any other name (the same refusal, in the same time) and counts nothing toward the lockout,
@@ -142,7 +162,7 @@ public sealed class AuthModule : IModule
                 passwordChecked = true;
                 return;
             }
-            await EmergencyAccess.GuessedFromOutside(sp, who, u.Id, u.Username, ip, refusal, s, ct);
+            if (await Listed()) await EmergencyAccess.GuessedFromOutside(sp, who, u.Id, u.Username, ip, refusal, s, ct);
             await RefusalPause(started, ct);
             throw NetworkNotAllowed();
         }
@@ -153,23 +173,27 @@ public sealed class AuthModule : IModule
         if (u is not null && !passwordChecked && await network.Refusal(s, u.Id, client, ct) is { } refused) await PastThePolicy(u.Id, refused);
 
         // the generic answer hides which part was wrong; once the password was accepted (the first step said so by asking
-        // for the code) a wrong code is called one, so people do not retype a right password
-        async Task<IResult> Fail(string reason, Guid? uid, string message = "نام کاربری یا گذرواژه درست نیست.")
+        // for the code) a wrong code is called one, so people do not retype a right password. In the web edition wrong passwords
+        // lock the name where they come from (SignInLock), a wrong code the account as everywhere
+        async Task<IResult> Fail(string reason, Guid? uid, string message = "نام کاربری یا گذرواژه درست نیست.", bool passwordRight = false)
         {
-            if (uid is { } id && await CountFailure(db, s, id, ct))
+            var byNetwork = web && !passwordRight;
+            if (byNetwork ? await SignInLock.Failed(db, s, username, ip, ct) && uid is not null : uid is { } id && await CountFailure(db, s, id, ct))
             {
-                await audit.Write(who, "auth.locked", "user", id.ToString(), new { username, ip }, ct: ct);
+                await audit.Write(who, "auth.locked", "user", uid.ToString(), new { username, ip }, ct: ct);
                 // the break-glass account locked: someone is guessing it, and it is shut until the lock ends
-                if (emergency)
+                if (emergency && byNetwork) await EmergencyAccess.Guessed(sp, u!.Id, username, ip, s, ct);
+                else if (emergency)
                     await EmergencyAccess.Alert(sp, new SecurityAlert($"حساب اضطراری «{username}» قفل شد",
                         $"پس از {PersianText.ToPersianDigits(s.LockoutThreshold.ToString())} تلاش ناموفق (آخرین از نشانی {ip ?? "کنسول سرور"}) حساب اضطراری «{username}» " +
                         $"برای {PersianText.ToPersianDigits(s.LockoutMinutes.ToString())} دقیقه قفل شد. اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند."), ct);
             }
-            await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
+            if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
             await Task.Delay(Random.Shared.Next(200, 600), ct);
             throw ApiException.Unauthorized(message);
         }
 
+        if (web && (u?.LockedUntil > DateTime.UtcNow || await SignInLock.Holds(db, username, ip, emergency, ct))) throw SignInLock.Closed();
         if (u is not null && u.LockedUntil > DateTime.UtcNow) throw Locked();
         if (u is not null && u.Status != "active") return await Fail("disabled", u.Id);
 
@@ -200,7 +224,7 @@ public sealed class AuthModule : IModule
         {
             if (string.IsNullOrWhiteSpace(req.MfaCode)) return Results.Ok(new { status = "mfa_code_required" });
             proof = await ProveSecondFactor(db, sp.GetRequiredService<SecretProtector>(), u.Id, u.MfaSecret!, req.MfaCode, ip, ct);
-            if (proof is null) return await Fail(WrongCodeReason(req.MfaCode), u.Id, "کد ورود دومرحله‌ای درست نیست.");
+            if (proof is null) return await Fail(WrongCodeReason(req.MfaCode), u.Id, "کد ورود دومرحله‌ای درست نیست.", passwordRight: true);
             mfaPassed = true;
         }
         // the policy's password age (local accounts; Active Directory keeps its own): an older password must be changed

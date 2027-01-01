@@ -638,10 +638,15 @@ function Retention() {
             <Form.Item name="jobsFailedDays" label="کارهای ناموفق صف"><InputNumber min={0} max={3650} /></Form.Item>
             <Form.Item name="notificationsDays" label="اعلان‌ها"><InputNumber min={0} max={3650} /></Form.Item>
             <Form.Item name="aiUsageDays" label="سابقهٔ مصرف هوش مصنوعی"><InputNumber min={0} max={3650} /></Form.Item>
-            <Form.Item name="auditYears" label="رویدادنگار (سال؛ ۰ = همیشه، پیشنهاد برای بانک‌ها)"
-              extra="رویدادهای قدیمی‌تر پیش از حذف در پوشهٔ پشتیبان بایگانی و نقطهٔ بازرسی زنجیره ثبت می‌شود.">
-              <InputNumber min={0} max={50} />
-            </Form.Item>
+            {/* the web edition has no folder to archive old events in, so it keeps them all */}
+            {isWeb() ? (
+              <Form.Item label="رویدادنگار"><Typography.Text type="secondary">همیشه نگه داشته می‌شود.</Typography.Text></Form.Item>
+            ) : (
+              <Form.Item name="auditYears" label="رویدادنگار (سال؛ ۰ = همیشه، پیشنهاد برای بانک‌ها)"
+                extra="رویدادهای قدیمی‌تر پیش از حذف در پوشهٔ پشتیبان بایگانی و نقطهٔ بازرسی زنجیره ثبت می‌شود.">
+                <InputNumber min={0} max={50} />
+              </Form.Item>
+            )}
           </SettingsForm>
         )}
       </Col>

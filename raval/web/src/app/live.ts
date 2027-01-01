@@ -32,7 +32,8 @@ function ensure() {
   });
 }
 
-/** Subscribe to a server push ("notifications.changed", "task.assigned", "job.progress", ...). */
+/** Subscribe to a server push ("notifications.changed", "task.assigned", "job.progress", ...). In the web edition a handler
+ *  that takes no argument is called once for all the pushes that come together (news.ts). */
 export function useLiveEvent(type: string, handler: Handler) {
   useEffect(() => {
     let set = handlers.get(type);

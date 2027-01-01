@@ -223,6 +223,12 @@ internal sealed class AiScheduler : IDisposable
             if (target is null) throw new AiUnavailableException(unavailable ?? "مدلی برای این کار در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.");
             if (item.Personal && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
                 throw Busy(target, item, "درخواست‌های شما در صف هوش مصنوعی زیاد است؛ کمی بعد دوباره تلاش کنید.");
+            if (item.Patience is { } patience && target.Limiter.ClosedUntil - now > patience)
+            {
+                // the provider pauses for longer than the call waits: another takes it now, or its caller goes its other way
+                if (Choose(item, t => t.Limiter.ClosedUntil - now <= patience).Target is { } open) target = open;
+                else throw Busy(target, item, Overloaded);
+            }
             // the preferred model starts loading now, also when this call goes to another model or is refused below:
             // nothing else wakes a model no call waits for, so a slow loader would otherwise never load
             if (target.Availability().State == TargetState.Unloaded && target.Spec.Wake is { } wakePreferred) wakes.Add(wakePreferred);
@@ -704,6 +710,7 @@ internal sealed class AiScheduler : IDisposable
                     // nothing running, none at all until its pause is over)
                     t.Limiter.OnOverload(now, _policy.Aimd, t.Running, r.RetryAfter, batch[0].StartedAt);
                     foreach (var item in batch) Requeue(item, t, now, finished, r.Error, r.RetryAfter);
+                    Hurried(t, now, finished, r.Error);
                     break;
                 case ExecStatus.Fallback:
                     t.Failed++;
@@ -778,6 +785,29 @@ internal sealed class AiScheduler : IDisposable
         item.NotBefore = ReferenceEquals(next, same) ? now + pause : DateTimeOffset.MinValue;
         AddWaiting(next, item, front: true);
     }
+
+    /// <summary>Of the calls waiting for a target its provider paused, those that do not wait so long (<see cref="WorkItem.Patience"/>):
+    /// each goes to another candidate, or ends with the provider's answer.</summary>
+    private void Hurried(SchedTarget t, DateTimeOffset now, List<WorkItem> finished, Exception? error)
+    {
+        bool TooLong(WorkItem i) => i.Patience is { } p && (i.NotBefore > t.Limiter.ClosedUntil ? i.NotBefore : t.Limiter.ClosedUntil) - now > p;
+        foreach (var item in t.Queues.SelectMany(q => q.Items).Where(TooLong).ToList())
+        {
+            RemoveWaiting(t, item);
+            item.Tried.Add(t.Id);
+            if (Choose(item).Target is not { } next)
+            {
+                Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+                continue;
+            }
+            item.Target = next;
+            item.NotBefore = DateTimeOffset.MinValue;
+            AddWaiting(next, item, front: true);
+        }
+    }
+
+    /// <summary>What a caller hears of a provider that takes no call for a while.</summary>
+    internal const string Overloaded = "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید.";
 
     /// <summary>"Overloaded" answers one call may get before it ends with the provider's error (its deadline usually ends it first).</summary>
     internal const int MaxOverloads = 30;
