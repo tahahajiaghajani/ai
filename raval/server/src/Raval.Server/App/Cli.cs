@@ -71,7 +71,7 @@ public static partial class Cli
         await using var c = await db.OpenAsync();
         await using var tx = await c.BeginTransactionAsync();
         var user = await c.QueryFirstOrDefaultAsync<(Guid Id, string Source)>(
-            "select id, source from iam.users where username = @u and deleted_at is null for update", new { u = username }, tx);
+            "select id, source from iam.users where username = @u::citext and deleted_at is null for update", new { u = username }, tx);
         if (user.Id == Guid.Empty) { Console.Error.WriteLine($"user '{username}' not found"); return 1; }
         var madeLocal = user.Source != "local";
         if (madeLocal && !makeLocal)

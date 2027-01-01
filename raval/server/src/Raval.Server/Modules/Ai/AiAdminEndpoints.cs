@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http.Features;
+using Raval.App;
 using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Audit;
@@ -152,16 +152,19 @@ internal static class AiAdminEndpoints
         });
 
         // ------------------------------------------------------------------------------------------ providers
-        g.MapGet("/providers", async (ProviderStore store, ProviderRouter router, CancellationToken ct) =>
+        GoogleAdmin.Map(g);
+
+        g.MapGet("/providers", async (ProviderStore store, ProviderRouter router, RavalOptions options, CancellationToken ct) =>
         {
             var list = await store.List(ct);
+            if (options.Web.Enabled) list.RemoveAll(p => p.IsManaged); // the web edition has no models of its own to run
             return Results.Ok(list.Select(p => new
             {
                 provider = ProviderStore.ForClient(p),
                 targets = router.Specs.Where(t => t.ProviderId == p.Id.ToString()).Select(t =>
                 {
                     var b = router.Breaker(t.Id);
-                    return new { t.Id, t.Role, t.Model, t.Capacity, breaker = b.State, retryIn = b.RetryInSeconds, lastError = b.LastError, lastFailureAt = b.LastFailureAt };
+                    return new { t.Id, t.Role, t.Model, t.Capacity, breaker = b.State, retryIn = b.RetryInSeconds, lastError = b.LastError, lastFailureAt = b.LastFailureAt, rest = b.RestMessage };
                 }),
             }));
         });
@@ -171,6 +174,7 @@ internal static class AiAdminEndpoints
             var id = await store.Create(input, who.Id, ct);
             await audit.Write(who, "ai.provider_created", "ai_provider", id.ToString(), Safe(input), ct: ct);
             await router.Reload(ct);
+            await router.EmbeddingSizeLearned(ct);
             return Results.Ok(new { id });
         });
 
@@ -180,6 +184,7 @@ internal static class AiAdminEndpoints
             await audit.Write(who, "ai.provider_changed", "ai_provider", id.ToString(), Safe(input), ct: ct);
             await router.Reload(ct);
             foreach (var t in router.Specs.Where(t => t.ProviderId == id.ToString())) router.Breaker(t.Id).Reset();
+            await router.EmbeddingSizeLearned(ct);
             return Results.Ok(new { ok = true });
         });
 
@@ -322,22 +327,14 @@ internal static class AiAdminEndpoints
 
     // ------------------------------------------------------------------------------------------ connection test
 
-    private sealed record Check(string Name, bool Ok, int Ms, string? Detail);
-
     /// <summary>Talks to the provider directly (not through the queue): model list, a two-word chat, an embedding
     /// and a rerank for the models it is configured with.</summary>
     private static async Task<object> Test(ProviderConfig p, ProviderRouter router, LlamaRuntime runtime, IHttpClientFactory http, CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(45));
-        var checks = new List<Check>();
-        async Task Run(string name, Func<Task<string?>> f)
-        {
-            var sw = Stopwatch.StartNew();
-            try { checks.Add(new Check(name, true, (int)sw.ElapsedMilliseconds, await f())); }
-            catch (ProviderException e) { checks.Add(new Check(name, false, (int)sw.ElapsedMilliseconds, e.Message)); }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { checks.Add(new Check(name, false, (int)sw.ElapsedMilliseconds, "پاسخ در ۴۵ ثانیه نرسید.")); }
-        }
+        cts.CancelAfter(ConnectionTest.Limit);
+        var checks = new List<ConnectionCheck>();
+        async Task Run(string name, string? model, Func<Task<string?>> ask) => checks.Add(await ConnectionTest.Run(name, model, ask, ct));
         if (p.IsManaged)
         {
             foreach (var role in ModelRoles.All)
@@ -346,36 +343,22 @@ internal static class AiAdminEndpoints
                 if (view.Model is null) continue;
                 if (view.State != RoleState.Ready)
                 {
-                    checks.Add(new Check(role, false, 0, $"{ModelRoles.Title(role)}: {view.State.ToString().ToLowerInvariant()} — {view.Message}"));
+                    checks.Add(new(role, view.Model.Name, false, 0, $"{ModelRoles.Title(role)}: {view.State.ToString().ToLowerInvariant()} — {view.Message}"));
                     continue;
                 }
                 var client = new OpenAiClient(() => http.CreateClient(AiHttp.Local), $"http://127.0.0.1:{view.Port}", view.ApiKey, ProviderFlavor.LlamaCpp);
-                await Run(role, async () => (await client.Health(cts.Token)).State.ToString());
+                await Run(role, view.Model.Name, async () => (await client.Health(cts.Token)).State.ToString());
             }
-            if (checks.Count == 0) checks.Add(new Check("models", false, 0, "هیچ مدلی برای موتور محلی فعال نیست."));
+            if (checks.Count == 0) checks.Add(new("models", null, false, 0, "هیچ مدلی برای موتور محلی فعال نیست."));
             return new { ok = checks.All(c => c.Ok), checks };
         }
         var c = router.ClientFor(p);
-        if (c is null) return new { ok = false, checks = new[] { new Check("url", false, 0, "نشانی سرویس نامعتبر است.") } };
+        if (c is null) return new { ok = false, checks = new[] { new ConnectionCheck("url", null, false, 0, "نشانی سرویس نامعتبر است.") } };
         var caps = new ProviderCaps();
-        await Run("models", async () => string.Join("، ", (await c.Models(cts.Token)).Take(30)));
-        if (p.Models.Chat is { } chat) await Run("chat", () => ChatPing(c, chat, caps, cts.Token));
-        if (p.Models.ChatLarge is { } large) await Run("chatLarge", () => ChatPing(c, large, caps, cts.Token));
-        if (p.Models.Embed is { } embed)
-            await Run("embed", async () => $"بردار {(await c.Embed(embed, ["آزمون اتصال"], cts.Token)).Vectors[0].Length} بعدی");
-        if (p.Models.Rerank is { } rerank)
-            await Run("rerank", async () => string.Join("، ", (await c.Rerank(rerank, "وام مسکن", ["شرایط وام مسکن", "ساعت کاری شعبه"], caps, cts.Token)).Select(s => s.ToString("0.###"))));
+        await Run("models", null, async () => string.Join("، ", (await c.Models(cts.Token)).Take(30)));
+        foreach (var (name, model) in ConnectionTest.Of(p)) await Run(name, model, () => ConnectionTest.Ask(c, name, model, caps, cts.Token));
         // the model list is optional on some servers: the test passes when every configured model answered
         var required = checks.Where(x => x.Name != "models").ToList();
         return new { ok = required.Count > 0 ? required.All(x => x.Ok) : checks.All(x => x.Ok), checks };
-    }
-
-    private static async Task<string?> ChatPing(OpenAiClient c, string model, ProviderCaps caps, CancellationToken ct)
-    {
-        var text = new System.Text.StringBuilder();
-        await foreach (var e in c.ChatStream(new ChatCall(model, [ChatMessage.User("فقط بنویس: سلام")], 0, 16, null, null), caps, TimeSpan.FromSeconds(30), ct))
-            if (e is TextEvent { Reasoning: false } t) text.Append(t.Text);
-        var s = ThinkFilter.Strip(text.ToString()).Trim();
-        return s.Length > 60 ? s[..60] + "…" : s;
     }
 }

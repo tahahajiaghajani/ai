@@ -65,6 +65,28 @@ describe("the summary of a long document", () => {
     await page.unmount();
   }, 15000);
 
+  it("is not asked for in a tab out of sight", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    try {
+      const { calls, page } = await summaryTab(() => detail({ summarizing: { status: "running", done: 3, total: 9 } }));
+      await waitFor(() => has(page.div, "در حال ساخت خلاصه"), "the progress");
+      const asked = () => calls.filter((c) => c.path === "/documents/d1").length;
+      const before = asked();
+      hidden = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(asked()).toBe(before);
+      hidden = false;
+      await vi.advanceTimersByTimeAsync(5000);
+      await waitFor(() => asked() > before, "the next look");
+      await page.unmount();
+    } finally {
+      vi.useRealTimers();
+      delete (document as any).hidden;
+    }
+  });
+
   it("says when every part is read and the whole is being summarised, or when it waits in the queue", async () => {
     const reading = await summaryTab(() => detail({ summarizing: { status: "queued", done: 9, total: 9 } }));
     await waitFor(() => has(reading.page.div, "هر ۹ بخش سند خوانده شده است؛ خلاصهٔ کل سند در حال ساخت است."), "the last step");

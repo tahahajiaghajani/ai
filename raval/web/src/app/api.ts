@@ -4,6 +4,8 @@
 
 import type { UploadProps } from "antd";
 import { faNum } from "@/lib/persian";
+import { inLine, mustSplit, sendParts } from "./uploads";
+import { noticeWork, WORK_HEADER } from "./work";
 
 /** The message of an error answer without a Persian title (a proxy's page, an empty body): Persian, Persian digits. */
 export function statusMessage(status: number): string {
@@ -66,16 +68,32 @@ function qs(q?: Query): string {
   return s ? `?${s}` : "";
 }
 
-async function request<T>(method: string, path: string, body?: unknown, query?: Query, signal?: AbortSignal, as: "json" | "text" = "json"): Promise<T> {
+interface RequestOptions {
+  as?: "json" | "text";
+  /** sent besides the request's own */
+  headers?: Record<string, string>;
+  /** how much of a body sent in parts has arrived (0 to 1) */
+  onProgress?: (sent: number) => void;
+}
+
+async function request<T>(method: string, path: string, body?: unknown, query?: Query, signal?: AbortSignal, { as = "json", headers: more, onProgress }: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: as === "json" ? "application/json" : "text/plain, */*" };
   let payload: BodyInit | undefined;
   if (method !== "GET") headers["X-Raval-Request"] = "1";
-  if (body instanceof FormData) payload = body;
+  if (body instanceof FormData || body instanceof Blob) payload = body;
   else if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  const res = await overNetwork(() => fetch(`/api${path}${qs(query)}`, { method, headers, body: payload, credentials: "same-origin", signal }), signal);
+  Object.assign(headers, more);
+  const send = (body?: BodyInit) => overNetwork(() => fetch(`/api${path}${qs(query)}`, { method, headers, body, credentials: "same-origin", signal }), signal);
+  const large = mustSplit(payload) ? payload : null;
+  const res = large === null ? await send(payload) : await inLine(async () => {
+    Object.assign(headers, await sendParts(large, (to, part) => request("PUT", to, part, undefined, signal), { signal, onProgress }));
+    delete headers["Content-Type"];
+    return send();
+  });
+  noticeWork(res.headers?.get(WORK_HEADER));
   if (res.status === 204) return undefined as T;
   const text = await overNetwork(() => res.text(), signal);
   if (res.ok && as === "text") return text as T;
@@ -105,7 +123,7 @@ export const api = {
   patch: <T = any>(path: string, body?: unknown, query?: Query) => request<T>("PATCH", path, body ?? {}, query),
   del: <T = any>(path: string, query?: Query) => request<T>("DELETE", path, undefined, query),
   /** A text answer (a document's text preview) with the errors of api.get. */
-  text: (path: string, query?: Query, signal?: AbortSignal) => request<string>("GET", path, undefined, query, signal, "text"),
+  text: (path: string, query?: Query, signal?: AbortSignal) => request<string>("GET", path, undefined, query, signal, { as: "text" }),
   upload: async (files: File[] | FileList): Promise<UploadedFile[]> => {
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append("file", f, f.name));
@@ -139,11 +157,13 @@ export function uploadRequest({ action, method, filename, file, data, headers, w
   }
   if (file instanceof Blob) form.append(filename ?? "file", file, (file as File).name);
   else form.append(filename ?? "file", file);
+  if (mustSplit(form)) return uploadParts(form, { action, method, headers, onProgress, onSuccess, onError });
   const xhr = new XMLHttpRequest();
   xhr.upload.onprogress = (e) => {
     if (e.total > 0) onProgress?.({ percent: (e.loaded / e.total) * 100 });
   };
   xhr.onload = () => {
+    noticeWork(xhr.getResponseHeader?.(WORK_HEADER));
     let body: unknown = xhr.responseText;
     try {
       body = body ? JSON.parse(body as string) : undefined;
@@ -162,6 +182,21 @@ export function uploadRequest({ action, method, filename, file, data, headers, w
   for (const [name, value] of given) xhr.setRequestHeader(name, value);
   xhr.send(form);
   return { abort: () => xhr.abort() };
+}
+
+/** The same for a file the web edition's host does not take whole: its parts, then the request (uploads.ts). */
+function uploadParts(form: FormData, { action, method, headers, onProgress, onSuccess, onError }: Pick<UploadRequestOption, "action" | "method" | "headers" | "onProgress" | "onSuccess" | "onError">) {
+  const stop = new AbortController();
+  const given = Object.fromEntries(Object.entries(headers ?? {}).filter(([, value]) => value != null)) as Record<string, string>;
+  request<unknown>(method ?? "POST", action.replace(/^\/api(?=\/)/, ""), form, undefined, stop.signal, {
+    headers: given,
+    // the last step, the server taking the file over, comes after the parts
+    onProgress: (sent) => onProgress?.({ percent: sent * 95 }),
+  }).then(
+    (body) => { if (!stop.signal.aborted) onSuccess?.(body); },
+    (e) => { if (!stop.signal.aborted) onError?.(e, e instanceof ApiError ? { title: e.message, code: e.code, errors: e.errors, extra: e.extra } : undefined); },
+  );
+  return { abort: () => stop.abort() };
 }
 
 export interface Paged<T> {
@@ -183,6 +218,7 @@ export async function streamSse(path: string, body: unknown, onEvent: (e: any) =
     credentials: "same-origin",
     signal,
   }), signal);
+  noticeWork(res.headers?.get(WORK_HEADER));
   if (!res.ok || !res.body) {
     let data: any;
     try {

@@ -674,8 +674,9 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   chapter begins (a chunk too long for a call is cut into parts at spaces; every character is read once), their
   partial summaries merged a few at a time as they pile up (`SummaryJob.Fanout`), then the summary of the whole from
   the partial summaries of all its parts — never from its beginning only. The state lives in the job's payload: a
-  restart or a busy model resumes where it stopped, a new version or a re-index starts again. The document's
-  `summarizing` (`{status, done, total}` of a queued or running summary) lets the summary tab say how far it has got.
+  restart or a busy model resumes where it stopped, a new version or a re-index starts again. A model that wrote nothing
+  is asked once more before a short document is left without a summary. The document's `summarizing` (`{status, done,
+  total}` of a queued or running summary) lets the summary tab say how far it has got.
 - **AI governance (`AiGovernance`):** a library's AI switch (`settings.aiEnabled`) is **off for a new library**;
   its documents reach a model only while it is on — answers («پرسش از اسناد», "ask this document"), summaries
   (automatic or asked for), embeddings and the reranker: while it is off they are not embedded (turned on, the

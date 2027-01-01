@@ -44,10 +44,10 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
         try { return await Index(job, ct); }
-        catch (Exception e) when (e is not OperationCanceledException && job.Attempt >= job.MaxAttempts)
+        catch (Exception e) when (job.LastAttempt && (e is not OperationCanceledException || job.OutOfTime))
         {
-            // the last attempt failed (database, disk): the version is marked failed instead of staying «indexing» for
-            // ever (a summary job would wait for it); the job itself is recorded as dead with the error
+            // the last attempt failed (database, disk, the run's time limit): the version is marked failed instead of staying
+            // «indexing» for ever (a summary job would wait for it); the job itself is recorded as dead with the error
             log.LogWarning(e, "indexing of version {Version} failed for good", job.Get<Guid>("versionId"));
             await MarkFailed(job.Get<Guid>("versionId"), "نمایه‌سازی این نسخه پس از چند بار تلاش انجام نشد؛ «نمایه‌سازی دوباره» را بزنید.");
             throw;
@@ -110,6 +110,7 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
             try
             {
                 if (blob is null) throw new ExtractionException("فایل این نسخه در مخزن پیدا نشد.");
+                await blobs.Here(blob, ct);
                 x = await Task.Run(() =>
                 {
                     using var stream = blobs.Open(blob);

@@ -194,7 +194,8 @@ function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void 
   const queued = !waiting && doc.summarizing?.status === "queued" && doc.summarizing.done == null;
   useEffect(() => {
     if (!busy) return;
-    const t = setInterval(onChanged, queued ? 30000 : 5000);
+    // (nobody looks at a tab out of sight, and nobody's requests are free everywhere: docs/spec/WEB.md)
+    const t = setInterval(() => { if (!document.hidden) onChanged(); }, queued ? 30000 : 5000);
     return () => clearInterval(t);
   }, [busy, queued, onChanged]);
   const make = async () => {

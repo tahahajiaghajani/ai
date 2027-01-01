@@ -20,7 +20,7 @@ public sealed record PdfBrand(string Name, PdfImage? Logo)
         PdfImage? logo = null;
         if (general.LogoBlobId is { } id && await blobs.Get(id, ct) is { } blob && blob.Size is > 0 and <= MaxLogoBytes)
         {
-            try { logo = PdfImage.TryRead(await File.ReadAllBytesAsync(blobs.PathOf(blob), ct)); }
+            try { logo = PdfImage.TryRead(await File.ReadAllBytesAsync(blobs.PathOf(await blobs.Here(blob, ct)), ct)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { logo = null; }
         }
         return new PdfBrand(name, logo);

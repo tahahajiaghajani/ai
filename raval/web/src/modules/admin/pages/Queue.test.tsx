@@ -123,6 +123,27 @@ describe("queue console", () => {
     await page.unmount();
   });
 
+  it("says what the web edition's own limit decides", async () => {
+    const answer = (longestMinutes: number | null) => ({
+      longestMinutes,
+      lanes: LANES.map((lane) => ({ lane, defaultMinutes: LANE_DEFAULTS[lane], minutes: null })),
+      kinds: [{ kind: "docs.ingest", lane: "ingest", handlerMinutes: null, minutes: longestMinutes ?? 60, source: longestMinutes ? "edition" : "default" }],
+    });
+    for (const longest of [3, null]) {
+      fakeApi({
+        "GET /admin/queue/stats": () => ({ counts: [], lastHour: [], lanes: [] }),
+        "GET /admin/settings/queue": () => ({ laneConcurrency: {}, pausedLanes: [], offPeakStart: "19:00", offPeakEnd: "07:00", idleCpuPercent: 35, timeLimitMinutes: {} }),
+        "GET /admin/queue/limits": () => answer(longest),
+      });
+      const page = await renderRoutes([{ path: "/admin/queue", element: <QueuePage /> }], "/admin/queue?tab=settings");
+      const row = () => page.div.querySelector('tr[data-row-key="docs.ingest"]')?.textContent ?? "";
+      await waitFor(() => row() !== "", "the limits");
+      expect(row()).toContain(longest ? "۳ دقیقه سقف نسخهٔ وب" : "۶۰ دقیقه پیش‌فرض خط");
+      expect(page.div.textContent!.includes("در نسخهٔ وب هیچ اجرایی بیش از ۳ دقیقه نیست")).toBe(!!longest);
+      await page.unmount();
+    }
+  });
+
   it("shows the hardware's backlog caps in empty boxes and saves an emptied box as the hardware's", async () => {
     const stored = {
       laneConcurrency: {}, pausedLanes: [], offPeakStart: "19:00", offPeakEnd: "07:00", idleCpuPercent: 35, timeLimitMinutes: {},

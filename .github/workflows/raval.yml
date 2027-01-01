@@ -1,11 +1,11 @@
 # Raval «روال» (raval/) — the server's build and tests against PostgreSQL 17 + pgvector and the web app's typecheck,
-# build and tests (Linux); then, side by side, the server's tests again on Windows (against the PostgreSQL and pgvector
-# the installer ships) and the Windows installer (raval/packaging) built from pinned, SHA-256-verified binaries
-# on a Windows runner, smoke-tested as a bank's administrator would install it (silent, port 443 held by another
-# program, no Internet: first run, the demo package built and restored, upgrade in place, uninstall keeping data,
-# reinstall, purge), uploaded as an artifact and published on the Releases page with the demo package
-# (Raval-Demo-<version>.ravbak): raval-v<version> from main, a pre-release raval-preview-<branch> from any other
-# branch. Guides: raval/docs/INSTALL_FA.md, raval/docs/DEMO_FA.md
+# build and tests (Linux), with the web edition's image built and run beside them; then, side by side, the server's tests
+# again on Windows (against the PostgreSQL and pgvector the installer ships) and the Windows installer (raval/packaging)
+# built from pinned, SHA-256-verified binaries on a Windows runner, smoke-tested as a bank's administrator would install it
+# (silent, port 443 held by another program, no Internet: first run, the demo package built and restored, upgrade in place,
+# uninstall keeping data, reinstall, purge), uploaded as an artifact and published on the Releases page with the demo
+# package (Raval-Demo-<version>.ravbak): raval-v<version> from main, a pre-release raval-preview-<branch> from any other
+# branch. Guides: raval/docs/INSTALL_FA.md, raval/docs/DEMO_FA.md, raval/docs/SETUP_WEB_FA.md (the web edition)
 name: "Raval · CI and Windows installer"
 
 on:
@@ -85,6 +85,37 @@ jobs:
         working-directory: raval/web
         # modules add their tests over time: the test script passes while there is no test file yet (--passWithNoTests)
         run: npm test
+
+  # The web edition (raval/docs/spec/WEB.md): the image as Vercel builds it, two containers of it on one empty database, and
+  # its owner's first run gone through (packaging/scripts/web-edition-smoke.mjs). It needs nothing of the other jobs.
+  web-edition:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # of this run only
+      APP_SECRET: a-secret-of-this-run-and-of-nothing-else-0123456789
+      CRON_SECRET: the-timer-of-this-run
+      SETUP_TOKEN: the-first-run-of-this-run
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the image
+        run: docker build -f raval/Dockerfile.vercel -t raval-web raval
+      - name: Run it twice on an empty PostgreSQL with pgvector
+        run: |
+          docker network create raval
+          docker run -d --name pg --network raval -e POSTGRES_USER=raval -e POSTGRES_PASSWORD=raval pgvector/pgvector:pg17
+          for i in $(seq 60); do docker exec pg pg_isready -h 127.0.0.1 -U raval && break; sleep 1; done
+          url='postgresql://raval:raval@pg:5432/raval?sslmode=disable'
+          for n in 1 2; do
+            docker run -d --name "web$n" --network raval -p "127.0.0.1:808$n:80" --cpus 1 --memory 2g \
+              -e DATABASE_URL="$url" -e DATABASE_SESSION_URL="$url" -e APP_SECRET -e CRON_SECRET -e SETUP_TOKEN raval-web
+          done
+      - name: Go through the first run
+        run: node raval/packaging/scripts/web-edition-smoke.mjs http://127.0.0.1:8081 http://127.0.0.1:8082
+      - name: What the containers said
+        if: failure()
+        run: for n in web1 web2 pg; do echo "== $n"; docker logs "$n" 2>&1 | tail -200; done
 
   # The server's whole test suite on Windows (beside the installer job): paths, line endings, culture, processes and
   # files held open behave differently there. PostgreSQL is the pinned build the installer ships (fetch-deps.ps1, the

@@ -28,7 +28,7 @@ public sealed record DispatchResult(int History, int Comments, int Runs, bool Mo
 /// <para>Every round also lets the runs waiting in their rule's line (the hourly cap) through as far as the trailing
 /// hour has room (<see cref="RunQueue.Release"/>), for every kind of rule.</para>
 /// </summary>
-public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, ILogger<Dispatcher> log)
+public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, ILogger<Dispatcher> log) : Raval.App.Web.IWebOutbox
 {
     public const int Batch = 500;
     public static readonly TimeSpan CommentWindow = TimeSpan.FromMinutes(10);
@@ -90,6 +90,15 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
         public int RateLimit { get; set; }
         public bool WorkspaceArchived { get; set; }
     }
+
+    /// <summary>Whether a change or a comment of the last moments waits to be read, and a rule is on that reads them.</summary>
+    Task<bool> Raval.App.Web.IWebOutbox.Any(CancellationToken ct) => db.Scalar<bool>("""
+        select (exists (select 1 from auto.rules r where r.deleted_at is null and r.enabled and r.trigger_type in ('record.created', 'record.updated', 'record.status'))
+                and exists (select 1 from forms.record_history h where h.id > (select k.history_id from auto.cursor k where k.id = 1)))
+            or (exists (select 1 from auto.rules r where r.deleted_at is null and r.enabled and r.trigger_type = 'record.commented')
+                and exists (select 1 from forms.record_comments c where c.id >= @since and c.visibility = 'public' and c.deleted_at is null
+                              and not exists (select 1 from auto.seen_comments sc where sc.comment_id = c.id)))
+        """, new { since = V7Floor(DateTime.UtcNow.AddSeconds(-30)) }, ct);
 
     public async Task<DispatchResult> Run(CancellationToken ct)
     {

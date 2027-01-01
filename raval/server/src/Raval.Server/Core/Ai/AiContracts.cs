@@ -75,7 +75,12 @@ public interface IAiGateway
 }
 
 public sealed class AiUnavailableException(string message = "هوش مصنوعی در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.")
-    : ApiException(503, "ai_unavailable", message);
+    : ApiException(503, "ai_unavailable", message)
+{
+    /// <summary>A model read the request all the same: it wrote nothing, its provider held the answer back, or the answer
+    /// broke off. Whoever records what went to a model records this call too.</summary>
+    public bool Reached { get; internal set; }
+}
 
 public sealed class AiBusyException : ApiException
 {
@@ -125,7 +130,9 @@ public static class AiGatewayExtensions
         if (TryParse(r.Content) is { } ok) return ok;
         var retry = new ChatRequest
         {
-            Messages = [.. req.Messages, ChatMessage.Assistant(r.Content), ChatMessage.User("پاسخ قبلی JSON معتبر نبود. فقط JSON معتبر مطابق ساختار خواسته‌شده بنویس.")],
+            // (an empty turn is no turn: some services refuse a conversation that has one)
+            Messages = string.IsNullOrWhiteSpace(r.Content) ? req.Messages
+                : [.. req.Messages, ChatMessage.Assistant(r.Content), ChatMessage.User("پاسخ قبلی JSON معتبر نبود. فقط JSON معتبر مطابق ساختار خواسته‌شده بنویس.")],
             JsonSchema = schema, MaxTokens = maxTokens, Temperature = 0, Capability = capability,
         };
         var r2 = await ai.Chat(retry, caller, ct);

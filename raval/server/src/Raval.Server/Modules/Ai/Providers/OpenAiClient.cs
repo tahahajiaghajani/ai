@@ -9,10 +9,11 @@ using Raval.Core.Ai;
 namespace Raval.Modules.Ai.Providers;
 
 /// <summary>llama.cpp's llama-server (structured output through its native "json_schema" field, /health, /tokenize,
-/// /rerank) or any other OpenAI-compatible server (response_format, falling back to JSON instructions).</summary>
-public enum ProviderFlavor { LlamaCpp, OpenAi }
+/// /rerank), Google AI Studio (<see cref="GoogleApi"/>) or any other OpenAI-compatible server (response_format, falling back
+/// to JSON instructions).</summary>
+public enum ProviderFlavor { LlamaCpp, OpenAi, Google }
 
-public enum ProviderErrorKind { Transport, Timeout, Auth, NotFound, BadRequest, ContextLength, RateLimited, Server, Protocol }
+public enum ProviderErrorKind { Transport, Timeout, Auth, NotFound, BadRequest, ContextLength, Withheld, RateLimited, Server, Protocol }
 
 /// <summary>A failed provider call. <see cref="IsProviderFault"/> errors count against the circuit breaker and fall
 /// back to the next provider; bad requests do not (another provider would refuse them too).</summary>
@@ -23,7 +24,13 @@ public sealed class ProviderException(ProviderErrorKind kind, string message, in
     public int? Status { get; } = status;
     /// <summary>When the provider asked to be called again (Retry-After of a 429 or 503).</summary>
     public TimeSpan? RetryAfter { get; init; }
-    public bool IsProviderFault => Kind is not (ProviderErrorKind.BadRequest or ProviderErrorKind.ContextLength or ProviderErrorKind.RateLimited);
+    /// <summary>A rate limit of the day: the model takes no more calls until the provider counts anew.</summary>
+    public bool Daily { get; init; }
+    /// <summary>The account's plan does not have the model: waiting does not help.</summary>
+    public bool NotInPlan { get; init; }
+    public bool IsProviderFault => Kind is not (ProviderErrorKind.BadRequest or ProviderErrorKind.ContextLength or ProviderErrorKind.Withheld or ProviderErrorKind.RateLimited);
+    /// <summary>Would the same call be answered later, with nothing changed (a used-up quota, a busy or silent server)?</summary>
+    public bool Passes => !NotInPlan && Kind is ProviderErrorKind.RateLimited or ProviderErrorKind.Server or ProviderErrorKind.Timeout or ProviderErrorKind.Transport;
 }
 
 internal sealed record ChatCall(string Model, IReadOnlyList<ChatMessage> Messages, double Temperature, int MaxTokens, JsonNode? JsonSchema, IReadOnlyList<string>? Stop);
@@ -32,6 +39,8 @@ internal abstract record StreamEvent;
 /// <summary>Text of the answer; <see cref="Reasoning"/> = the model's hidden reasoning channel (not shown).</summary>
 internal sealed record TextEvent(string Text, bool Reasoning = false) : StreamEvent;
 internal sealed record UsageEvent(int PromptTokens, int CompletionTokens) : StreamEvent;
+/// <summary>The model has begun to answer: the first piece of its answer came, perhaps without a word yet, and was no error.</summary>
+internal sealed record BegunEvent : StreamEvent;
 
 public enum HealthState { Ready, Loading, Down }
 
@@ -41,6 +50,8 @@ public sealed record HealthResult(HealthState State, string? Message = null);
 internal sealed class ProviderCaps
 {
     private volatile bool _refused;
+    /// <summary>What single models and schemas were refused for (Google: see <see cref="GoogleApi"/>), by name and by key.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _without = new(StringComparer.Ordinal);
 
     /// <summary>The provider's setting: auto (response_format, instructions after a refusal) | on (always
     /// response_format) | off (always instructions).</summary>
@@ -53,6 +64,16 @@ internal sealed class ProviderCaps
     /// <summary>May a refused response_format be retried with instructions?</summary>
     public bool MayFallBack => Mode == "auto";
     public void Refused() => _refused = true;
+
+    /// <summary>Schemas kept at most: a caller that makes a schema per call must not fill the memory.</summary>
+    private const int MostRefusals = 500;
+
+    /// <summary>Was this schema (its key) or option of a model refused before?</summary>
+    public bool Without(string what) => _without.ContainsKey(what);
+    public void GoWithout(string what)
+    {
+        if (_without.Count < MostRefusals) _without[what] = true;
+    }
 }
 
 /// <summary>
@@ -71,17 +92,23 @@ internal sealed class OpenAiClient
         _http = http;
         _apiKey = string.IsNullOrWhiteSpace(apiKey) ? null : apiKey.Trim();
         Flavor = flavor;
-        Root = NormalizeRoot(baseUrl);
+        Root = flavor == ProviderFlavor.Google ? GoogleApi.Root(Address(baseUrl)) : NormalizeRoot(baseUrl);
     }
 
     public Uri Root { get; }
     public ProviderFlavor Flavor { get; }
 
-    public static Uri NormalizeRoot(string baseUrl)
+    private static Uri Address(string? baseUrl)
     {
         var s = (baseUrl ?? "").Trim();
         if (!Uri.TryCreate(s, UriKind.Absolute, out var u) || (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps))
             throw new ProviderException(ProviderErrorKind.BadRequest, "نشانی سرویس باید با http:// یا https:// شروع شود.");
+        return u;
+    }
+
+    public static Uri NormalizeRoot(string baseUrl)
+    {
+        var u = Address(baseUrl);
         var path = u.AbsolutePath.TrimEnd('/');
         if (path.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)) path = path[..^3];
         var b = new UriBuilder(u) { Path = path + "/", Query = "", Fragment = "" };
@@ -89,6 +116,9 @@ internal sealed class OpenAiClient
     }
 
     private Uri Url(string path) => new(Root, path.TrimStart('/'));
+
+    /// <summary>The path of an OpenAI call: everywhere under <c>v1/</c> but at Google, whose root ends in <c>openai/</c>.</summary>
+    private string Path(string path) => Flavor == ProviderFlavor.Google ? path : "v1/" + path;
 
     private HttpRequestMessage Request(HttpMethod method, string path, object? body = null)
     {
@@ -112,11 +142,13 @@ internal sealed class OpenAiClient
         catch (HttpRequestException e) { throw new ProviderException(ProviderErrorKind.Transport, $"اتصال به سرویس مدل برقرار نشد ({e.Message}).", null, e); }
     }
 
-    private static async Task<ProviderException> Error(HttpResponseMessage resp, CancellationToken ct)
+    /// <param name="model">the model the call was for (Google's messages name it)</param>
+    private async Task<ProviderException> Error(HttpResponseMessage resp, CancellationToken ct, string? model = null)
     {
         string body;
         try { body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false); }
         catch { body = ""; }
+        if (Flavor == ProviderFlavor.Google) return GoogleApi.Explain((int)resp.StatusCode, body, model, RetryAfter(resp));
         var message = ExtractMessage(body) ?? resp.ReasonPhrase ?? "";
         if (message.Length > 400) message = message[..400];
         var status = (int)resp.StatusCode;
@@ -157,6 +189,7 @@ internal sealed class OpenAiClient
         try
         {
             var n = JsonNode.Parse(body);
+            if (n is JsonArray { Count: > 0 } list) n = list[0];
             return n?["error"] switch
             {
                 JsonObject o => o["message"]?.GetValue<string>(),
@@ -169,12 +202,14 @@ internal sealed class OpenAiClient
 
     // ------------------------------------------------------------------------------------------------ chat
 
-    internal JsonObject ChatBody(ChatCall call, bool schemaAsInstructions)
+    /// <param name="effort">Google: ask for little thinking</param>
+    internal JsonObject ChatBody(ChatCall call, bool schemaAsInstructions, bool effort = true)
     {
         var messages = call.Messages.ToList();
         if (call.JsonSchema is not null && schemaAsInstructions)
             messages.Add(ChatMessage.System("پاسخ را فقط و فقط به صورت یک JSON معتبر مطابق این ساختار (JSON Schema) بنویس، بدون هیچ توضیح یا متن دیگری:\n"
                 + call.JsonSchema.ToJsonString()));
+        if (Flavor == ProviderFlavor.Google) return GoogleApi.ChatBody(call, messages, schemaAsInstructions, effort);
         var body = new JsonObject
         {
             ["model"] = call.Model,
@@ -212,12 +247,15 @@ internal sealed class OpenAiClient
             if (mediaType.Contains("json", StringComparison.OrdinalIgnoreCase))
             {
                 // a server that ignored "stream": one JSON completion
-                foreach (var e in ParseCompletion(await ReadAll(resp, ct).ConfigureAwait(false))) yield return e;
+                var whole = await ReadAll(resp, ct).ConfigureAwait(false);
+                ThrowGoogleError(whole, call.Model);
+                foreach (var e in ParseCompletion(whole)) yield return e;
                 yield break;
             }
             await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             using var reader = new StreamReader(stream, Encoding.UTF8);
             var data = new StringBuilder();
+            var begun = false;
             while (true)
             {
                 var line = await ReadLine(reader, stall, stallTimeout, ct).ConfigureAwait(false);
@@ -228,7 +266,10 @@ internal sealed class OpenAiClient
                     var payload = data.ToString();
                     data.Clear();
                     if (payload == "[DONE]") yield break;
+                    ThrowGoogleError(payload, call.Model);
                     foreach (var e in ParseChunk(payload)) yield return e;
+                    if (!begun) yield return new BegunEvent();
+                    begun = true;
                     continue;
                 }
                 if (line.StartsWith(':')) continue;
@@ -239,15 +280,65 @@ internal sealed class OpenAiClient
                 }
             }
             if (data.Length > 0 && data.ToString() != "[DONE]")
+            {
+                ThrowGoogleError(data.ToString(), call.Model);
                 foreach (var e in ParseChunk(data.ToString())) yield return e;
+            }
         }
         finally { resp.Dispose(); }
     }
 
+    /// <summary>An error Google sends inside an answer that began well (a quota, an overloaded model) means what the same one
+    /// means as an answer of its own.</summary>
+    private void ThrowGoogleError(string payload, string model)
+    {
+        if (Flavor == ProviderFlavor.Google && payload.Contains("\"error\"", StringComparison.Ordinal) && HasError(payload)) throw GoogleApi.Explain(0, payload, model);
+    }
+
+    private static bool HasError(string payload)
+    {
+        try
+        {
+            var n = JsonNode.Parse(payload);
+            if (n is JsonArray { Count: > 0 } list) n = list[0];
+            return n is JsonObject o && o["error"] is not null;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    /// <summary>Google: a model that does not know the thinking option is asked without it, a schema Google cannot compile (too
+    /// deep, too many branches) goes as instructions; both are remembered once an answer came — of that model, of that schema.</summary>
+    private async Task<HttpResponseMessage> OpenGoogleChat(ChatCall call, ProviderCaps caps, CancellationToken ct, TimeSpan? firstByteTimeout)
+    {
+        var schema = call.JsonSchema is null ? null : "schema:" + GoogleApi.SchemaKey(call.JsonSchema);
+        var thinking = "thinking:" + call.Model;
+        var (refusedSchema, refusedThinking) = (false, false);
+        while (true)
+        {
+            var instructions = schema is not null && (refusedSchema || caps.UseInstructions || caps.Without(schema));
+            var effort = !refusedThinking && !caps.Without(thinking);
+            var resp = await Send(Request(HttpMethod.Post, Path("chat/completions"), ChatBody(call, instructions, effort)),
+                HttpCompletionOption.ResponseHeadersRead, ct, firstByteTimeout).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+            {
+                if (refusedSchema) caps.GoWithout(schema!);
+                if (refusedThinking) caps.GoWithout(thinking);
+                return resp;
+            }
+            var err = await Error(resp, ct, call.Model).ConfigureAwait(false);
+            resp.Dispose();
+            if (err.Kind != ProviderErrorKind.BadRequest) throw err;
+            if (effort && GoogleApi.IsAboutThinking(err.Message)) refusedThinking = true;
+            else if (schema is not null && !instructions && caps.MayFallBack) refusedSchema = true;
+            else throw err;
+        }
+    }
+
     private async Task<HttpResponseMessage> OpenChat(ChatCall call, ProviderCaps caps, CancellationToken ct, TimeSpan? firstByteTimeout)
     {
+        if (Flavor == ProviderFlavor.Google) return await OpenGoogleChat(call, caps, ct, firstByteTimeout).ConfigureAwait(false);
         var instructions = call.JsonSchema is not null && Flavor == ProviderFlavor.OpenAi && caps.UseInstructions;
-        var resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, instructions)), HttpCompletionOption.ResponseHeadersRead, ct, firstByteTimeout).ConfigureAwait(false);
+        var resp = await Send(Request(HttpMethod.Post, Path("chat/completions"), ChatBody(call, instructions)), HttpCompletionOption.ResponseHeadersRead, ct, firstByteTimeout).ConfigureAwait(false);
         if (resp.IsSuccessStatusCode) return resp;
         var err = await Error(resp, ct).ConfigureAwait(false);
         resp.Dispose();
@@ -256,7 +347,7 @@ internal sealed class OpenAiClient
             // maybe the server does not know response_format json_schema (older vLLM/TGI/Ollama builds): ask with
             // instructions, and remember it only when that is answered — a request refused both ways was refused for
             // another reason, and must not turn off schema-constrained output for every later call
-            resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, true)), HttpCompletionOption.ResponseHeadersRead, ct, firstByteTimeout).ConfigureAwait(false);
+            resp = await Send(Request(HttpMethod.Post, Path("chat/completions"), ChatBody(call, true)), HttpCompletionOption.ResponseHeadersRead, ct, firstByteTimeout).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
             {
                 caps.Refused();
@@ -293,6 +384,7 @@ internal sealed class OpenAiClient
         JsonNode? n;
         try { n = JsonNode.Parse(json); }
         catch (JsonException e) { throw new ProviderException(ProviderErrorKind.Protocol, "پاسخ نامعتبر از سرویس مدل.", null, e); }
+        if (n is JsonArray { Count: > 0 } list) n = list[0];
         if (n is null) yield break;
         if (n["error"] is { } error)
         {
@@ -305,6 +397,7 @@ internal sealed class OpenAiClient
             if (delta?["reasoning_content"] is JsonValue rv && rv.TryGetValue<string>(out var r) && r.Length > 0) yield return new TextEvent(r, Reasoning: true);
             if (delta?["content"] is JsonValue cv && cv.TryGetValue<string>(out var t) && t.Length > 0) yield return new TextEvent(t);
             else if (c["text"] is JsonValue tv && tv.TryGetValue<string>(out var t2) && t2.Length > 0) yield return new TextEvent(t2);
+            RefuseWithheld(c);
         }
         if (n["usage"] is JsonObject u)
         {
@@ -326,9 +419,18 @@ internal sealed class OpenAiClient
         {
             if (m["reasoning_content"] is JsonValue rv && rv.TryGetValue<string>(out var r) && r.Length > 0) list.Add(new TextEvent(r, true));
             if (m["content"] is JsonValue cv && cv.TryGetValue<string>(out var t)) list.Add(new TextEvent(t));
+            RefuseWithheld(choices[0]!);
         }
         if (n?["usage"] is JsonObject u) list.Add(new UsageEvent(Int(u["prompt_tokens"]), Int(u["completion_tokens"])));
         return list;
+    }
+
+    /// <summary>An answer the provider's rules on content ended (<c>finish_reason</c>: <c>content_filter</c>, at Google with its own
+    /// reason after it) is no answer, however much of it came.</summary>
+    private static void RefuseWithheld(JsonNode choice)
+    {
+        if (choice["finish_reason"] is JsonValue v && v.TryGetValue<string>(out var reason) && reason.StartsWith("content_filter", StringComparison.OrdinalIgnoreCase))
+            throw new ProviderException(ProviderErrorKind.Withheld, $"سرویس مدل محتوای این متن را نپذیرفت ({reason}).");
     }
 
     private static int Int(JsonNode? n)
@@ -343,15 +445,18 @@ internal sealed class OpenAiClient
     // ------------------------------------------------------------------------------------------------ embeddings, rerank
 
     /// <param name="timeout">Longest wait for the whole response (null: none); expiry is a provider fault.</param>
-    public async Task<(float[][] Vectors, int Tokens)> Embed(string model, IReadOnlyList<string> inputs, CancellationToken ct, TimeSpan? timeout = null)
+    /// <param name="queries">Google: which of the texts are searches, not documents (null: none).</param>
+    public async Task<(float[][] Vectors, int Tokens)> Embed(string model, IReadOnlyList<string> inputs, CancellationToken ct, TimeSpan? timeout = null,
+        IReadOnlyList<bool>? queries = null)
     {
+        if (Flavor == ProviderFlavor.Google) return await EmbedAtGoogle(model, inputs, queries, ct, timeout).ConfigureAwait(false);
         var body = new JsonObject
         {
             ["model"] = model,
             ["input"] = new JsonArray(inputs.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
             ["encoding_format"] = "float",
         };
-        using var resp = await Send(Request(HttpMethod.Post, "v1/embeddings", body), HttpCompletionOption.ResponseContentRead, ct, timeout).ConfigureAwait(false);
+        using var resp = await Send(Request(HttpMethod.Post, Path("embeddings"), body), HttpCompletionOption.ResponseContentRead, ct, timeout).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode) throw await Error(resp, ct).ConfigureAwait(false);
         var n = Parse(await ReadAll(resp, ct).ConfigureAwait(false));
         if (n?["data"] is not JsonArray data || data.Count != inputs.Count)
@@ -370,6 +475,30 @@ internal sealed class OpenAiClient
         if (vectors.Any(v => v is null || v.Length == 0)) throw new ProviderException(ProviderErrorKind.Protocol, "بردار خالی از سرویس embedding.");
         var tokens = n["usage"] is JsonObject u ? Int(u["prompt_tokens"]) : 0;
         return (vectors, tokens);
+    }
+
+    private async Task<(float[][] Vectors, int Tokens)> EmbedAtGoogle(string model, IReadOnlyList<string> inputs, IReadOnlyList<bool>? queries,
+        CancellationToken ct, TimeSpan? timeout)
+    {
+        var vectors = new List<float[]>(inputs.Count);
+        var tokens = 0;
+        for (var from = 0; from < inputs.Count; from += GoogleApi.EmbedBatch)
+        {
+            var count = Math.Min(GoogleApi.EmbedBatch, inputs.Count - from);
+            // Google's own endpoint lies beside the compatible one and takes the key in a header of its own
+            var req = Request(HttpMethod.Post, $"../models/{Uri.EscapeDataString(GoogleApi.Name(model))}:batchEmbedContents", GoogleApi.EmbedBody(model, inputs, queries, from, count));
+            req.Headers.Authorization = null;
+            if (_apiKey is not null) req.Headers.TryAddWithoutValidation("x-goog-api-key", _apiKey);
+            using var resp = await Send(req, HttpCompletionOption.ResponseContentRead, ct, timeout).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) throw await Error(resp, ct, model).ConfigureAwait(false);
+            var answer = Parse(await ReadAll(resp, ct).ConfigureAwait(false));
+            var part = GoogleApi.Vectors(answer);
+            if (part.Count != count) throw new ProviderException(ProviderErrorKind.Protocol, "تعداد بردارهای پاسخ با ورودی برابر نیست.");
+            if (part.Any(v => v.Length != GoogleApi.Dimensions)) throw new ProviderException(ProviderErrorKind.Protocol, $"Google بردارهایی با اندازهٔ دیگر برگرداند (باید {GoogleApi.Dimensions} بعدی باشند).");
+            vectors.AddRange(part);
+            if (answer?["usageMetadata"] is JsonObject u) tokens += Int(u["promptTokenCount"]);
+        }
+        return ([.. vectors], tokens);
     }
 
     /// <param name="timeout">Longest wait for each response (null: none); expiry is a provider fault.</param>
@@ -419,13 +548,13 @@ internal sealed class OpenAiClient
 
     public async Task<List<string>> Models(CancellationToken ct)
     {
-        using var resp = await Send(Request(HttpMethod.Get, "v1/models"), HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        using var resp = await Send(Request(HttpMethod.Get, Path("models")), HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode) throw await Error(resp, ct).ConfigureAwait(false);
         var n = Parse(await ReadAll(resp, ct).ConfigureAwait(false));
         var ids = new List<string>();
         if (n?["data"] is JsonArray data)
             foreach (var m in data.OfType<JsonObject>())
-                if (m["id"]?.ToString() is { Length: > 0 } id) ids.Add(id);
+                if (m["id"]?.ToString() is { Length: > 0 } id) ids.Add(Flavor == ProviderFlavor.Google ? GoogleApi.Name(id) : id);
         return ids;
     }
 

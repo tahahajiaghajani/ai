@@ -5,25 +5,29 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
 import { api } from "@/app/api";
 import { useAuth } from "@/app/auth";
+import { isWeb } from "@/app/edition";
 import { PageHeader } from "@/components/PageHeader";
 import { faNum } from "@/lib/persian";
 import { TIER_LABELS } from "@/modules/ai/labels";
 import { ErrorAlert, HARDWARE_TIERS, HEALTH, JsonView, Ltr, SettingsForm, TimeInput, When, bytes, run, timeRule, useRefresh } from "../shared";
+import { guidePath } from "../guide";
 import { useMayRestore } from "../QuickStart";
 import { DownloadButton, ExportButton, LastRestore, PACKAGE_KINDS, RestoreFromFile } from "./PackageRestore";
 
 export default function OperationsPage() {
   const { can, canAny } = useAuth();
   const [params, setParams] = useSearchParams();
+  const web = isWeb();
   const items = [
     ...(can("health") ? [{ key: "health", label: "سلامت سامانه", children: <Health /> }] : []),
     // settings section «monitoring» (server: MonitoringSettings, Perm.ManageSystem)
     ...(can("manage_system") ? [{ key: "monitoring", label: "پایش و هشدار", children: <Monitoring /> }] : []),
-    ...(canAny(["backups", "health"]) ? [{ key: "backup", label: "پشتیبان‌گیری", children: <Backups /> }] : []),
+    ...(canAny(["backups", "health"]) ? [{ key: "backup", label: "پشتیبان‌گیری", children: web ? <WebBackups /> : <Backups /> }] : []),
     // the master key's escrow (server: KeyEscrowService): its status for manage_system and health, taking and testing for system administrators
-    ...(canAny(["manage_system", "health"]) ? [{ key: "key", label: "کلید اصلی", children: <MasterKey /> }] : []),
+    // (the web edition's key is a variable of its host, and it has no machine of its own)
+    ...(!web && canAny(["manage_system", "health"]) ? [{ key: "key", label: "کلید اصلی", children: <MasterKey /> }] : []),
     // the hardware tier (server: HardwareTierService): shown for manage_system and health, changed by manage_system
-    ...(canAny(["manage_system", "health"]) ? [{ key: "hardware", label: "سخت‌افزار", children: <Hardware /> }] : []),
+    ...(!web && canAny(["manage_system", "health"]) ? [{ key: "hardware", label: "سخت‌افزار", children: <Hardware /> }] : []),
     ...(canAny(["retention", "health"]) ? [{ key: "retention", label: "نگهداشت داده", children: <Retention /> }] : []),
     // the settings sections «storage», «general», «forms», «documents», «reports» and «database» (server: Perm.ManageSystem)
     ...(can("manage_system") ? [
@@ -65,7 +69,7 @@ function Health() {
         <>
           <Space wrap style={{ marginBottom: 12 }}>
             <Tag color={HEALTH[d.status]?.color} style={{ fontSize: 14, padding: "2px 10px" }}>وضعیت کلی: {HEALTH[d.status]?.label}</Tag>
-            <span className="muted">نسخهٔ <Ltr>{d.version}</Ltr> · {d.machine} · روشن از {faNum(Math.round(d.uptimeSeconds / 3600))} ساعت پیش</span>
+            <span className="muted">نسخهٔ <Ltr>{d.version}</Ltr>{!isWeb() && <> · {d.machine} · روشن از {faNum(Math.round(d.uptimeSeconds / 3600))} ساعت پیش</>}</span>
             <Button size="small" icon={<ReloadOutlined />} onClick={() => q.refetch()} loading={q.isFetching}>بررسی دوباره</Button>
           </Space>
           <Row gutter={[12, 12]}>
@@ -74,6 +78,7 @@ function Health() {
                 <Card size="small" title={<Space>{c.name}<Tag color={HEALTH[c.status]?.color}>{HEALTH[c.status]?.label}</Tag></Space>}
                   styles={{ header: { borderInlineStart: `4px solid ${c.status === "ok" ? token.colorSuccess : c.status === "warning" ? token.colorWarning : token.colorError}` } }}>
                   <Typography.Paragraph style={{ marginBottom: 4 }}>{c.message}</Typography.Paragraph>
+                  {c.key === "timer" && c.status !== "ok" && <Link to={guidePath("timer")}>راهنمای راه‌اندازی زمان‌بند</Link>}
                   {c.key === "db" && c.data && <span className="muted">PostgreSQL <Ltr>{c.data.version}</Ltr> · {faNum(c.data.connections)} اتصال</span>}
                   {c.key === "queue" && c.data && (
                     <div>{(c.data.lanes as any[]).filter((l) => l.due > 0 || l.failed > 0).map((l) => <Tag key={l.lane}>{l.lane}: {faNum(l.due)} در صف، {faNum(l.failed)} ناموفق</Tag>)}</div>
@@ -96,7 +101,7 @@ function Alerts() {
   if (!items.length) return null;
   return (
     <Card size="small" title="هشدارها" style={{ marginBottom: 12 }}>
-      <Table size="small" rowKey="key" dataSource={items} pagination={{ pageSize: 10, hideOnSinglePage: true }}
+      <Table size="small" rowKey="key" dataSource={items} pagination={{ pageSize: 10, hideOnSinglePage: true }} scroll={{ x: 720 }}
         columns={[
           {
             title: "وضعیت",
@@ -125,9 +130,14 @@ function Monitoring() {
             <NumberItem name="queueStuckMinutes" label="انتظار کار در صف تا هشدار (دقیقه)" min={5} max={1440} />
             <NumberItem name="memoryPressureMinutes" label="کمبود حافظه تا هشدار (دقیقه)" min={1} max={1440} />
             <NumberItem name="aiDownMinutes" label="از کار افتادن هوش مصنوعی تا هشدار (دقیقه)" min={1} max={1440} />
-            <NumberItem name="certificateWarnDays" label="هشدار پیش از انقضای گواهی (روز)" min={7} max={365} />
-            <NumberItem name="diskWarnPercent" label="کمترین فضای آزاد دیسک (درصد)" min={2} max={50} />
-            <NumberItem name="diskWarnGb" label="کمترین فضای آزاد دیسک (گیگابایت)" min={2} max={10_000} />
+            {/* the certificate and the disks of a server of one's own */}
+            {!isWeb() && (
+              <>
+                <NumberItem name="certificateWarnDays" label="هشدار پیش از انقضای گواهی (روز)" min={7} max={365} />
+                <NumberItem name="diskWarnPercent" label="کمترین فضای آزاد دیسک (درصد)" min={2} max={50} />
+                <NumberItem name="diskWarnGb" label="کمترین فضای آزاد دیسک (گیگابایت)" min={2} max={10_000} />
+              </>
+            )}
           </Space>
         </SettingsForm>
       </Col>
@@ -142,6 +152,21 @@ function Monitoring() {
         </Card>
       </Col>
     </Row>
+  );
+}
+
+/** The web edition's backup is its database's, taken where the database is: this says so, and where the steps are. */
+function WebBackups() {
+  return (
+    <Card size="small" title="پشتیبان نسخهٔ وب" style={{ maxWidth: 760 }}>
+      <Typography.Paragraph>
+        همهٔ داده‌ها، فایل‌های پیوست هم، در پایگاه دادهٔ Supabase است؛ پشتیبان هم از همان‌جا گرفته می‌شود. پلن رایگان Supabase پشتیبان خودکار ندارد: هفته‌ای یک بار با <Ltr>pg_dump</Ltr> یک نسخه بگیرید.
+      </Typography.Paragraph>
+      <Typography.Paragraph>
+        رمزهای ذخیره‌شده (کلید هوش مصنوعی، رمز ایمیل و …) فقط با همان مقدار <Ltr>APP_SECRET</Ltr> در Vercel باز می‌شوند؛ نسخه‌ای از آن را جدا از پشتیبان نگه دارید.
+      </Typography.Paragraph>
+      <Link to={guidePath("backup")}>راهنمای گرفتن و بازگرداندن پشتیبان</Link>
+    </Card>
   );
 }
 
@@ -613,10 +638,15 @@ function Retention() {
             <Form.Item name="jobsFailedDays" label="کارهای ناموفق صف"><InputNumber min={0} max={3650} /></Form.Item>
             <Form.Item name="notificationsDays" label="اعلان‌ها"><InputNumber min={0} max={3650} /></Form.Item>
             <Form.Item name="aiUsageDays" label="سابقهٔ مصرف هوش مصنوعی"><InputNumber min={0} max={3650} /></Form.Item>
-            <Form.Item name="auditYears" label="رویدادنگار (سال؛ ۰ = همیشه، پیشنهاد برای بانک‌ها)"
-              extra="رویدادهای قدیمی‌تر پیش از حذف در پوشهٔ پشتیبان بایگانی و نقطهٔ بازرسی زنجیره ثبت می‌شود.">
-              <InputNumber min={0} max={50} />
-            </Form.Item>
+            {/* the web edition has no folder to archive old events in, so it keeps them all */}
+            {isWeb() ? (
+              <Form.Item label="رویدادنگار"><Typography.Text type="secondary">همیشه نگه داشته می‌شود.</Typography.Text></Form.Item>
+            ) : (
+              <Form.Item name="auditYears" label="رویدادنگار (سال؛ ۰ = همیشه، پیشنهاد برای بانک‌ها)"
+                extra="رویدادهای قدیمی‌تر پیش از حذف در پوشهٔ پشتیبان بایگانی و نقطهٔ بازرسی زنجیره ثبت می‌شود.">
+                <InputNumber min={0} max={50} />
+              </Form.Item>
+            )}
           </SettingsForm>
         )}
       </Col>
@@ -643,13 +673,14 @@ function Retention() {
 function Storage() {
   const refresh = useRefresh();
   return (
-    <SettingsForm section="storage" title="بارگذاری فایل" onSaved={() => refresh("admin-antivirus")}
+    <SettingsForm section="storage" title="بارگذاری فایل" onSaved={() => (isWeb() ? undefined : refresh("admin-antivirus"))}
       transformIn={(v) => ({ ...v, blockedExtensions: v.blockedExtensions ?? [] })}>
       <Form.Item name="maxUploadMb" label="بیشترین حجم هر فایل (مگابایت)"><InputNumber min={1} max={10240} /></Form.Item>
       <Form.Item name="blockedExtensions" label="پسوندهای ممنوع">
         <Select mode="tags" tokenSeparators={[",", " ", "،"]} className="ltr" />
       </Form.Item>
-      <Antivirus />
+      {/* no antivirus runs in the web edition's container */}
+      {!isWeb() && <Antivirus />}
     </SettingsForm>
   );
 }

@@ -357,12 +357,12 @@ internal static class DocumentEndpoints
             if (kind == "pdf")
             {
                 h.ContentSecurityPolicy = "frame-ancestors 'self'";
-                return Results.File(blobs.Open(blob), "application/pdf", enableRangeProcessing: true);
+                return Results.File(blobs.Open(await blobs.Here(blob, ct)), "application/pdf", enableRangeProcessing: true);
             }
             if (kind == "image")
             {
                 h.ContentSecurityPolicy = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox";
-                return Results.File(blobs.Open(blob), BlobStore.Mime(ext), enableRangeProcessing: true);
+                return Results.File(blobs.Open(await blobs.Here(blob, ct)), BlobStore.Mime(ext), enableRangeProcessing: true);
             }
             h.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'self'; sandbox";
             var text = TextExtractor.Decode(await blobs.ReadAll(blob.Id, ct));
@@ -378,7 +378,7 @@ internal static class DocumentEndpoints
             await audit.Write(who, "documents.downloaded", "document", id.ToString(), new { d.Name, version = v.Label, blob = blob.Id }, lib.WorkspaceId, ct: ct);
             http.Response.Headers.CacheControl = "private, no-store";
             // the type of the file's extension (files given through /api/files keep the type their uploader claimed)
-            return Results.File(blobs.Open(blob), BlobStore.Mime(Path.GetExtension(v.FileName ?? blob.FileName).ToLowerInvariant()), d.Name, enableRangeProcessing: true);
+            return Results.File(blobs.Open(await blobs.Here(blob, ct)), BlobStore.Mime(Path.GetExtension(v.FileName ?? blob.FileName).ToLowerInvariant()), d.Name, enableRangeProcessing: true);
         });
 
         // extracted text by chunk (headings and pages) for formats the browser cannot show, and for readers without

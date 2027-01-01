@@ -27,7 +27,7 @@ public sealed class DemoModeModule : IModule
         // in no token scope on purpose (ApiScopes.Always): the list is anyone's, and the sign-in and the switch refuse a token
         var g = api.MapGroup("/auth/demo").WithTags("auth");
         g.MapGet("/", DemoMode.List).AllowAnonymous();
-        g.MapPost("/signin", DemoMode.SignIn).AllowAnonymous().RequireRateLimiting("login");
+        g.MapPost("/signin", DemoMode.SignIn).AllowAnonymous().RequireRateLimiting("login").WithMetadata(AuthModule.FromStrangers);
         g.MapPost("/switch", DemoMode.Switch).RequireAuthorization().RequireRateLimiting("login");
     }
 }

@@ -1,3 +1,4 @@
+using Raval.App;
 using Raval.Core.Persian;
 using Raval.Core.Resources;
 
@@ -30,14 +31,26 @@ public static class JobLimits
 
     public static TimeSpan LaneDefault(string lane) => LaneDefaults.TryGetValue(lane, out var t) ? t : OtherLanes;
 
-    /// <summary>The limit of a run and where it comes from: "kind" or "lane" (the settings), "handler", "default".</summary>
-    public static (TimeSpan Limit, string Source) For(string kind, string lane, TimeSpan? handler, QueueSettings q)
+    /// <summary>The limit of a run and where it comes from: "kind" or "lane" (the settings), "handler", "default", or
+    /// "edition" where <paramref name="longest"/> is what decides.</summary>
+    /// <param name="longest">the longest run there is whatever the others say: the web edition's, whose work runs inside
+    /// requests (<see cref="Longest"/>); null on a server of one's own</param>
+    public static (TimeSpan Limit, string Source) For(string kind, string lane, TimeSpan? handler, QueueSettings q, TimeSpan? longest = null)
+    {
+        var own = Own(kind, lane, handler, q);
+        return longest is { } most && own.Limit > most ? (most, "edition") : own;
+    }
+
+    private static (TimeSpan Limit, string Source) Own(string kind, string lane, TimeSpan? handler, QueueSettings q)
     {
         if (q.TimeLimitMinutes.TryGetValue(kind, out var k) && k > 0) return (TimeSpan.FromMinutes(k), "kind");
         if (handler is { } h && h > TimeSpan.Zero) return (h, "handler");
         if (q.TimeLimitMinutes.TryGetValue(lane, out var l) && l > 0) return (TimeSpan.FromMinutes(l), "lane");
         return (LaneDefault(lane), "default");
     }
+
+    /// <summary>The longest run of a job on this server (null: no more than its own limits say).</summary>
+    public static TimeSpan? Longest(RavalOptions options) => options.Web.Enabled ? Raval.App.Web.WebEdition.RunLimit : null;
 
     /// <summary>How long after its cancellation a run is waited for before it is given up: a tenth of the limit,
     /// between 2 seconds and a minute.</summary>

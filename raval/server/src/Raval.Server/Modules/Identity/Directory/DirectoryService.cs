@@ -106,7 +106,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
                 {
                     foreach (var off in await c.QueryAsync<Guid>(tx.Cmd("""
                         update iam.users set status = 'disabled', status_reason = @r, status_changed_at = now()
-                        where source = 'ldap' and username = @username and status = 'active' returning id
+                        where source = 'ldap' and username = @username::citext and status = 'active' returning id
                         """, new { username, r = DisabledBySync }, ct)))
                     {
                         // its sessions end with it (iam.users_end_sessions); cached validations are not served again
@@ -116,7 +116,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
                 }, ct);
                 return null;
             }
-            var existing = await db.Scalar<bool>("select exists(select 1 from iam.users where username = @username and source = 'ldap' and deleted_at is null)", new { username }, ct);
+            var existing = await db.Scalar<bool>("select exists(select 1 from iam.users where username = @username::citext and source = 'ldap' and deleted_at is null)", new { username }, ct);
             if (!existing && !s.CreateUsersOnLogin) return null;
             var result = await Upsert(entry, s, ct);
             if (result.Problem is not null) log.LogWarning("directory sign-in of {User} refused: {Problem}", username, result.Problem);
@@ -154,7 +154,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
             }
         }
         // only directory accounts: a local account with the same name is never taken over by a Windows identity
-        var id = await db.Scalar<Guid?>("select id from iam.users where username = @user and source = 'ldap' and deleted_at is null and status = 'active'", new { user }, ct);
+        var id = await db.Scalar<Guid?>("select id from iam.users where username = @user::citext and source = 'ldap' and deleted_at is null and status = 'active'", new { user }, ct);
         // without a service account the directory cannot be searched: the known account, as before
         if (string.IsNullOrWhiteSpace(s.BindDn)) return id;
         try
@@ -305,7 +305,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
             var cur = (await c.QueryAsync<ExistingRow>(tx.Cmd("""
                 select id, username::text as username, source, external_id, display_name, email::text as email, mobile, title, employee_no, national_code,
                        org_unit_id, manager_id, directory_dn, status, status_reason, attributes
-                from iam.users where deleted_at is null and ((source = 'ldap' and external_id = @ext) or username = @u)
+                from iam.users where deleted_at is null and ((source = 'ldap' and external_id = @ext) or username = @u::citext)
                 order by (external_id = @ext) desc nulls last limit 1
                 """, new { ext = m.ExternalId, u = m.Username }, ct))).FirstOrDefault();
             if (cur is not null && cur.Source != "ldap")

@@ -44,6 +44,22 @@ public sealed class DemoHrTests(DemoFixture demo, ITestOutputHelper output) : IC
     }
 
     [DbFact]
+    public async Task ADatabaseWithAPersonOfTheDemosNameInOtherLettersIsRefused()
+    {
+        var app = new TestApp();
+        await app.InitializeAsync();
+        try
+        {
+            var name = DemoDirectory.People[1].Username.ToUpperInvariant();
+            await app.CreateUser(name);
+            var e = await Assert.ThrowsAsync<InvalidOperationException>(() => DemoSeeder.Run(app.Services, new DemoSeedOptions(), CancellationToken.None));
+            Assert.Contains(name, e.Message);
+            Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from iam.users where demo"));
+        }
+        finally { await app.DisposeAsync(); }
+    }
+
+    [DbFact]
     public async Task EveryDemoAccountSignsInWithTheDemoPasswordAndIsMarked()
     {
         var rows = (await Db.Query<(string Username, string Status, bool Demo, bool MustChange, string? Email, string? Mobile, string? Title, Guid? Unit, bool Admin)>("""

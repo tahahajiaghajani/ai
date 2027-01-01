@@ -1,7 +1,7 @@
 import { lazy, Suspense, type ComponentType, type LazyExoticComponent } from "react";
 import { Spin } from "antd";
 import {
-  ApartmentOutlined, ApiOutlined, AuditOutlined, BellOutlined, CalendarOutlined, CloudServerOutlined, DashboardOutlined, LockOutlined,
+  ApartmentOutlined, ApiOutlined, AuditOutlined, BellOutlined, CalendarOutlined, CloudServerOutlined, CloudUploadOutlined, DashboardOutlined, LockOutlined,
   QuestionCircleOutlined, SafetyCertificateOutlined, StarOutlined, TeamOutlined, ThunderboltOutlined, UnorderedListOutlined, UserOutlined, UserSwitchOutlined,
 } from "@ant-design/icons";
 import type { RavalModule } from "@/app/modules";
@@ -24,6 +24,7 @@ const pages = {
   resources: lazy(() => import("./pages/Resources")),
   audit: lazy(() => import("./pages/Audit")),
   help: lazy(() => import("./pages/Help")),
+  guide: lazy(() => import("./pages/SetupGuide")),
   mine: lazy(() => import("./pages/MyAccess")),
   request: lazy(() => import("./pages/RequestAccess")),
 };
@@ -72,6 +73,7 @@ export default {
     { key: "admin-resources", label: "پایش منابع", path: "/admin/resources", group: "admin", icon: <ThunderboltOutlined />, order: 32, anyPermission: P.resources },
     { key: "admin-audit", label: "رویدادنگار", path: "/admin/audit", group: "admin", icon: <AuditOutlined />, order: 40, anyPermission: P.audit },
     { key: "admin-help", label: "راهنما", path: "/admin/help", group: "admin", icon: <QuestionCircleOutlined />, order: 90, anyPermission: ADMIN_CODES },
+    { key: "admin-setup-guide", label: "راهنمای نسخهٔ وب", path: "/admin/setup-guide", group: "admin", icon: <CloudUploadOutlined />, order: 91, anyPermission: ADMIN_CODES, edition: "web" },
     { key: "my-access", label: "دسترسی و جانشینی", path: "/my-access", group: "work", icon: <UserSwitchOutlined />, order: 80 },
   ],
   routes: [
@@ -90,6 +92,7 @@ export default {
     { path: "admin/resources", element: page(pages.resources, P.resources) },
     { path: "admin/audit", element: page(pages.audit, P.audit) },
     { path: "admin/help", element: page(pages.help) },
+    { path: "admin/setup-guide", element: page(pages.guide, ADMIN_CODES) },
     { path: "my-access", element: page(pages.mine) },
     { path: "access/request", element: page(pages.request) },
   ],

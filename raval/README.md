@@ -11,6 +11,7 @@
 
 - 🏗️ معماری و دلیل انتخاب فناوری‌ها: [`docs/ARCHITECTURE_FA.md`](docs/ARCHITECTURE_FA.md)
 - 💿 نصب روی سرور یا لپ‌تاپ: [`docs/INSTALL_FA.md`](docs/INSTALL_FA.md)
+- ☁️ راه‌اندازی نسخهٔ وب (Vercel، Supabase، Google AI Studio): [`docs/SETUP_WEB_FA.md`](docs/SETUP_WEB_FA.md)
 - 🔍 تحلیل رقبا و ماتریس قابلیت‌ها: [`docs/research/COMPETITORS_FA.md`](docs/research/COMPETITORS_FA.md)
 - 🧩 مشخصات فنی ماژول‌ها (انگلیسی): [`docs/spec/`](docs/spec)
 

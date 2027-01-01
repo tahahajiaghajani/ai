@@ -1,5 +1,7 @@
 import { useEffect } from "react";
 import { HubConnection, HubConnectionBuilder, LogLevel } from "@microsoft/signalr";
+import { isWeb } from "./edition";
+import { listenToNews } from "./news";
 
 type Handler = (data: any) => void;
 
@@ -15,6 +17,8 @@ function ended(c: HubConnection) {
 }
 
 function ensure() {
+  // the web edition has no hub: its pages ask for the news (news.ts)
+  if (isWeb()) return listenToNews(handlers);
   if (connection || Date.now() < retryAt) return;
   const c = new HubConnectionBuilder().withUrl("/hubs/live").withAutomaticReconnect([0, 2000, 5000, 10000, 30000]).configureLogging(LogLevel.Warning).build();
   connection = c;
@@ -28,13 +32,14 @@ function ensure() {
   });
 }
 
-/** Subscribe to a server push ("notifications.changed", "task.assigned", "job.progress", ...). */
+/** Subscribe to a server push ("notifications.changed", "task.assigned", "job.progress", ...). In the web edition a handler
+ *  that takes no argument is called once for all the pushes that come together (news.ts). */
 export function useLiveEvent(type: string, handler: Handler) {
   useEffect(() => {
-    ensure();
     let set = handlers.get(type);
     if (!set) handlers.set(type, (set = new Set()));
     set.add(handler);
+    ensure();
     return () => {
       set!.delete(handler);
     };

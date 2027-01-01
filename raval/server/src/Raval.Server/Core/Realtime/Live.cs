@@ -48,7 +48,9 @@ public sealed class KartableChange
     public HashSet<Guid> Tasks { get; } = [];
 }
 
-public sealed class LiveEvents(IHubContext<LiveHub> hub)
+/// <param name="feed">Where the news goes instead of the hub: rows the browsers ask for (the web edition, which holds no
+/// connection open: <see cref="Raval.App.Web.LiveFeed"/>); null on a server of one's own.</param>
+public sealed class LiveEvents(IHubContext<LiveHub> hub, Raval.App.Web.LiveFeed? feed = null)
 {
     /// <summary>A person hears of kartable changes at most once per window (the first change at once).</summary>
     public static readonly TimeSpan KartableWindow = TimeSpan.FromSeconds(1.5);
@@ -75,6 +77,11 @@ public sealed class LiveEvents(IHubContext<LiveHub> hub)
     /// </summary>
     public Task KartableChanged(IReadOnlyDictionary<Guid, KartableChange> changes)
     {
+        // browsers ask for rows every so often, so nothing is gathered over time: a push left for later might be lost with
+        // the paused process
+        if (feed is not null)
+            return feed.Add([.. changes.Select(x => (x.Key, x.Value.Instances.Count + x.Value.Tasks.Count > MaxIdsPerPush
+                ? Data([], [], all: true) : Data(x.Value.Instances, x.Value.Tasks, all: false)))], "kartable.changed");
         var now = DateTime.UtcNow;
         var atOnce = new List<(Guid User, object Data)>();
         foreach (var (u, change) in changes)
@@ -131,12 +138,12 @@ public sealed class LiveEvents(IHubContext<LiveHub> hub)
     }
 
     public Task ToUser(Guid userId, string type, object? data = null) =>
-        hub.Clients.Group("u:" + userId).SendAsync("event", new { type, data });
+        feed is not null ? feed.Add([userId], type, data) : hub.Clients.Group("u:" + userId).SendAsync("event", new { type, data });
 
     public Task ToUsers(IEnumerable<Guid> userIds, string type, object? data = null) =>
-        hub.Clients.Groups(userIds.Distinct().Select(u => "u:" + u).ToList()).SendAsync("event", new { type, data });
+        feed is not null ? feed.Add([.. userIds], type, data) : hub.Clients.Groups(userIds.Distinct().Select(u => "u:" + u).ToList()).SendAsync("event", new { type, data });
 
-    public Task ToAll(string type, object? data = null) => hub.Clients.All.SendAsync("event", new { type, data });
+    public Task ToAll(string type, object? data = null) => feed is not null ? feed.Add(null, type, data) : hub.Clients.All.SendAsync("event", new { type, data });
 }
 
 public sealed record NotificationInput(Guid UserId, string Kind, string Title, string? Body = null, string? Link = null, object? Data = null,

@@ -48,10 +48,12 @@ public interface IBlobReadAudit
 /// names), then moved into place. The stored type comes from the file's extension (<see cref="Mime"/>), never from the
 /// uploader, so a file cannot pose as a page or a script of this site.
 /// </summary>
-public sealed class BlobStore(Db db, RavalOptions options, SettingsService settings, ILogger<BlobStore> log)
+/// <param name="content">Keeps the files' content in the database as well (the web edition, whose disk does not last:
+/// <see cref="BlobContent"/>); null on a server of one's own.</param>
+public sealed class BlobStore(Db db, RavalOptions options, SettingsService settings, ILogger<BlobStore> log, BlobContent? content = null)
 {
     /// <param name="contentType">What the sender claimed; not trusted (the stored type follows the extension).</param>
-    public async Task<BlobInfo> Save(Stream content, string fileName, string? contentType, Guid? userId, CancellationToken ct = default)
+    public async Task<BlobInfo> Save(Stream stream, string fileName, string? contentType, Guid? userId, CancellationToken ct = default)
     {
         var s = await settings.Get<StorageSettings>(ct);
         fileName = SafeName(fileName);
@@ -69,7 +71,7 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
             {
                 var buffer = new byte[81920];
                 int n;
-                while ((n = await content.ReadAsync(buffer, ct)) > 0)
+                while ((n = await stream.ReadAsync(buffer, ct)) > 0)
                 {
                     size += n;
                     if (size > max) throw ApiException.BadRequest($"حجم فایل بیش از {s.MaxUploadMb} مگابایت است.", "too_large");
@@ -101,6 +103,7 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
                     insert into core.blobs (id, sha256, size, content_type, file_name, storage_path, scan_status, created_by)
                     values (@Id, @Sha256, @Size, @ContentType, @FileName, @StoragePath, @ScanStatus, @CreatedBy)
                     """, info, ct));
+                if (content is not null) await content.Keep(tx, sha, final, ct);
             }, ct);
             return info;
         }
@@ -168,6 +171,7 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
                     await LockContent(tx, sha, ct);
                     var b = await c.QueryFirstOrDefaultAsync<BlobInfo>(tx.Cmd("delete from core.blobs where id = @id returning *", new { id }, ct));
                     if (b is null || await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from core.blobs where sha256 = @sha)", new { sha }, ct))) return;
+                    if (content is not null) await content.Drop(tx, sha, ct);
                     // a row that names no file of the store (BlobStore.PathOf) goes without touching any file
                     file = FileOf(b);
                     if (file is null || !File.Exists(file)) return;
@@ -253,6 +257,15 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
     public static string? StorePath(string sha256) =>
         sha256.Length == 64 && sha256.All(ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f') ? $"{sha256[..2]}/{sha256[2..4]}/{sha256}" : null;
 
+    /// <summary>Makes sure a blob's file is on this server's disk before <see cref="Open"/> or <see cref="PathOf"/> reads it:
+    /// fetched from the database where the disk is only a cache (<see cref="BlobContent"/>), nothing to do elsewhere.
+    /// Returns the blob, so it stands where the blob does.</summary>
+    public async Task<BlobInfo> Here(BlobInfo b, CancellationToken ct = default)
+    {
+        if (content is not null && FileOf(b) is { } file) await content.Fetch(b.Sha256, file, ct);
+        return b;
+    }
+
     public Stream Open(BlobInfo b)
     {
         var path = PathOf(b);
@@ -262,7 +275,7 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
 
     public async Task<byte[]> ReadAll(Guid id, CancellationToken ct = default)
     {
-        var b = await Get(id, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
+        var b = await Here(await Get(id, ct) ?? throw ApiException.NotFound("فایل پیدا نشد."), ct);
         var path = PathOf(b);
         try { return await File.ReadAllBytesAsync(path, ct); }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { throw Missing(b); }

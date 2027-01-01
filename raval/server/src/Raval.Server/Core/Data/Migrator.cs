@@ -55,13 +55,19 @@ public static class Migrator
         return done.Count == 0 ? null : [.. Embedded().Select(m => m.Name).Where(n => !done.Contains(n))];
     }
 
-    public static async Task<List<string>> MigrateAsync(NpgsqlDataSource ds, Action<string>? log = null, CancellationToken ct = default)
+    /// <param name="wait">The longest wait for a lock (another process's migration, a table in use): past it the migration
+    /// fails (55P03) and is tried again later. Null: as long as it takes. The web edition sets it: a process paused in the
+    /// middle of a migration holds the lock until it runs again or its session is ended, which an open transaction left
+    /// alone for a minute does.</param>
+    public static async Task<List<string>> MigrateAsync(NpgsqlDataSource ds, Action<string>? log = null, CancellationToken ct = default, TimeSpan? wait = null)
     {
         var applied = new List<string>();
         await using var c = await ds.OpenConnectionAsync(ct);
         // a migration (an index on a large table) and the wait for another server's migration take as long as they take:
         // not the limits a server's connections start with (the session is reset when the connection returns to the pool)
-        await c.ExecuteAsync("set statement_timeout = 0; set lock_timeout = 0");
+        await c.ExecuteAsync(wait is { } w
+            ? $"set statement_timeout = 0; set lock_timeout = {DbLimits.Milliseconds(w)}; set idle_in_transaction_session_timeout = 60000"
+            : "set statement_timeout = 0; set lock_timeout = 0");
         await c.ExecuteAsync("select pg_advisory_lock(@k)", new { k = LockKey });
         try
         {
@@ -91,6 +97,8 @@ public static class Migrator
         finally
         {
             await c.ExecuteAsync("select pg_advisory_unlock(@k)", new { k = LockKey });
+            // behind a pooler the session outlives this connection: whoever gets it next must not find these settings
+            if (wait is not null) await c.ExecuteAsync("reset statement_timeout; reset lock_timeout; reset idle_in_transaction_session_timeout");
         }
         // types created by migrations (vector, citext) must be known to pooled connections
         await c.ReloadTypesAsync(ct);

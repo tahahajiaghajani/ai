@@ -7,6 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { api, type Paged } from "@/app/api";
 import { useAuth } from "@/app/auth";
+import { isWeb } from "@/app/edition";
 import { DEMO_QUERY_KEY } from "@/app/demo/demo";
 import { PageHeader } from "@/components/PageHeader";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
@@ -22,7 +23,8 @@ export default function SecurityPage() {
   const items = [
     ...(can("manage_security") ? [
       { key: "policy", label: "سیاست امنیتی", children: <Policy /> },
-      { key: "directory", label: "Active Directory", children: <Directory /> },
+      // the web edition does not reach the organisation's own network
+      ...(isWeb() ? [] : [{ key: "directory", label: "Active Directory", children: <Directory /> }]),
       { key: "emergency", label: "دسترسی اضطراری", children: <Emergency /> },
     ] : []),
     ...(canAny(["manage_security", "manage_users"]) ? [{ key: "sessions", label: "نشست‌ها", children: <Sessions /> }] : []),
@@ -89,9 +91,12 @@ function Policy() {
           extra="برای کسانی که ورود دومرحله‌ای برایشان الزامی است؛ توکنی که بدون آن ساخته شده هرگز پذیرفته نمی‌شود.">
           <Checkbox>توکن API ساخته‌شده پس از ورود دومرحله‌ای پذیرفته شود</Checkbox>
         </Form.Item>
-        <Form.Item name="allowLocalLogin" valuePropName="checked" extra="با خاموش کردن، فقط حساب‌های دامنه، مدیران سامانه و حساب‌های اضطراری وارد می‌شوند.">
-          <Checkbox>ورود با حساب محلی مجاز است</Checkbox>
-        </Form.Item>
+        {/* the web edition has no accounts but its own, and no demo ones (below) */}
+        {!isWeb() && (
+          <Form.Item name="allowLocalLogin" valuePropName="checked" extra="با خاموش کردن، فقط حساب‌های دامنه، مدیران سامانه و حساب‌های اضطراری وارد می‌شوند.">
+            <Checkbox>ورود با حساب محلی مجاز است</Checkbox>
+          </Form.Item>
+        )}
         <Form.Item name="separationOfDuties" valuePropName="checked" extra="مدیر سامانه ساختار و امنیت را مدیریت می‌کند ولی داده‌های کسب‌وکار را فقط با دسترسی صریح می‌بیند.">
           <Checkbox>تفکیک وظایف مدیران سامانه</Checkbox>
         </Form.Item>
@@ -99,7 +104,8 @@ function Policy() {
           <Checkbox>کنترل دوگانه در فرایندها</Checkbox>
         </Form.Item>
         <Form.Item name="ipAllowList" label="نشانی‌های مجاز (هر سطر یک IP یا CIDR؛ خالی = همه)" rules={[{ validator: readableNetworks }]}
-          extra="در ورود و در هر درخواست نشست‌ها و توکن‌های API بررسی می‌شود؛ خود کارگزار (localhost) همیشه راه دارد.">
+          extra={isWeb() ? "در ورود و در هر درخواست نشست‌ها و توکن‌های API بررسی می‌شود؛ فقط نشانی‌های ثابت اینترنت را بنویسید."
+            : "در ورود و در هر درخواست نشست‌ها و توکن‌های API بررسی می‌شود؛ خود کارگزار (localhost) همیشه راه دارد."}>
           <Input.TextArea rows={3} className="ltr" placeholder={"10.0.0.0/8\n192.168.10.25"} />
         </Form.Item>
         <NetworkRules />
@@ -117,7 +123,7 @@ function Policy() {
         </Space>
       </SettingsForm>
       <SharingPolicy />
-      <DemoPolicy />
+      {!isWeb() && <DemoPolicy />}
     </>
   );
 }

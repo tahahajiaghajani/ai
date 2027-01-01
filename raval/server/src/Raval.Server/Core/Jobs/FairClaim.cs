@@ -40,6 +40,7 @@ internal sealed class FairClaim
         public int MaxAttempts { get; set; }
         public int Priority { get; set; }
         public Guid? OwnerId { get; set; }
+        public string? DedupeKey { get; set; }
         /// <summary>The round of its owner's turns this job was claimed in (1 = the owner's first job of the claim).</summary>
         public long Round { get; set; }
         /// <summary>Its owner's place in the order of turns of this claim.</summary>
@@ -129,7 +130,7 @@ internal sealed class FairClaim
            set status = 'running', locked_by = @worker, locked_until = now() + @lease, attempts = j.attempts + 1,
                started_at = coalesce(j.started_at, now()), run_started_at = now()
           from pick where j.id = pick.id and j.status = 'queued'
-        returning j.id, j.lane, j.kind, j.payload, j.attempts, j.max_attempts, j.priority, j.owner_id, pick.round, pick.turn, j.run_started_at
+        returning j.id, j.lane, j.kind, j.payload, j.attempts, j.max_attempts, j.priority, j.owner_id, j.dedupe_key, pick.round, pick.turn, j.run_started_at
         """;
 
     /// <summary>Claims up to <paramref name="n"/> due jobs of the lane for <paramref name="worker"/> (see the class).</summary>

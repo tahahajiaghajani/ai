@@ -98,10 +98,12 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
         return r;
     }
 
-    /// <summary>Retention of the audit log (only when RetentionSettings.AuditYears &gt; 0): archive, checkpoint, delete.</summary>
+    /// <summary>Retention of the audit log (only when RetentionSettings.AuditYears &gt; 0): archive, checkpoint, delete. Not in
+    /// the web edition, which keeps every event: its disk, where the archive would be, goes with the container.</summary>
     public async Task<JsonObject> Prune(int years, CancellationToken ct)
     {
         if (years <= 0) return new JsonObject { ["skipped"] = "keep forever" };
+        if (options.Web.Enabled) return new JsonObject { ["skipped"] = "not in the web edition" };
         var cutoff = DateTime.UtcNow.AddYears(-years);
         // only the leading run of sealed rows older than the cutoff: the chain loses its start, never a piece of the middle
         var last = await db.Scalar<long?>("""

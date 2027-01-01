@@ -120,7 +120,7 @@ public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions opti
     /// <summary>The disk's check (by the thresholds read, or their defaults) and the queue's beside the database's.</summary>
     private IReadOnlyList<ProbeCheck> Finish(List<ProbeCheck> checks, MonitoringSettings s, ProbeCheck? queue)
     {
-        if (HealthRules.Volume(options.DataDir) is { } v)
+        if (!options.Web.Enabled && HealthRules.Volume(options.DataDir) is { } v)
         {
             var status = HealthRules.Disk(v.Free, v.Total, s);
             checks.Add(new("disk", status, status == HealthRules.Ok ? "فضای دیسک داده‌ها کافی است."

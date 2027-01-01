@@ -107,18 +107,22 @@ public static class AlertRules
             $"حافظهٔ در استفاده {Fa(r.MemoryLoadPercent)}٪ ({Fa(r.AvailableRamMb)} مگابایت آزاد)؛ کارهای پس‌زمینه تا رفع آن کند یا متوقف‌اند.",
             Perm.ManageSystem, TimeSpan.FromMinutes(s.MemoryPressureMinutes));
 
-    /// <summary>AI switched on but serving nothing (or not chat) for a while; switched off on purpose is no alert.</summary>
-    public static AlertSignal Ai(AiStatus st, MonitoringSettings s, string machine)
+    /// <summary>AI switched on but serving nothing (or not chat) for a while; switched off on purpose is no alert, nor is one
+    /// not connected yet in the web edition (no <paramref name="machine"/>), which brings no model along.</summary>
+    public static AlertSignal Ai(AiStatus st, MonitoringSettings s, string? machine)
     {
         var available = st.Capabilities.Where(c => c.Available).Select(c => c.Capability).ToHashSet();
-        var status = !st.Enabled || st.Capabilities.Count == 0 ? HealthRules.Ok
+        var status = !st.Enabled || st.Capabilities.Count == 0 || machine is null && NotConnected(st) ? HealthRules.Ok
             : available.Count == 0 ? HealthRules.Critical
             : !available.Contains(AiCapability.Chat) ? HealthRules.Warning : HealthRules.Ok;
         var down = st.Capabilities.Where(c => !c.Available).Select(c => c.Capability.ToString().ToLowerInvariant() + (c.Message is { Length: > 0 } m ? $" ({m})" : ""));
-        return new($"ai@{machine}", "ai", status, $"هوش مصنوعی روی {machine} در دسترس نیست",
+        return new(machine is null ? "ai" : $"ai@{machine}", "ai", status, machine is null ? "هوش مصنوعی در دسترس نیست" : $"هوش مصنوعی روی {machine} در دسترس نیست",
             status == HealthRules.Ok ? "مدل‌ها پاسخ می‌دهند." : "قابلیت‌های بدون مدل: " + string.Join("، ", down) + "؛ قابلیت‌ها بدون هوش مصنوعی ادامه می‌دهند.",
             Perm.ManageAi, TimeSpan.FromMinutes(s.AiDownMinutes));
     }
+
+    /// <summary>No model is named for anything.</summary>
+    public static bool NotConnected(AiStatus st) => st.Capabilities.All(c => c.State == "off");
 
     /// <summary>The HTTPS certificate this server serves (no alert when HTTPS is off).</summary>
     public static AlertSignal Certificate(DateTime? notAfterUtc, DateTime now, MonitoringSettings s, string machine)
@@ -200,7 +204,7 @@ public sealed class HealthAlertService(
     PrincipalDirectory directory,
     IServiceScopeFactory scopes,
     IServiceProvider services,
-    ILogger<HealthAlertService> log) : BackgroundService
+    ILogger<HealthAlertService> log) : BackgroundService, Raval.App.Web.IWebUpkeep
 {
     public static readonly TimeSpan Every = TimeSpan.FromMinutes(1);
     private readonly string _machine = Environment.MachineName;
@@ -222,6 +226,13 @@ public sealed class HealthAlertService(
         while (await WaitNext(timer, stop));
     }
 
+    // the web edition has no loops: a round every few minutes, after a pass over the queue
+    TimeSpan Raval.App.Web.IWebUpkeep.Every => TimeSpan.FromMinutes(5);
+    async Task Raval.App.Web.IWebUpkeep.Run(CancellationToken ct)
+    {
+        if ((await settings.Get<MonitoringSettings>(ct)).AlertsEnabled) await Evaluate(DateTime.UtcNow, ct);
+    }
+
     private static async Task<bool> WaitNext(PeriodicTimer timer, CancellationToken stop)
     {
         try { return await timer.WaitForNextTickAsync(stop); } catch (OperationCanceledException) { return false; }
@@ -237,16 +248,7 @@ public sealed class HealthAlertService(
     public async Task<List<AlertSignal>> Signals(MonitoringSettings s, DateTime now, CancellationToken ct)
     {
         var list = new List<AlertSignal>();
-        var backupFolder = BackupService.FolderOf(options);
-        // the folders' own volumes (a backups folder may be a mounted disk, a junction or a link under the data folder's)
-        var sameVolume = Volumes.Same(options.DataDir, backupFolder);
-        // one notice for one disk: the backups on the data disk are told with it, to both audiences
-        list.Add(AlertRules.Disk("disk:data", "دیسک داده‌ها", options.DataDir, HealthRules.Volume(options.DataDir),
-            sameVolume ? Perm.ManageSystem | Perm.ManageBackups : Perm.ManageSystem, s, _machine));
-        list.Add(sameVolume
-            ? new($"disk:backup@{_machine}", "disk", HealthRules.Ok, "فضای دیسک پشتیبان رو به پایان است", "پشتیبان‌ها روی دیسک داده‌ها هستند.", Perm.ManageBackups)
-            : AlertRules.Disk("disk:backup", "دیسک پشتیبان", backupFolder, HealthRules.Volume(backupFolder), Perm.ManageBackups, s, _machine));
-
+        if (!options.Web.Enabled) Disks(list, s);
         var queue = await settings.Get<QueueSettings>(ct);
         var due = (await db.Query<(string Lane, double Oldest)>("""
             select lane, extract(epoch from now() - min(run_at))::float8
@@ -269,11 +271,27 @@ public sealed class HealthAlertService(
         foreach (var channel in await DeliveryHealth.Of(db, notifications, services.GetService<Raval.Core.Security.OutboundGuard>(), ct))
             list.Add(AlertRules.Delivery(channel));
 
+        // (the web edition's containers come and go with names of their own: an alert naming one would outlive it)
+        list.Add(AlertRules.Ai(ai.Status(), s, options.Web.Enabled ? null : _machine));
+        // the machine's own: in the web edition it is the host's, which replaces it
+        if (options.Web.Enabled) return list;
         list.Add(AlertRules.Memory(governor.Current, s, _machine));
-        list.Add(AlertRules.Ai(ai.Status(), s, _machine));
         list.Add(AlertRules.Certificate(ServedCertificateExpiry(), now, s, _machine));
         list.Add(AlertRules.Abandoned(worker.Abandoned(), _machine));
         return list;
+    }
+
+    private void Disks(List<AlertSignal> list, MonitoringSettings s)
+    {
+        var backupFolder = BackupService.FolderOf(options);
+        // the folders' own volumes (a backups folder may be a mounted disk, a junction or a link under the data folder's)
+        var sameVolume = Volumes.Same(options.DataDir, backupFolder);
+        // one notice for one disk: the backups on the data disk are told with it, to both audiences
+        list.Add(AlertRules.Disk("disk:data", "دیسک داده‌ها", options.DataDir, HealthRules.Volume(options.DataDir),
+            sameVolume ? Perm.ManageSystem | Perm.ManageBackups : Perm.ManageSystem, s, _machine));
+        list.Add(sameVolume
+            ? new($"disk:backup@{_machine}", "disk", HealthRules.Ok, "فضای دیسک پشتیبان رو به پایان است", "پشتیبان‌ها روی دیسک داده‌ها هستند.", Perm.ManageBackups)
+            : AlertRules.Disk("disk:backup", "دیسک پشتیبان", backupFolder, HealthRules.Volume(backupFolder), Perm.ManageBackups, s, _machine));
     }
 
     /// <summary>When the certificate this server serves expires (null with HTTPS off).</summary>

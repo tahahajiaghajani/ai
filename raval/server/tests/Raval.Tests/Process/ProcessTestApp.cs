@@ -63,6 +63,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
             // the tests' SMTP, SMS and service fakes listen on this machine's loopback, which only raval.json opens
             Outbound = { AllowLocal = ["127.0.0.1", "::1"] },
         };
+        TestDb.ThroughPooler(Options);
         App = ServerHost.Build([], Options, s =>
         {
             s.RemoveAll<IAiGateway>();

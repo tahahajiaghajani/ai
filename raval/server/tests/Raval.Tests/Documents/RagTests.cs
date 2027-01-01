@@ -188,11 +188,26 @@ public class RagTests(TestApp app) : IClassFixture<TestApp>
         app.Ai.Available = false;
         try { Assert.Equal("search", Final(await Sse(admin, "/api/rag/ask", new { question = "سقف تسهیلات ازدواج چقدر است؟", workspaceId = ws }))["mode"].S()); }
         finally { app.Ai.Available = true; }
+        // the model that went away did not read them either
+        app.Ai.Responder = _ => throw new AiUnavailableException("سرویس مدل پاسخ نداد؛ کمی بعد دوباره تلاش کنید.");
+        try { Assert.Equal("search", Final(await Sse(admin, "/api/rag/ask", new { question = "سقف تسهیلات ازدواج چقدر است؟", workspaceId = ws }))["mode"].S()); }
+        finally { app.Ai.Responder = null; }
 
         var used = (await admin.GetJson($"/api/documents/{loan}/activity"))["items"]!.AsArray().Where(i => i!["action"].S() == "documents.ai_used").ToList();
         var row = Assert.Single(used)!;
         Assert.Equal(readerId, row["actorId"].G());
         Assert.Equal((await admin.GetJson($"/api/documents/{loan}"))["versionLabel"].S(), row["version"].S());
+
+        // one that read them and wrote nothing did: the person sees the passages, and the documents who had them read
+        app.Ai.Responder = _ => throw new AiUnavailableException("مدل پاسخی ننوشت.") { Reached = true };
+        try
+        {
+            var shown = Final(await Sse(admin, "/api/rag/ask", new { question = "سقف تسهیلات ازدواج چقدر است؟", workspaceId = ws }));
+            Assert.Equal("search", shown["mode"].S());
+            Assert.Contains("سیصد میلیون", shown["answer"].S());
+        }
+        finally { app.Ai.Responder = null; }
+        Assert.Equal(2, (await admin.GetJson($"/api/documents/{loan}/activity"))["items"]!.AsArray().Count(i => i!["action"].S() == "documents.ai_used"));
     }
 
     private async Task<Guid> UserIdOf(string username)

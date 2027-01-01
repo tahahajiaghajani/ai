@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Raval.Core.Ai;
 using Raval.Core.Resources;
@@ -91,9 +92,9 @@ public class SchedulerTests
     private static readonly Guid[] Users = Enumerable.Range(1, 10).Select(i => new Guid($"00000000-0000-0000-0000-0000000000{i:D2}")).ToArray();
 
     private ChatWork Chat(int user, AiPriority priority = AiPriority.Interactive, long cost = 2048, string target = "t1", TimeSpan? timeout = null,
-        CancellationToken ct = default, List<AiQueueStatus>? statuses = null, params string[] fallback)
+        CancellationToken ct = default, List<AiQueueStatus>? statuses = null, JsonObject? schema = null, params string[] fallback)
     {
-        var w = new ChatWork(new ChatRequest { Messages = [ChatMessage.User("q")] }, AiCapability.Chat, new AiCaller(Users[user], "test", priority), cost,
+        var w = new ChatWork(new ChatRequest { Messages = [ChatMessage.User("q")], JsonSchema = schema }, AiCapability.Chat, new AiCaller(Users[user], "test", priority), cost,
             timeout ?? TimeSpan.FromMinutes(5), visible: false, ct)
         {
             Candidates = [new Candidate(target, 0), .. fallback.Select((f, i) => new Candidate(f, i + 1))],
@@ -978,6 +979,96 @@ public class SchedulerTests
         Assert.Single(_exec.Started);
     }
 
+    private static EmbedWork Search(int user, params string[] targets) =>
+        new(["شرایط وام"], new AiCaller(Users[user], "docs.search", AiPriority.Interactive), 10, TimeSpan.FromMinutes(5), default)
+        {
+            Candidates = [.. targets.Select((t, i) => new Candidate(t, i))], Query = true,
+        };
+
+    [Fact]
+    public async Task ASearchDoesNotWaitOutAProvidersPauseAndADocumentDoes()
+    {
+        Targets(Target("e1", kind: WorkKind.Embed));
+        var document = Embed(1, 1);
+        _s.Enqueue(document);
+        await Wait.Until(() => _exec.IsRunning(document), what: "the document on its way");
+        var behind = Search(2, "e1");
+        _s.Enqueue(behind); // the only place is taken
+        Assert.False(behind.IsFinished);
+        // the document used the minute's quota up: the search waiting behind it hears it, and so does one that comes now
+        _exec.Finish(document, ExecResult.Retry(new AiBusyException(17, "شلوغ"), TimeSpan.FromSeconds(17)));
+        Assert.Equal("شلوغ", (await Assert.ThrowsAsync<AiBusyException>(() => behind.Result)).Message);
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Search(3, "e1")));
+        Assert.Equal(1, _s.Waiting);
+        // what is left of a pause is waited out when it is short
+        _time.Advance(TimeSpan.FromSeconds(15));
+        var patient = Search(4, "e1");
+        _s.Enqueue(patient);
+        Assert.Single(_exec.Started);
+        _time.Advance(TimeSpan.FromSeconds(2));
+        _s.Tick();
+        await Release(patient);
+        await Release(document);
+        await Wait.Until(() => patient.IsFinished && document.IsFinished, what: "both done");
+        Assert.Equal((WorkOutcome.Ok, WorkOutcome.Ok), (patient.Outcome, document.Outcome));
+    }
+
+    [Fact]
+    public async Task ASearchNeverWaitsForAnotherProviderThatRests()
+    {
+        Targets(Target("e1", kind: WorkKind.Embed), Target("e2", group: 1, kind: WorkKind.Embed));
+        ExecResult Rests() => ExecResult.Retry(new AiBusyException(60, "شلوغ"), TimeSpan.FromSeconds(60));
+        var first = Search(1, "e1", "e2");
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first), what: "asked of e1");
+        _exec.Finish(first, Rests());
+        await Wait.Until(() => _exec.IsRunning(first) && first.Target?.Id == "e2", what: "asked of e2");
+        var behind = Search(2, "e1", "e2");
+        _s.Enqueue(behind);
+        // e2 rests too: neither is sent back to e1, whose minute has just begun
+        _exec.Finish(first, Rests());
+        await Assert.ThrowsAsync<AiBusyException>(() => first.Result);
+        await Assert.ThrowsAsync<AiBusyException>(() => behind.Result);
+        Assert.Equal(0, _s.Waiting);
+
+        // nor does one whose provider fails wait for the one that rests, or one whose provider is taken away
+        _time.Advance(TimeSpan.FromSeconds(61));
+        _s.Tick();
+        var failed = Search(3, "e1", "e2");
+        _s.Enqueue(failed);
+        var refused = Search(4, "e2");
+        _s.Enqueue(refused);
+        await Wait.Until(() => _exec.IsRunning(failed) && _exec.IsRunning(refused), what: "one on each");
+        var waiting = Search(5, "e1", "e2");
+        _s.Enqueue(waiting);
+        Assert.Equal("e1", waiting.Target?.Id);
+        _exec.Finish(refused, Rests());
+        await Assert.ThrowsAsync<AiBusyException>(() => refused.Result);
+        Targets(Target("e2", group: 1, kind: WorkKind.Embed));
+        await Assert.ThrowsAsync<AiUnavailableException>(() => waiting.Result);
+        _exec.Finish(failed, ExecResult.Fallback(new AiUnavailableException("خراب")));
+        Assert.Equal("خراب", (await Assert.ThrowsAsync<AiUnavailableException>(() => failed.Result)).Message);
+        Assert.Equal(0, _s.Waiting);
+    }
+
+    [Fact]
+    public async Task ASearchGoesToAnotherProviderOfTheModelInsteadOfWaitingForTheFirst()
+    {
+        Targets(Target("e1", kind: WorkKind.Embed), Target("e2", group: 1, kind: WorkKind.Embed));
+        var first = Search(1, "e1", "e2");
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first), what: "asked of e1");
+        _exec.Finish(first, ExecResult.Retry(new AiBusyException(17, "شلوغ"), TimeSpan.FromSeconds(17)));
+        await Wait.Until(() => _exec.IsRunning(first) && first.Target?.Id == "e2", what: "asked of e2");
+        var second = Search(2, "e1", "e2"); // e1 still rests
+        _s.Enqueue(second);
+        Assert.Equal("e2", second.Target?.Id);
+        await Release(first);
+        await Release(second);
+        await Wait.Until(() => first.IsFinished && second.IsFinished, what: "both done");
+        Assert.Equal((WorkOutcome.Ok, WorkOutcome.Ok), (first.Outcome, second.Outcome));
+    }
+
     [Fact]
     public async Task TimeOnAFailedProviderIsNotQueueTime()
     {
@@ -1191,6 +1282,35 @@ public class SchedulerTests
         Assert.Equal(WorkOutcome.Timeout, late.Outcome);
         await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in late.Reader.ReadAllAsync()) { } });
         Assert.Equal(0, _s.Waiting);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AnEmptyAnswerIsNotLostWhenTheNextModelTakesAllTheTime()
+    {
+        Targets(Target("a"), Target("b", group: 1));
+        _exec.Immediate = (t, batch) =>
+        {
+            if (t.Id != "a") return null; // (b works on it until the call ends)
+            ((ChatWork)batch[0]).SetResult(new ChatResult("", 5, 0, "model-a", "provider a", TimeSpan.Zero, TimeSpan.Zero));
+            return ExecResult.Fallback(new AiUnavailableException("مدل پاسخی ننوشت."));
+        };
+        var late = Chat(1, target: "a", timeout: TimeSpan.FromSeconds(1), fallback: ["b"]);
+        _s.Enqueue(late);
+        await Wait.Until(() => late.IsFinished, what: "deadline");
+        Assert.Equal((WorkOutcome.Ok, "provider a", "model-a"), (late.Outcome, late.Provider, late.Model));
+        // where JSON is asked for an empty text is none, and no time is left to ask once more
+        var json = Chat(1, target: "a", timeout: TimeSpan.FromSeconds(1), schema: new JsonObject(), fallback: ["b"]);
+        _s.Enqueue(json);
+        await Wait.Until(() => json.IsFinished, what: "deadline of the JSON");
+        Assert.Equal(WorkOutcome.Timeout, json.Outcome);
+        // a call an administrator ends is over all the same
+        var stopped = Chat(2, target: "a", fallback: ["b"]);
+        _s.Enqueue(stopped);
+        await Wait.Until(() => _exec.IsRunning(stopped), what: "asked of b");
+        Assert.True(_s.Cancel(stopped.Id));
+        await Wait.Until(() => stopped.IsFinished, what: "cancelled");
+        Assert.Equal(WorkOutcome.Error, stopped.Outcome);
         _s.Dispose();
     }
 

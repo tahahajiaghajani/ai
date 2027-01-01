@@ -218,6 +218,10 @@ public sealed class FakeLlm
 public sealed class FakeNetwork
 {
     private readonly ConcurrentDictionary<string, FakeLlm> _servers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>> _others = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>A server of another make at a host (<see cref="FakeGoogle"/>).</summary>
+    internal void Route(string host, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handle) => _others[host] = handle;
 
     public FakeLlm Add(string host)
     {
@@ -233,6 +237,7 @@ public sealed class FakeNetwork
     {
         var uri = req.RequestUri!;
         if (_servers.TryGetValue(uri.Authority, out var s) || _servers.TryGetValue(uri.Host, out s)) return s.Handle(req, ct);
+        if (_others.TryGetValue(uri.Host, out var other)) return other(req, ct);
         throw new HttpRequestException($"connection refused ({uri.Authority})", null, HttpStatusCode.ServiceUnavailable);
     }
 
@@ -381,6 +386,7 @@ public class AiTestApp : IAsyncLifetime
             Directory.CreateDirectory(Options.ModelsDir);
             GgufFiles.Write(Path.Combine(Options.ModelsDir, "qwen3-tiny-instruct-q4_k_m.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 4096);
         }
+        TestDb.ThroughPooler(Options);
         App = ServerHost.Build([], Options, s =>
         {
             s.AddHttpClient(AiHttp.Local).ConfigurePrimaryHttpMessageHandler(() => Network.Handler());

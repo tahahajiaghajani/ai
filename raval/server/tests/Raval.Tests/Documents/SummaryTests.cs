@@ -183,6 +183,43 @@ public class SummaryTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task ASummaryTheModelDidNotWriteIsAskedForOnceMore()
+    {
+        await app.CreateUser("sum_empty", admin: true);
+        var admin = await app.Login("sum_empty");
+        var ws = await Workspace(admin, "sumempty");
+        var lib = await Library(admin, ws, "sum-empty", new { aiEnabled = true, autoSummary = true });
+        var asked = 0;
+        app.Ai.Responder = req => !IsSummary(req) ? "پاسخ" : Interlocked.Increment(ref asked) == 2 ? "این آیین‌نامه سقف وام کارکنان را تعیین می‌کند." : "";
+        async Task<(string Status, int Attempts, string? Skipped)> Summarised(Guid doc)
+        {
+            for (var i = 0; ; i++)
+            {
+                var job = await app.Database.Db.One<(string Status, int Attempts, string? Skipped)>("""
+                    select status, attempts, result->>'skipped' from core.jobs where kind = 'docs.summarize' and payload->>'documentId' = @doc
+                    """, new { doc = doc.ToString() });
+                if (job.Status is "done" or "dead" or "failed") return job;
+                Assert.True(i < 900, $"the summary's job is {job}");
+                // (the second attempt would come ten seconds after the first)
+                await app.Database.Db.Exec("update core.jobs set run_at = now() where kind = 'docs.summarize' and status = 'queued' and run_at > now()");
+                await Task.Delay(100);
+            }
+        }
+        try
+        {
+            var doc = await UploadId(admin, lib, "وام کارکنان.txt", "مادهٔ ۱ - سقف وام کارکنان دو میلیارد ریال است. " + Guid.NewGuid());
+            Assert.Equal(("done", 2, null), await Summarised(doc));
+            Assert.Equal("این آیین‌نامه سقف وام کارکنان را تعیین می‌کند.", (await admin.GetJson($"/api/documents/{doc}"))["summary"].S());
+            // a model that has never a word for it: no summary, and no failed job either
+            var never = await UploadId(admin, lib, "وام مدیران.txt", "مادهٔ ۱ - سقف وام مدیران سه میلیارد ریال است. " + Guid.NewGuid());
+            Assert.Equal(("done", 2, "empty"), await Summarised(never));
+            Assert.Null((await admin.GetJson($"/api/documents/{never}"))["summary"]);
+            Assert.Equal(4, asked);
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
     public async Task ADocumentTheModelNeverSummarisesInTimeUsesUpTheJobsAttempts()
     {
         await app.CreateUser("sum_slow", admin: true);

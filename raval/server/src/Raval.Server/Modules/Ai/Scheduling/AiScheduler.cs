@@ -223,19 +223,22 @@ internal sealed class AiScheduler : IDisposable
             if (target is null) throw new AiUnavailableException(unavailable ?? "مدلی برای این کار در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.");
             if (item.Personal && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
                 throw Busy(target, item, "درخواست‌های شما در صف هوش مصنوعی زیاد است؛ کمی بعد دوباره تلاش کنید.");
+            if (!InTime(item, target, now))
+                // the provider pauses for longer than the call waits: another takes it now, or its caller goes its other way
+                target = Choose(item, t => InTime(item, t, now)).Target ?? throw Busy(target, item, Overloaded);
             // the preferred model starts loading now, also when this call goes to another model or is refused below:
             // nothing else wakes a model no call waits for, so a slow loader would otherwise never load
             if (target.Availability().State == TargetState.Unloaded && target.Spec.Wake is { } wakePreferred) wakes.Add(wakePreferred);
             // every model has its own queue (MaxQueue each): people waiting for the chat model never fill the room of an
             // idle embedding model; a full preferred model hands the call to a candidate with room
-            if (target.Waiting >= p.MaxQueue && Choose(item, t => t.Waiting < p.MaxQueue).Target is { } roomier) target = roomier;
+            if (target.Waiting >= p.MaxQueue && Choose(item, t => t.Waiting < p.MaxQueue && InTime(item, t, now)).Target is { } roomier) target = roomier;
             if (item.Priority == AiPriority.Interactive && p.MaxInteractiveWaitSeconds > 0)
             {
                 var eta = EstimateIfAdded(target, item);
                 if (eta > p.MaxInteractiveWaitSeconds)
                 {
                     // a later candidate that answers in time (the normal chat model while the large one loads)
-                    var quicker = Choose(item, t => t.Waiting < p.MaxQueue && EstimateIfAdded(t, item) <= p.MaxInteractiveWaitSeconds).Target;
+                    var quicker = Choose(item, t => t.Waiting < p.MaxQueue && InTime(item, t, now) && EstimateIfAdded(t, item) <= p.MaxInteractiveWaitSeconds).Target;
                     if (quicker is null) refused = Busy(target, item, "هوش مصنوعی اکنون بسیار شلوغ است؛ چند دقیقهٔ دیگر دوباره تلاش کنید.", eta);
                     else target = quicker;
                 }
@@ -704,6 +707,7 @@ internal sealed class AiScheduler : IDisposable
                     // nothing running, none at all until its pause is over)
                     t.Limiter.OnOverload(now, _policy.Aimd, t.Running, r.RetryAfter, batch[0].StartedAt);
                     foreach (var item in batch) Requeue(item, t, now, finished, r.Error, r.RetryAfter);
+                    Hurried(t, now, finished, r.Error);
                     break;
                 case ExecStatus.Fallback:
                     t.Failed++;
@@ -713,7 +717,9 @@ internal sealed class AiScheduler : IDisposable
                     t.Failed++;
                     foreach (var item in batch)
                         if (item.Token.IsCancellationRequested) FinishCancelled(item, now, finished);
-                        else Finish(item, WorkOutcome.Error, AsCallerError(r.Error), now, finished);
+                        // (refused for what it asks: JSON would be asked for once more, and be refused again)
+                        else if (AsksJson(item)) Finish(item, WorkOutcome.Error, AsCallerError(r.Error), now, finished);
+                        else GiveUp(item, r.Error, now, finished);
                     break;
                 default:
                     foreach (var item in batch) FinishCancelled(item, now, finished);
@@ -738,7 +744,7 @@ internal sealed class AiScheduler : IDisposable
         var failures = item.Attempts - item.Overloads - (same is not null ? 1 : 0);
         if (failures >= _policy.MaxAttempts || item.Overloads >= MaxOverloads)
         {
-            Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+            GiveUp(item, error, now, finished);
             return;
         }
         SchedTarget? next = null;
@@ -752,18 +758,18 @@ internal sealed class AiScheduler : IDisposable
             // the provider would take it again only after the call's deadline: the caller hears it now, not at the deadline
             if (now + pause >= item.DeadlineAt)
             {
-                Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+                GiveUp(item, error, now, finished);
                 return;
             }
         }
         else
         {
             if (item.Target is { } failed) item.Tried.Add(failed.Id);
-            next = Choose(item).Target;
+            next = Choose(item, t => InTime(item, t, now)).Target;
         }
         if (next is null)
         {
-            Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+            GiveUp(item, error, now, finished);
             return;
         }
         item.Target = next;
@@ -778,6 +784,53 @@ internal sealed class AiScheduler : IDisposable
         item.NotBefore = ReferenceEquals(next, same) ? now + pause : DateTimeOffset.MinValue;
         AddWaiting(next, item, front: true);
     }
+
+    /// <summary>Of the calls waiting for a target its provider paused, those that do not wait so long (<see cref="WorkItem.Patience"/>):
+    /// each goes to another candidate, or ends with the provider's answer.</summary>
+    private void Hurried(SchedTarget t, DateTimeOffset now, List<WorkItem> finished, Exception? error)
+    {
+        bool TooLong(WorkItem i) => i.Patience is { } p && (i.NotBefore > t.Limiter.ClosedUntil ? i.NotBefore : t.Limiter.ClosedUntil) - now > p;
+        foreach (var item in t.Queues.SelectMany(q => q.Items).Where(TooLong).ToList())
+        {
+            RemoveWaiting(t, item);
+            item.Tried.Add(t.Id);
+            if (Choose(item, other => InTime(item, other, now)).Target is not { } next)
+            {
+                GiveUp(item, error, now, finished);
+                continue;
+            }
+            item.Target = next;
+            item.NotBefore = DateTimeOffset.MinValue;
+            AddWaiting(next, item, front: true);
+        }
+    }
+
+    /// <summary>Does the target take calls before this one goes its other way (<see cref="WorkItem.Patience"/>)? Its provider may
+    /// have paused it for longer.</summary>
+    private static bool InTime(WorkItem item, SchedTarget t, DateTimeOffset now) =>
+        item.Patience is not { } patience || t.Limiter.ClosedUntil - now <= patience;
+
+    /// <summary>JSON is asked for: an empty text is none, and only a reason to ask once more (<see cref="AiGateway"/> does, while
+    /// there is time and nobody has refused what it asks).</summary>
+    private static bool AsksJson(WorkItem item) => item is ChatWork { Request.JsonSchema: not null };
+
+    /// <summary>No target is left that would take the call, or no time: it ends with the last error, or with the answer an earlier
+    /// attempt kept in case no other model has a better one (<see cref="WorkItem.HasResult"/>: a model that wrote nothing). A
+    /// provider that refused the text itself is told all the same: the person can change it.</summary>
+    private void GiveUp(WorkItem item, Exception? error, DateTimeOffset now, List<WorkItem> finished)
+    {
+        if (!item.HasResult || error is AiUnavailableException { Reached: true })
+        {
+            Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+            return;
+        }
+        // (the use counted is that of the model whose answer it is, not of the one that failed after it)
+        if (item is ChatWork { Kept: { } kept }) (item.Provider, item.Model) = (kept.Provider, kept.Model);
+        Finish(item, WorkOutcome.Ok, null, now, finished);
+    }
+
+    /// <summary>What a caller hears of a provider that takes no call for a while.</summary>
+    internal const string Overloaded = "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید.";
 
     /// <summary>"Overloaded" answers one call may get before it ends with the provider's error (its deadline usually ends it first).</summary>
     internal const int MaxOverloads = 30;
@@ -810,7 +863,12 @@ internal sealed class AiScheduler : IDisposable
         // ended — its slot or its place in the queue free, its answer or error at the caller — sees it counted
         try { item.OnFinished?.Invoke(item); } catch (Exception e) { _log.LogWarning(e, "AI usage callback failed"); }
         if (outcome == WorkOutcome.Ok) item.Deliver();
-        else if (error is not null) item.SetFailed(error);
+        else if (error is not null)
+        {
+            // tokens were counted: a model read the request, whatever came of it
+            if (error is AiUnavailableException gone && item.TokensIn > 0) gone.Reached = true;
+            item.SetFailed(error);
+        }
         finished.Add(item);
     }
 
@@ -818,6 +876,11 @@ internal sealed class AiScheduler : IDisposable
     {
         if (item.TimedOut)
         {
+            if (item.HasResult && !AsksJson(item))
+            {
+                GiveUp(item, null, now, finished);
+                return;
+            }
             // the model took the call's time when the deadline came while it ran, after at least as long a run as the wait
             // before it; a call still waiting (also after an attempt the provider refused), or one that waited most of its
             // time and had just started, was not served in time: a busy queue
@@ -905,11 +968,11 @@ internal sealed class AiScheduler : IDisposable
             {
                 RemoveWaiting(t, item);
                 item.Tried.Add(t.Id);
-                var next = item.Token.IsCancellationRequested ? null : Choose(item).Target;
+                var next = item.Token.IsCancellationRequested ? null : Choose(item, other => InTime(item, other, now)).Target;
                 if (next is null)
                 {
                     if (item.Token.IsCancellationRequested) FinishCancelled(item, now, finished);
-                    else Finish(item, WorkOutcome.Error, new AiUnavailableException(message ?? "سرویس مدل در دسترس نیست."), now, finished);
+                    else GiveUp(item, new AiUnavailableException(message ?? "سرویس مدل در دسترس نیست."), now, finished);
                     continue;
                 }
                 item.Target = next;

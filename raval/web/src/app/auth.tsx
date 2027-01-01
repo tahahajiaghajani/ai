@@ -5,6 +5,8 @@ import { CopyOutlined, DownloadOutlined } from "@ant-design/icons";
 import QRCode from "qrcode";
 import { faNum } from "@/lib/persian";
 import { api, ApiError, errorMessage } from "./api";
+import { isWeb, setEdition } from "./edition";
+import { isStarting } from "./queryClient";
 import { DemoQuickSignIn } from "./demo/DemoQuickSignIn";
 import { BrandLockup } from "./Brand";
 
@@ -41,6 +43,8 @@ export interface Meta {
   directory: boolean;
   /** Windows single sign-on offered (directory on, its SSO switch on, Windows auth enabled on the server) */
   sso: boolean;
+  /** "server": a server of the organisation's own; "web": the web edition on a cloud host (docs/spec/WEB.md) */
+  edition?: "server" | "web";
 }
 
 interface AuthState {
@@ -62,7 +66,16 @@ export function useAuth(): AuthState {
 /** Signed-in gate: login, first run, MFA setup and forced password change before the app. */
 export function AuthProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient();
-  const meta = useQuery({ queryKey: ["meta"], queryFn: () => api.get<Meta>("/meta"), retry: 2 });
+  const meta = useQuery({
+    queryKey: ["meta"],
+    queryFn: async () => {
+      const m = await api.get<Meta>("/meta");
+      // known before any page is rendered: this waits for it
+      setEdition(m.edition);
+      return m;
+    },
+    retry: (n, e) => n < (isStarting(e) ? 40 : 2),
+  });
   const me = useQuery({
     queryKey: ["me"],
     queryFn: async () => {
@@ -74,7 +87,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         throw e;
       }
     },
-    retry: false,
+    retry: (n, e) => isStarting(e) && n < 40,
   });
 
   useEffect(() => {
@@ -83,7 +96,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("raval:unauthorized", onUnauth);
   }, [qc]);
 
-  if (meta.isLoading || me.isLoading) return <FullSpin />;
+  if (meta.isLoading || me.isLoading) return <FullSpin tip={isStarting(meta.failureReason ?? me.failureReason) ? "در حال آماده‌سازی سامانه…" : undefined} />;
   if (meta.error) return <Result status="warning" title="سرور در دسترس نیست" subTitle={errorMessage(meta.error)} extra={<Button onClick={() => location.reload()}>تلاش دوباره</Button>} />;
   if (meta.data?.firstRun) return <FirstRunPage meta={meta.data} onDone={() => { qc.invalidateQueries(); }} />;
   if (!me.data) return <LoginPage meta={meta.data!} onDone={() => qc.invalidateQueries({ queryKey: ["me"] })} />;
@@ -130,10 +143,11 @@ function SignOutLink() {
   );
 }
 
-export function FullSpin() {
+export function FullSpin({ tip }: { tip?: string }) {
   return (
-    <div style={{ height: "100vh", display: "grid", placeItems: "center" }}>
+    <div style={{ height: "100vh", display: "grid", placeContent: "center", justifyItems: "center", gap: 16 }}>
       <Spin size="large" />
+      {tip && <Typography.Text type="secondary" role="status">{tip}</Typography.Text>}
     </div>
   );
 }
@@ -251,7 +265,7 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
       {error && <Alert type="error" title={error} style={{ marginBottom: 12 }} />}
       <Form form={form} layout="vertical" onFinish={submit} disabled={loading}>
         <Form.Item name="username" label="نام کاربری" rules={[{ required: true, message: "نام کاربری را وارد کنید" }]}>
-          <Input autoFocus className="ltr" autoComplete="username" />
+          <Input autoFocus className="ltr" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} />
         </Form.Item>
         <Form.Item name="password" label="گذرواژه" rules={[{ required: true, message: "گذرواژه را وارد کنید" }]}>
           <Input.Password className="ltr" autoComplete="current-password" />
@@ -304,7 +318,7 @@ function FirstRunPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
           <Input />
         </Form.Item>
         <Form.Item name="username" label="نام کاربری مدیر" rules={[{ required: true }]}>
-          <Input className="ltr" />
+          <Input className="ltr" autoCapitalize="none" autoCorrect="off" spellCheck={false} />
         </Form.Item>
         <Form.Item name="password" label="گذرواژه" rules={[{ required: true }]}>
           <Input.Password className="ltr" />
@@ -313,7 +327,7 @@ function FirstRunPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
           <Input.Password className="ltr" />
         </Form.Item>
         {!token && (
-          <Form.Item name="token" label="کد راه‌اندازی (از فایل setup-url.txt پوشهٔ داده‌ها)">
+          <Form.Item name="token" label={isWeb() ? <span>کد راه‌اندازی (متغیر <span className="ltr">SETUP_TOKEN</span> در Vercel)</span> : "کد راه‌اندازی (از فایل setup-url.txt پوشهٔ داده‌ها)"}>
             <Input className="ltr" />
           </Form.Item>
         )}

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Dapper;
+using Raval.App;
 using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Data;
@@ -125,22 +126,44 @@ public static class EmergencyAccess
     /// sign-ins per address are limited). Once the guesses of the lockout's minutes reach its threshold, the security
     /// officers are told, once per window.
     /// </summary>
+    /// <param name="listed">the audit log lists this try (the web edition's, only the first of a network: there the guesses are
+    /// counted apart, for all its processes together)</param>
     public static async Task GuessedFromOutside(IServiceProvider sp, UserContext who, Guid userId, string username, string? ip, NetworkRefusal refusal,
-        SecuritySettings s, CancellationToken ct)
+        SecuritySettings s, bool listed, CancellationToken ct)
     {
-        await sp.GetRequiredService<AuditService>().Write(who, "auth.login_failed", "user", userId.ToString(),
-            new { username, reason = "bad_password", outside = true, rule = refusal.Rule?.Name, ip }, ct: ct);
-        var minutes = Math.Max(1, s.LockoutMinutes);
-        var guesses = await sp.GetRequiredService<Db>().Scalar<int>("""
-            select count(*)::int from core.audit_log
-            where object_type = 'user' and object_id = @id and action = 'auth.login_failed' and details->>'outside' = 'true'
-              and at > now() - make_interval(mins => @minutes)
-            """, new { id = userId.ToString(), minutes }, ct);
-        if (guesses < Math.Max(1, s.LockoutThreshold) || !FirstIn(GuessesTold, userId, TimeSpan.FromMinutes(minutes))) return;
+        if (listed)
+            await sp.GetRequiredService<AuditService>().Write(who, "auth.login_failed", "user", userId.ToString(),
+                new { username, reason = "bad_password", outside = true, rule = refusal.Rule?.Name, ip }, ct: ct);
+        var (minutes, enough, db) = (Math.Max(1, s.LockoutMinutes), Math.Max(1, s.LockoutThreshold), sp.GetRequiredService<Db>());
+        int guesses;
+        if (sp.GetRequiredService<RavalOptions>().Web.Enabled)
+        {
+            if ((guesses = await SignInLock.FromOutside(db, s, username, ct)) != enough) return;
+        }
+        else
+        {
+            guesses = await db.Scalar<int>("""
+                select count(*)::int from core.audit_log
+                where object_type = 'user' and object_id = @id and action = 'auth.login_failed' and details->>'outside' = 'true'
+                  and at > now() - make_interval(mins => @minutes)
+                """, new { id = userId.ToString(), minutes }, ct);
+            if (guesses < enough || !FirstIn(GuessesTold, userId, TimeSpan.FromMinutes(minutes))) return;
+        }
         await Alert(sp, new SecurityAlert($"حساب اضطراری «{username}» از بیرون شبکه‌های مجاز حدس زده می‌شود",
             $"در {Fa(minutes)} دقیقهٔ گذشته {Fa(guesses)} گذرواژهٔ نادرست برای حساب اضطراری «{username}» از نشانی‌هایی رسید که سیاست شبکه راه نمی‌دهد " +
             $"(آخرین از {ip ?? "نشانی نامعلوم"}). از آنجا به این تلاش‌ها مانند هر نام دیگری پاسخ داده می‌شود و حساب قفل نمی‌شود تا روزی که لازم است بسته نماند؛ " +
             "اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند: آن نشانی‌ها را بررسی کنید."), ct);
+    }
+
+    /// <summary>The web edition: wrong passwords have closed an emergency account to the network they came from
+    /// (<see cref="SignInLock"/>; it stays open from every other). The security officers are told once per lockout window and
+    /// server, from however many networks it is guessed.</summary>
+    public static async Task Guessed(IServiceProvider sp, Guid userId, string username, string? ip, SecuritySettings s, CancellationToken ct)
+    {
+        if (!FirstIn(GuessesTold, userId, TimeSpan.FromMinutes(Math.Max(1, s.LockoutMinutes)))) return;
+        await Alert(sp, new SecurityAlert($"گذرواژهٔ حساب اضطراری «{username}» حدس زده می‌شود",
+            $"پس از {Fa(s.LockoutThreshold)} تلاش ناموفق از نشانی {ip ?? "نامعلوم"}، ورود با حساب اضطراری «{username}» از آن شبکه برای {Fa(s.LockoutMinutes)} دقیقه " +
+            "بسته شد؛ از شبکه‌های دیگر باز است. اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند."), ct);
     }
 
     /// <summary>True for the first caller in <paramref name="window"/> for <paramref name="key"/> (atomic).</summary>
@@ -173,8 +196,8 @@ public static class EmergencyAccess
             await access.DemandGlobal(who, Perm.ManageSecurity, ct);
             var s = await settings.Get<SecuritySettings>(ct);
             // a sealed password that signed in since is no longer a secret: the page asks for a new seal
-            var items = await db.Rows("""
-                select u.id, u.username::text as username, u.display_name, u.is_system_admin, u.status, coalesce(u.locked_until > now(), false) as locked,
+            var items = await db.Rows($"""
+                select u.id, u.username::text as username, u.display_name, u.is_system_admin, u.status, {SignInLock.Account} as locked,
                        u.mfa_enabled, u.emergency_sealed_at as sealed_at, b.display_name as sealed_by_name, u.emergency_used_at as used_at,
                        coalesce(u.emergency_used_at > u.emergency_sealed_at, false) as used_since_sealed, u.last_login_at,
                        (select count(*) from iam.sessions x where x.user_id = u.id and x.revoked_at is null and x.expires_at > now())::int as open_sessions
@@ -321,6 +344,13 @@ public sealed class BreakGlassAnnouncer(Db db, IServiceProvider sp, ILogger<Brea
                     ? $"تنظیم‌های برگشته: {string.Join("، ", changed.Select(x => x?.GetValue<string>()))}؛ مقدارهای پیشین در رویدادنگار (settings.reset_cli) آمده است. "
                     : "سیاست از پیش همان پیش‌فرض بود. ") +
                 "اگر این کار برنامه‌ریزی‌شده نبود، بی‌درنگ بررسی کنید.", "/admin/security"),
+            // the web edition's (migration 0620): run in the database's SQL editor, as the database's own account
+            "reset_admin_sql" => new SecurityAlert($"بازنشانی اضطراری: گذرواژهٔ «{e.Username}» از پایگاه داده بازنشانی شد",
+                $"{Jalali.Format(e.At, true, true)} در پایگاه داده (با حساب {e.OsUser ?? "؟"}) گذرواژهٔ «{e.Username}» با iam.reset_admin بازنشانی شد، قفلش باز شد، " +
+                "ورود دومرحله‌ای‌اش خاموش شد و نشست‌هایش پایان یافت. اگر این کار برنامه‌ریزی‌شده نبود، بی‌درنگ بررسی کنید.", "/admin/audit"),
+            "reset_security_sql" => new SecurityAlert("بازنشانی اضطراری: سیاست امنیتی به پیش‌فرض برگشت",
+                $"{Jalali.Format(e.At, true, true)} در پایگاه داده (با حساب {e.OsUser ?? "؟"}) سیاست امنیتی (نشانی‌های مجاز، قاعده‌های شبکه، ورود دومرحله‌ای و …) " +
+                "با iam.reset_security به پیش‌فرض برگشت؛ مقدارهای پیشین در رویدادنگار (settings.reset_cli) آمده است. اگر این کار برنامه‌ریزی‌شده نبود، بی‌درنگ بررسی کنید.", "/admin/security"),
             _ => new SecurityAlert("فرمان اضطراری سرور", $"{where}: {e.Kind}", "/admin/audit"),
         };
     }

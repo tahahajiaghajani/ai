@@ -1,5 +1,5 @@
 ﻿; Raval («روال») - the Windows installer (Inno Setup 6, Unicode). Built by packaging\scripts\build-installer.ps1:
-;   ISCC.exe /DAppVersion=1.0.0 /DFileVersion=1.0.0 /DDistDir=<packaging\dist> /DOutputDir=<packaging\out>
+;   ISCC.exe /DAppVersion=1.1.0 /DFileVersion=1.1.0 /DDistDir=<packaging\dist> /DOutputDir=<packaging\out>
 ;            /DFarsiIsl=<cache>\Farsi.isl /DAppGuid=<edition.json appId without braces> ... raval.iss
 ; It copies the program and runs `raval.exe setup` (all installation logic lives in raval.exe: App/Cli), which
 ; initialises PostgreSQL, registers the services RavalDB and Raval, writes raval.json, the certificate and the firewall
@@ -7,7 +7,7 @@
 ;
 ; Silent installation (every parameter is optional; an upgrade keeps the installation's values - raval.json - and
 ; changes only what a parameter, or the wizard page, gives):
-;   Raval-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-install.log"
+;   Raval-Setup-1.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-install.log"
 ;     /DIR="C:\Program Files\Raval"           program folder
 ;     /DATADIR="D:\RavalData"                 data folder (default: the installation's, else C:\ProgramData\Raval)
 ;     /HOST=raval.bank.local                  host name (default: the installation's, else this computer's DNS name)

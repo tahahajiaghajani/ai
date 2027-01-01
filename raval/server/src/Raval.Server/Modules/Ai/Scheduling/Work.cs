@@ -73,6 +73,9 @@ internal abstract class WorkItem
     internal DateTimeOffset NotBefore { get; set; }
     /// <summary>When the call's timeout ends it (MaxValue: no timeout).</summary>
     internal DateTimeOffset DeadlineAt { get; set; } = DateTimeOffset.MaxValue;
+    /// <summary>Longest pause of a provider (after its 429) the call waits out (null: as long as its deadline allows). A call
+    /// whose caller has another way hears of a longer one at once.</summary>
+    internal virtual TimeSpan? Patience => null;
     /// <summary>"Overloaded" answers so far (each one doubles the pause).</summary>
     internal int Overloads { get; set; }
     /// <summary>Runs in a merged embedding batch with other calls (it can end before the batch does).</summary>
@@ -147,6 +150,8 @@ internal sealed class ChatWork : WorkItem
     public ChannelReader<AiDelta> Reader => _channel.Reader;
 
     internal override bool HasResult => _result is not null;
+    /// <summary>The stored answer: an attempt's own, or one that wrote nothing, kept while another model is asked.</summary>
+    internal ChatResult? Kept => _result;
 
     public void EmitText(string text)
     {
@@ -176,6 +181,12 @@ internal sealed class EmbedWork(IReadOnlyList<string> texts, AiCaller caller, lo
 {
     public override WorkKind Kind => WorkKind.Embed;
     public IReadOnlyList<string> Texts { get; } = texts;
+    /// <summary>The texts are what someone searches for, not documents: some models embed the two differently.</summary>
+    public bool Query { get; init; }
+    /// <summary>A search goes on with its words when there is no vector for it (<c>Retriever</c>): a person looking at an empty
+    /// page does not wait until a quota is counted anew. Documents wait.</summary>
+    internal override TimeSpan? Patience => Query ? SearchPatience : null;
+    internal static readonly TimeSpan SearchPatience = TimeSpan.FromSeconds(3);
     private readonly TaskCompletionSource<float[][]> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
     /// <summary>What the caller awaits: the vectors once the call is counted, or its failure. Only the scheduler completes
     /// it, when it ends the call (an executor stores the vectors with <see cref="SetResult"/>).</summary>

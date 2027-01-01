@@ -5,6 +5,7 @@ using System.Text.Encodings.Web;
 using Dapper;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using Raval.App;
 using Raval.Core.Data;
 using Raval.Core.Http;
@@ -164,7 +165,12 @@ public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Acc
         var lastWrite = hit?.LastSeenWrite ?? default;
         if (now - lastWrite > TimeSpan.FromMinutes(1))
         {
-            await db.Exec("update iam.sessions set last_seen_at = now() where id = @id", new { id }, ct);
+            try { await db.Exec("update iam.sessions set last_seen_at = now() where id = @id", new { id }, ct); }
+            catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.ReadOnlySqlTransaction)
+            {
+                // a database that takes no writes (Supabase's, its disk nearly full) still reads: whoever is signed in sees their
+                // pages, and what to do about it on the health page
+            }
             lastWrite = now;
         }
         // kept only when no change of the session or of its person came after the read (the age counts from the read);

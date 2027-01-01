@@ -338,7 +338,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
             // what the saved rows defer to the commit (caches of what they read): run once the import committed
             var afterCommit = new AfterCommitWork();
             await using (var c = await db.OpenAsync(ct))
-            await using (var tx = await c.BeginTransactionAsync(ct))
+            await using (var tx = await db.BeginAsync(c, ct: ct))
             {
                 // the whole import (dry run or not) as one write: an archive of the workspace waits for it
                 await forms.RequireWritable(form, tx, ct);

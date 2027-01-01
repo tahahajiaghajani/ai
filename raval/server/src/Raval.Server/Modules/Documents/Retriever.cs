@@ -120,7 +120,7 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
         // looked up before the connection is taken: nothing may wait for a second pooled connection while one is held
         var iterative = qv is not null && await vectors.IterativeScan(ct);
         await using var c = await db.OpenAsync(ct);
-        await using (var tx = await c.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct))
+        await using (var tx = await db.BeginAsync(c, ct: ct))
         {
             if (QueryText.TsQuery(terms) is { } tsq)
                 legs["fts"] = (await c.QueryAsync<long>(new CommandDefinition($"""

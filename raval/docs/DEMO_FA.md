@@ -33,7 +33,7 @@
    - **خط فرمان** (PowerShell با دسترسی مدیر سیستم):
 
      ```powershell
-     & "C:\Program Files\Raval\raval.exe" restore "D:\Raval-Demo-1.0.0.ravbak" --yes --keep-key
+     & "C:\Program Files\Raval\raval.exe" restore "D:\Raval-Demo-1.1.0.ravbak" --yes --keep-key
      ```
 
      فرمان همان هشدار حساب‌ها و گذرواژه‌ها را چاپ می‌کند. بسته روی سرور دیگری ساخته شده است؛ `--keep-key` کلید اصلی

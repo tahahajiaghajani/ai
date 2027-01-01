@@ -139,9 +139,12 @@ public sealed class ResourceGovernor(RavalOptions options, SettingsService setti
         _ => true,
     };
 
-    /// <summary>Bulk work (negative priority) runs off-peak, or when the machine is idle.</summary>
+    /// <summary>Bulk work (negative priority) runs off-peak, or when the machine is idle. The web edition's process is awake
+    /// only while it has something to do, so its average says nothing of idleness: there bulk work runs at any hour, one job
+    /// at a time while people's requests are in hand (<see cref="Jobs.JobWorker"/>).</summary>
     public async Task<bool> BulkMayRun()
     {
+        if (options.Web.Enabled) return Pressure == Pressure.Normal;
         var q = await settings.Get<QueueSettings>();
         return Pressure == Pressure.Normal && (_last.OffPeak || CpuAverage < q.IdleCpuPercent);
     }
