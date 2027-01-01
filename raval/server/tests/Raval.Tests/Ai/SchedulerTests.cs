@@ -1285,6 +1285,30 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task AnEmptyAnswerIsNotLostWhenTheNextModelTakesAllTheTime()
+    {
+        Targets(Target("a"), Target("b", group: 1));
+        _exec.Immediate = (t, batch) =>
+        {
+            if (t.Id != "a") return null; // (b works on it until the call ends)
+            ((ChatWork)batch[0]).SetResult(new ChatResult("", 5, 0, "model-a", "provider a", TimeSpan.Zero, TimeSpan.Zero));
+            return ExecResult.Fallback(new AiUnavailableException("مدل پاسخی ننوشت."));
+        };
+        var late = Chat(1, target: "a", timeout: TimeSpan.FromSeconds(1), fallback: ["b"]);
+        _s.Enqueue(late);
+        await Wait.Until(() => late.IsFinished, what: "deadline");
+        Assert.Equal((WorkOutcome.Ok, "provider a", "model-a"), (late.Outcome, late.Provider, late.Model));
+        // a call an administrator ends is over all the same
+        var stopped = Chat(2, target: "a", fallback: ["b"]);
+        _s.Enqueue(stopped);
+        await Wait.Until(() => _exec.IsRunning(stopped), what: "asked of b");
+        Assert.True(_s.Cancel(stopped.Id));
+        await Wait.Until(() => stopped.IsFinished, what: "cancelled");
+        Assert.Equal(WorkOutcome.Error, stopped.Outcome);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task ACallTheModelWorksOnUntilItsDeadlineIsAModelTimeoutNotABusyQueue()
     {
         Targets(Target(capacity: 1));

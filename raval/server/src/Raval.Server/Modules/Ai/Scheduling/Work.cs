@@ -150,6 +150,8 @@ internal sealed class ChatWork : WorkItem
     public ChannelReader<AiDelta> Reader => _channel.Reader;
 
     internal override bool HasResult => _result is not null;
+    /// <summary>The stored answer: an attempt's own, or one that wrote nothing, kept while another model is asked.</summary>
+    internal ChatResult? Kept => _result;
 
     public void EmitText(string text)
     {

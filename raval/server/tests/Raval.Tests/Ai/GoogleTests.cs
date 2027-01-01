@@ -376,6 +376,46 @@ public class GoogleConnectionTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task AnEmptyAnswerIsNotLostWhenTheNextModelRefusesTheRequest()
+    {
+        var (google, _) = await Start();
+        google.Reply = body => body["model"]!.GetValue<string>() == Chain[0] ? "" : "پاسخ";
+        google.Refusals[Chain[1]] = (400, """{"code": 400, "message": "The request is invalid.", "status": "INVALID_ARGUMENT"}""");
+        var person = Guid.CreateVersion7();
+        var request = new ChatRequest { Messages = [ChatMessage.User("سلام")], MaxTokens = 50 };
+        Assert.Equal(("", Chain[0]), await app.Ai.Chat(request, new AiCaller(person, "assistant")) is var r ? (r.Content, r.Model) : default);
+        Assert.Equal([Chain[0], Chain[1]], google.Asked);
+        // the use is that of the model whose answer it is
+        await app.FlushUsage();
+        Assert.Equal((Chain[0], "ok"), await app.Database.Db.One<(string, string)>("select model, status from ai.usage where user_id = @person", new { person }));
+
+        // where JSON is asked for an empty text is none: the next model's refusal is told, and nothing asked a second time
+        google.Chats.Clear();
+        var schema = JsonNode.Parse("""{"type": "object", "properties": {"a": {"type": "string"}}}""")!;
+        var refused = await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.ChatJson([ChatMessage.User("سلام")], schema, new AiCaller(person, "assistant")));
+        Assert.Contains("نپذیرفت", refused.Message);
+        Assert.DoesNotContain(Chain[0], google.Asked.Skip(1));
+
+        // and what the rules of the next refuse is told to whoever can change the text
+        google.Refusals.Clear();
+        google.Endings[Chain[1]] = "content_filter";
+        Assert.Contains("محتوای آن را نپذیرفت", (await Assert.ThrowsAsync<AiUnavailableException>(() => Ask())).Message);
+    }
+
+    [DbFact]
+    public async Task AModelThatBeganToAnswerHasReadTheText()
+    {
+        var (google, _) = await Start();
+        foreach (var m in Chain) google.BreaksOff.Add(m);
+        Assert.True((await Assert.ThrowsAsync<AiUnavailableException>(Watch)).Reached);
+        Assert.Equal(Chain, google.Asked);
+        // an error in place of an answer is none, though it too comes with a 200
+        google.BreaksOff.Clear();
+        foreach (var m in Chain) google.StreamErrors[m] = """{"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}""";
+        Assert.False((await Assert.ThrowsAsync<AiUnavailableException>(Watch)).Reached);
+    }
+
+    [DbFact]
     public async Task AKeyIsWorthKeepingOnlyWhenAModelAnswersWithIt()
     {
         var (google, admin) = await Start();

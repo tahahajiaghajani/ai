@@ -271,11 +271,14 @@ public sealed class FakeLdap : ILdapGateway
     public ConcurrentDictionary<string, bool> DownHosts { get; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Every bind as "host:port", in order (failover tests).</summary>
     public ConcurrentQueue<string> Attempts { get; } = new();
+    /// <summary>Told whose password is being looked at, before the answer.</summary>
+    public Action<string>? Binding { get; set; }
 
     public ILdapSession Bind(DirectorySettings settings, LdapServer server, string user, string password)
     {
         Interlocked.Increment(ref Binds);
         Attempts.Enqueue(server.ToString());
+        Binding?.Invoke(user);
         if (Down || DownHosts.ContainsKey(server.Host)) throw new LdapUnavailableException($"سرور دامنه {server.Host} در دسترس نیست (آزمایشی).");
         if (string.IsNullOrEmpty(user)) return new Session(this);
         if (string.IsNullOrEmpty(password)) throw new LdapBindException("گذرواژه خالی است.");

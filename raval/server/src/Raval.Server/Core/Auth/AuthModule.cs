@@ -128,13 +128,15 @@ public sealed class AuthModule : IModule
         if (username.Contains('\\')) username = username[(username.IndexOf('\\') + 1)..];
         // refused before anything of it is kept: a failed sign-in is audited with its name, and the audit log takes no deletion
         if (username.Length > LongestName) throw ApiException.BadRequest("نام کاربری بیش از اندازه بلند است.", "name_too_long");
+        // what a refused try leaves behind is written although its sender has left (CountFailure)
+        var always = CancellationToken.None;
         // the web edition's sign-in page is open to the Internet: of a network's tries only so many are listed one by one
         var web = sp.GetRequiredService<RavalOptions>().Web.Enabled;
         async Task<bool> Listed()
         {
             if (!web) return true;
-            var tries = await SignInLock.FromHere(db, s, ip, ct);
-            if (tries == SignInLock.Listed) await audit.Write(who, "auth.login_flood", "network", ip, new { ip, tries, minutes = s.LockoutMinutes }, ct: ct);
+            var tries = await SignInLock.FromHere(db, s, ip, always);
+            if (tries == SignInLock.Listed) await audit.Write(who, "auth.login_flood", "network", ip, new { ip, tries, minutes = s.LockoutMinutes }, ct: always);
             return tries < SignInLock.Listed;
         }
         // a refused try is written down and answered as late as any other, also when the database takes no writes
@@ -149,7 +151,7 @@ public sealed class AuthModule : IModule
         {
             await Refused(async () =>
             {
-                if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: ct);
+                if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: always);
             });
             return NetworkNotAllowed();
         }
@@ -168,7 +170,7 @@ public sealed class AuthModule : IModule
             try { return (right = await PasswordHasher.VerifyAsync(req.Password!, hash ?? PasswordHasher.Nobody, ct)).Value; }
             catch when (tried is not null)
             {
-                await SignInLock.Back(db, username, ip);
+                await SignInLock.Back(db, username, ip, tried);
                 throw;
             }
         }
@@ -176,7 +178,7 @@ public sealed class AuthModule : IModule
         {
             if (!emergency || string.IsNullOrEmpty(req.Password)) throw await NetworkRefused(uid, refusal);
             if (await Right(u!.PasswordHash)) return;
-            await Refused(async () => await EmergencyAccess.GuessedFromOutside(sp, who, u.Id, u.Username, ip, refusal, s, await Listed(), ct));
+            await Refused(async () => await EmergencyAccess.GuessedFromOutside(sp, who, u.Id, u.Username, ip, refusal, s, await Listed(), always));
             throw NetworkNotAllowed();
         }
         if (!NetworkPolicy.ListAllows(s, client)) await PastThePolicy(null, new NetworkRefusal(null));
@@ -195,24 +197,29 @@ public sealed class AuthModule : IModule
             var byNetwork = passwordRight ? null : tried;
             await Refused(async () =>
             {
-                if (byNetwork is not null ? (await SignInLock.Failed(db, s, username, ct) || byNetwork.Last) && uid is not null : uid is { } id && await CountFailure(db, s, id, ct))
+                if (uid is { } id && (byNetwork?.Locks ?? await CountFailure(db, s, id)))
                 {
-                    await audit.Write(who, "auth.locked", "user", uid.ToString(), new { username, ip }, ct: ct);
+                    await audit.Write(who, "auth.locked", "user", id.ToString(), new { username, ip }, ct: always);
                     // the break-glass account locked: someone is guessing it, and it is shut until the lock ends
-                    if (emergency && byNetwork is not null) await EmergencyAccess.Guessed(sp, u!.Id, username, ip, s, ct);
+                    if (emergency && byNetwork is not null) await EmergencyAccess.Guessed(sp, id, username, ip, s, always);
                     else if (emergency)
                         await EmergencyAccess.Alert(sp, new SecurityAlert($"حساب اضطراری «{username}» قفل شد",
                             $"پس از {PersianText.ToPersianDigits(s.LockoutThreshold.ToString())} تلاش ناموفق (آخرین از نشانی {ip ?? "کنسول سرور"}) حساب اضطراری «{username}» " +
-                            $"برای {PersianText.ToPersianDigits(s.LockoutMinutes.ToString())} دقیقه قفل شد. اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند."), ct);
+                            $"برای {PersianText.ToPersianDigits(s.LockoutMinutes.ToString())} دقیقه قفل شد. اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند."), always);
                 }
-                if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
+                if (await Listed()) await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: always);
             });
             throw byNetwork is { Everywhere: true } ? SignInLock.Closed() : ApiException.Unauthorized(message);
         }
 
         if (web)
         {
-            if (u?.LockedUntil > DateTime.UtcNow) throw SignInLock.Closed();
+            if (u?.LockedUntil > DateTime.UtcNow)
+            {
+                // (by wrong codes: answered as late as a name that is locked for all, which nobody need have)
+                await RefusalPause(started, ct);
+                throw SignInLock.Closed();
+            }
             tried = await SignInLock.Take(db, s, username, ip, emergency, ct);
             if (!tried.Taken)
             {
@@ -234,6 +241,7 @@ public sealed class AuthModule : IModule
         else if (sp.GetService<IDirectoryAuthenticator>() is { } dir && await dir.Enabled(ct))
         {
             userId = await dir.Authenticate(username, req.Password, ct);
+            right = userId is not null; // (looked at, by the directory: a wrong one is counted at once)
             if (userId is null) return await Fail("directory_rejected", u?.Id);
             u = await db.One<LoginRow>($"{LoginRow.Select} where id = @userId", new { userId }, ct);
             if (u is null || u.Status != "active") return await Fail("disabled", userId);
@@ -241,7 +249,13 @@ public sealed class AuthModule : IModule
             if (await network.Refusal(s, u.Id, client, ct) is { } now) throw await NetworkRefused(u.Id, now);
         }
         else return await Fail("unknown_user", u?.Id);
-        if (tried is not null) await SignInLock.Passed(db, username, ip);
+        if (tried is not null)
+        {
+            // (who has left gets neither a session nor their tries back: whoever hangs up after each guess would see by the next
+            // one's answer that a right one was among them)
+            ct.ThrowIfCancellationRequested();
+            await SignInLock.Passed(db, username, ip, tried);
+        }
 
         // multi-factor: required when enrolled; when the policy demands it and the person is not enrolled,
         // the session is created with mfa_passed = false and only the MFA setup endpoints answer
@@ -343,12 +357,14 @@ public sealed class AuthModule : IModule
     /// <summary>
     /// Counts a failed sign-in step (password or two-step code). At the threshold the account locks for the policy's
     /// minutes and the count starts over, so once the lock ends one typo does not lock it again. True when it locked.
+    /// (Like all that a refused try leaves behind it takes no token of the request's: whoever hangs up once their guess was
+    /// looked at, before they are told, is counted all the same.)
     /// </summary>
-    private static async Task<bool> CountFailure(Db db, SecuritySettings s, Guid id, CancellationToken ct)
+    private static async Task<bool> CountFailure(Db db, SecuritySettings s, Guid id)
     {
-        var n = await db.Scalar<int>("update iam.users set failed_logins = failed_logins + 1 where id = @id returning failed_logins", new { id }, ct);
+        var n = await db.Scalar<int>("update iam.users set failed_logins = failed_logins + 1 where id = @id returning failed_logins", new { id });
         if (s.LockoutThreshold <= 0 || n < s.LockoutThreshold) return false;
-        await db.Exec("update iam.users set locked_until = now() + make_interval(mins => @m), failed_logins = 0 where id = @id", new { id, m = s.LockoutMinutes }, ct);
+        await db.Exec("update iam.users set locked_until = now() + make_interval(mins => @m), failed_logins = 0 where id = @id", new { id, m = s.LockoutMinutes });
         return true;
     }
 
@@ -406,7 +422,7 @@ public sealed class AuthModule : IModule
         // a wrong current password counts like a failed sign-in: whoever holds a stolen session cannot find the password
         if (!await PasswordHasher.VerifyAsync(req.Current, row.Hash, ct))
         {
-            await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
+            await FailedCheck(who, "bad_password", db, settings, sessions, audit);
             throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
         }
         var errors = PasswordPolicy.Check(req.New, s, u.Username);
@@ -429,14 +445,14 @@ public sealed class AuthModule : IModule
     /// A wrong password or code checked inside a session counts like a failed sign-in and is audited; at the lockout
     /// threshold the account locks and every session of it ends, so a stolen session cannot keep guessing.
     /// </summary>
-    private static async Task FailedCheck(UserContext who, string reason, Db db, SettingsService settings, SessionStore sessions, AuditService audit, CancellationToken ct)
+    private static async Task FailedCheck(UserContext who, string reason, Db db, SettingsService settings, SessionStore sessions, AuditService audit)
     {
         var u = who.Require();
-        var locked = await CountFailure(db, await settings.Get<SecuritySettings>(ct), u.Id, ct);
-        await audit.Write(who, "auth.check_failed", "user", u.Id.ToString(), new { reason, ip = who.Ip }, ct: ct);
+        var locked = await CountFailure(db, await settings.Get<SecuritySettings>(), u.Id);
+        await audit.Write(who, "auth.check_failed", "user", u.Id.ToString(), new { reason, ip = who.Ip });
         if (!locked) return;
-        await audit.Write(who, "auth.locked", "user", u.Id.ToString(), new { username = u.Username, ip = who.Ip }, ct: ct);
-        await sessions.RevokeAll(u.Id, ct: ct);
+        await audit.Write(who, "auth.locked", "user", u.Id.ToString(), new { username = u.Username, ip = who.Ip });
+        await sessions.RevokeAll(u.Id);
         throw Locked();
     }
 
@@ -469,7 +485,7 @@ public sealed class AuthModule : IModule
             var proof = await ProveSecondFactor(db, sp.GetRequiredService<SecretProtector>(), u.Id, row.Secret, code, who.Ip, ct);
             if (proof is null)
             {
-                await FailedCheck(who, WrongCodeReason(code), db, settings, sessions, audit, ct);
+                await FailedCheck(who, WrongCodeReason(code), db, settings, sessions, audit);
                 throw ApiException.BadRequest("کد درست نیست.", "bad_code");
             }
             if (proof.Recovery) await RecoveryCodeUsed(sp, who, u.Id, proof.Remaining, "sign", ct);
@@ -484,7 +500,7 @@ public sealed class AuthModule : IModule
             else throw ApiException.BadRequest("گذرواژهٔ این حساب در اینجا بررسی‌شدنی نیست؛ برای امضا، ورود دومرحله‌ای را فعال کنید.", "no_password");
             if (!ok)
             {
-                await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
+                await FailedCheck(who, "bad_password", db, settings, sessions, audit);
                 throw ApiException.BadRequest("گذرواژه درست نیست.", "bad_password");
             }
             method = "password";
@@ -527,7 +543,7 @@ public sealed class AuthModule : IModule
         if (row.LockedUntil > DateTime.UtcNow) throw Locked();
         if (!await AcceptCode(db, protector, u.Id, row.Secret, req.Code, ct))
         {
-            await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
+            await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit);
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
         }
         string[] recoveryCodes = [];
@@ -553,9 +569,9 @@ public sealed class AuthModule : IModule
         var proof = await ProveSecondFactor(db, protector, u.Id, row.Secret, req.Code, who.Ip, ct);
         if (proof is null)
         {
-            var s = await settings.Get<SecuritySettings>(ct);
-            if (await CountFailure(db, s, u.Id, ct)) await audit.Write(who, "auth.locked", "user", u.Id.ToString(), new { username = u.Username, ip = who.Ip }, ct: ct);
-            await audit.Write(who, "auth.login_failed", "user", u.Id.ToString(), new { username = u.Username, reason = WrongCodeReason(req.Code), ip = who.Ip }, ct: ct);
+            var s = await settings.Get<SecuritySettings>();
+            if (await CountFailure(db, s, u.Id)) await audit.Write(who, "auth.locked", "user", u.Id.ToString(), new { username = u.Username, ip = who.Ip });
+            await audit.Write(who, "auth.login_failed", "user", u.Id.ToString(), new { username = u.Username, reason = WrongCodeReason(req.Code), ip = who.Ip });
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
         }
         await db.Exec("update iam.users set failed_logins = 0 where id = @id", new { id = u.Id }, ct);
@@ -579,7 +595,7 @@ public sealed class AuthModule : IModule
         var proof = await ProveSecondFactor(db, protector, u.Id, row.Secret, req.Code, who.Ip, ct);
         if (proof is null)
         {
-            await FailedCheck(who, WrongCodeReason(req.Code), db, settings, sessions, audit, ct);
+            await FailedCheck(who, WrongCodeReason(req.Code), db, settings, sessions, audit);
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
         }
         string[] codes = [];
@@ -622,7 +638,7 @@ public sealed class AuthModule : IModule
             if (string.IsNullOrEmpty(req.Password)) throw ApiException.BadRequest("گذرواژهٔ حساب را وارد کنید.", "password_required");
             if (!await PasswordHasher.VerifyAsync(req.Password, row.Hash, ct))
             {
-                await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
+                await FailedCheck(who, "bad_password", db, settings, sessions, audit);
                 throw ApiException.BadRequest("گذرواژه درست نیست.", "bad_password");
             }
         }
@@ -630,13 +646,13 @@ public sealed class AuthModule : IModule
         if (string.IsNullOrWhiteSpace(req.Proof)) throw ApiException.BadRequest("کد برنامهٔ پیشین یا یک کد بازیابی را وارد کنید.", "proof_required");
         if (Totp.MatchStep(protector.Unprotect(row.Pending), req.Code, DateTime.UtcNow) is not { } step)
         {
-            await FailedCheck(who, "bad_new_mfa_code", db, settings, sessions, audit, ct);
+            await FailedCheck(who, "bad_new_mfa_code", db, settings, sessions, audit);
             throw ApiException.BadRequest("کد برنامهٔ تازه درست نیست.", "bad_code");
         }
         var proof = await ProveSecondFactor(db, protector, u.Id, row.Secret, req.Proof, who.Ip, ct);
         if (proof is null)
         {
-            await FailedCheck(who, WrongCodeReason(req.Proof), db, settings, sessions, audit, ct);
+            await FailedCheck(who, WrongCodeReason(req.Proof), db, settings, sessions, audit);
             throw ApiException.BadRequest("کد برنامهٔ پیشین یا کد بازیابی درست نیست.", "bad_proof");
         }
         // the new app's code just used is not accepted again
@@ -675,7 +691,7 @@ public sealed class AuthModule : IModule
             if (string.IsNullOrEmpty(password)) throw ApiException.BadRequest("گذرواژهٔ حساب را وارد کنید.", "password_required");
             if (!await PasswordHasher.VerifyAsync(password, row.Hash, ct))
             {
-                await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
+                await FailedCheck(who, "bad_password", db, settings, sessions, audit);
                 throw ApiException.BadRequest("گذرواژه درست نیست.", "bad_password");
             }
         }
@@ -683,7 +699,7 @@ public sealed class AuthModule : IModule
         var proof = await ProveSecondFactor(db, protector, u.Id, row.Secret, req.Code, who.Ip, ct);
         if (proof is null)
         {
-            await FailedCheck(who, WrongCodeReason(req.Code), db, settings, sessions, audit, ct);
+            await FailedCheck(who, WrongCodeReason(req.Code), db, settings, sessions, audit);
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
         }
         await db.Exec("update iam.users set mfa_enabled = false, mfa_secret = null, mfa_last_step = null, failed_logins = 0 where id = @id", new { id = u.Id }, ct);

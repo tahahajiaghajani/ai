@@ -717,7 +717,7 @@ internal sealed class AiScheduler : IDisposable
                     t.Failed++;
                     foreach (var item in batch)
                         if (item.Token.IsCancellationRequested) FinishCancelled(item, now, finished);
-                        else Finish(item, WorkOutcome.Error, AsCallerError(r.Error), now, finished);
+                        else GiveUp(item, r.Error, now, finished);
                     break;
                 default:
                     foreach (var item in batch) FinishCancelled(item, now, finished);
@@ -808,12 +808,19 @@ internal sealed class AiScheduler : IDisposable
     private static bool InTime(WorkItem item, SchedTarget t, DateTimeOffset now) =>
         item.Patience is not { } patience || t.Limiter.ClosedUntil - now <= patience;
 
-    /// <summary>No target is left that would take the call: it ends with the last error, or with the answer an earlier attempt
-    /// kept in case no other model has a better one (<see cref="WorkItem.HasResult"/>: a model that wrote nothing).</summary>
+    /// <summary>No target is left that would take the call, or no time: it ends with the last error, or with the answer an earlier
+    /// attempt kept in case no other model has a better one (<see cref="WorkItem.HasResult"/>: a model that wrote nothing). A
+    /// provider that refused the text itself is told all the same: the person can change it.</summary>
     private void GiveUp(WorkItem item, Exception? error, DateTimeOffset now, List<WorkItem> finished)
     {
-        if (item.HasResult) Finish(item, WorkOutcome.Ok, null, now, finished);
-        else Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+        if (!item.HasResult || error is AiUnavailableException { Reached: true })
+        {
+            Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+            return;
+        }
+        // (the use counted is that of the model whose answer it is, not of the one that failed after it)
+        if (item is ChatWork { Kept: { } kept }) (item.Provider, item.Model) = (kept.Provider, kept.Model);
+        Finish(item, WorkOutcome.Ok, null, now, finished);
     }
 
     /// <summary>What a caller hears of a provider that takes no call for a while.</summary>
@@ -863,6 +870,11 @@ internal sealed class AiScheduler : IDisposable
     {
         if (item.TimedOut)
         {
+            if (item.HasResult)
+            {
+                GiveUp(item, null, now, finished);
+                return;
+            }
             // the model took the call's time when the deadline came while it ran, after at least as long a run as the wait
             // before it; a call still waiting (also after an attempt the provider refused), or one that waited most of its
             // time and had just started, was not served in time: a busy queue

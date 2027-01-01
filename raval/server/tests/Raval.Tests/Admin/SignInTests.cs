@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.App;
 using Raval.Core.Auth;
@@ -222,6 +223,69 @@ public class LockoutTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal(401, await Login("lk_user", "wrong-pass"));
         Assert.Equal(1, await app.Db.Scalar<int>("select failed_logins from iam.users where id = @id", new { id }));
         Assert.Equal(200, await Login("lk_user", "Right-Pass-123"));
+    }
+
+    private Task<(int Counted, int Listed)> Guesses(Guid id) => app.Db.One<(int, int)>("""
+        select failed_logins, (select count(*)::int from core.audit_log where action in ('auth.login_failed', 'auth.check_failed') and object_id = u.id::text)
+        from iam.users u where id = @id
+        """, new { id });
+
+    /// <summary>Whoever hangs up once their guess was looked at, before they are told, is counted and listed all the same: a wrong
+    /// one would cost nothing otherwise.</summary>
+    [DbFact]
+    public async Task AGuessCountsThoughItsSenderHasLeft()
+    {
+        var id = await app.User("lk_left", password: "Right-Pass-123");
+        var inside = await app.Login("lk_left", "Right-Pass-123");
+        var guesses = new (HttpClient Client, string Path, object Body)[]
+        {
+            (app.CookieClient(), "/api/auth/login", new { username = "lk_left", password = "wrong-pass" }),
+            (inside, "/api/auth/change-password", new { current = "wrong-pass", @new = "Other-Pass-456" }),
+        };
+        for (var n = 0; n < guesses.Length; n++)
+        {
+            // someone else is writing to the account: the guess has been looked at and waits to be counted
+            await using var other = await app.Db.OpenAsync();
+            await using var tx = await other.BeginTransactionAsync();
+            await other.ExecuteAsync("select 1 from iam.users where id = @id for update", new { id }, tx);
+            using var left = new CancellationTokenSource();
+            var asked = guesses[n].Client.PostAsJsonAsync(guesses[n].Path, guesses[n].Body, left.Token);
+            Assert.True(await app.Eventually(() => app.Db.Scalar<bool>("""
+                select exists (select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%failed_logins%')
+                """)), "the guess waits to be counted");
+            await left.CancelAsync();
+            await tx.RollbackAsync();
+            try { using var r = await asked; }
+            catch (OperationCanceledException) { } // (the test server tells the sender once it is done with the request)
+            Assert.Equal((n + 1, n + 1), await Guesses(id));
+        }
+    }
+
+    [DbFact]
+    public async Task AGuessTheDirectoryRefusedCountsThoughItsSenderHasLeft()
+    {
+        await SignInKit.Directory(app);
+        app.Ldap.AddUser("lk_domain", "lk_domain", "Right-Pass-123");
+        var id = await SignInKit.DirectoryUser(app, "lk_domain");
+        CancellationTokenSource? left = null;
+        app.Ldap.Binding = user =>
+        {
+            if (!user.Contains("lk_domain")) return;
+            // the sender leaves while the directory looks at it
+            left!.Cancel();
+        };
+        try
+        {
+            for (var n = 1; n <= 5; n++)
+            {
+                using (left = new CancellationTokenSource())
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                        app.CookieClient().PostAsJsonAsync("/api/auth/login", new { username = "lk_domain", password = $"wrong-{n}" }, left.Token));
+                Assert.Equal((n % 5, n), await Guesses(id)); // (the fifth locks the account, and the count starts anew)
+            }
+        }
+        finally { app.Ldap.Binding = null; }
+        Assert.Equal(423, await Login("lk_domain", "Right-Pass-123"));
     }
 
     [DbFact]

@@ -237,28 +237,65 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         }, CancellationToken.None);
     }
 
+    private static object Daily => new { every = "day", at = Jalali.ToTehran(DateTime.UtcNow).AddMinutes(30).ToString("HH:mm", CultureInfo.InvariantCulture) };
+    private static object Monthly => new { every = "month", at = "09:00", jalaliDay = Jalali.Parts(DateTime.UtcNow.AddDays(20)).Day };
+
+    /// <summary>A report sent to them as they chose, its first run waiting in the queue.</summary>
+    private async Task<Guid> Scheduled(string title, object schedule, Guid[] people)
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var report = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title,
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } } },
+        }))["id"]!.ToString();
+        return (await analyst.PostJson($"/api/reports/{report}/schedules", new { schedule, recipients = people.Select(p => new { type = "user", id = p }).ToArray() }))["id"]!.GetValue<Guid>();
+    }
+
+    /// <summary>Cancels the run of the schedule's next time, in the queue.</summary>
+    private async Task<(Guid Job, DateTime At)> CancelRun(Guid schedule)
+    {
+        var before = await After(schedule);
+        Assert.Equal(1, before.Queued);
+        var job = await Db.Scalar<Guid>("select id from core.jobs where kind = @kind and payload->>'scheduleId' = @id and run_at = @at",
+            new { kind = ScheduleRunJob.KindName, id = schedule.ToString(), at = before.Next });
+        Assert.Equal(1, await fx.App.Services.GetRequiredService<JobQueue>().Cancel(job));
+        return (job, before.Next);
+    }
+
     [DbFact]
     public async Task ARunCancelledBeforeItsTimeIsNotQueuedAgainForIt()
     {
         var people = await Readers("early", 1);
-        var analyst = await fx.Client("rpt_analyst");
-        var report = (await analyst.PostJson("/api/reports", new
+        // in half an hour, and in weeks: by then the clean-up has deleted what was cancelled, and the round could not tell it from a
+        // run that was lost
+        foreach (var (title, schedule, days) in new[] { ("وام‌ها، لغوشده پیش از وقت", Daily, 1), ("وام‌ها، لغوشده هفته‌ها پیش از وقت", Monthly, 29) })
         {
-            workspaceId = S.Workspace, title = "وام‌ها، لغوشده پیش از وقت",
-            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } } },
-        }))["id"]!.ToString();
-        var at = Jalali.ToTehran(DateTime.UtcNow).AddMinutes(30).ToString("HH:mm", CultureInfo.InvariantCulture);
-        var schedule = (await analyst.PostJson($"/api/reports/{report}/schedules", new { schedule = new { every = "day", at }, recipients = new[] { new { type = "user", id = people[0] } } }))["id"]!.GetValue<Guid>();
-        var first = await After(schedule);
-        Assert.Equal(1, first.Queued);
-        var job = await Db.Scalar<Guid>("select id from core.jobs where kind = @kind and payload->>'scheduleId' = @id", new { kind = ScheduleRunJob.KindName, id = schedule.ToString() });
-        Assert.Equal(1, await fx.App.Services.GetRequiredService<JobQueue>().Cancel(job));
-        // (the round looks an hour ahead)
+            var id = await Scheduled(title, schedule, people);
+            var (job, at) = await CancelRun(id);
+            await Look();
+            var after = await After(id);
+            Assert.Equal(("skipped", 1), (after.Status, after.Queued));
+            Assert.InRange((after.Next - at).TotalDays, days, days == 1 ? 1 : 31);
+            Assert.Equal("cancelled", await Db.Scalar<string>("select status from core.jobs where id = @job", new { job }));
+        }
+        Assert.Equal([0], (await Deliveries(Guid.Empty, people)).Sent);
+    }
+
+    [DbFact]
+    public async Task ARunLeftOfAnEarlierTimeDoesNotStandForTheOneThatWasCancelled()
+    {
+        var people = await Readers("moved", 1);
+        // once a month, and then every day: the month's run stays in the queue, and will deliver nothing when its time comes
+        var id = await Scheduled("وام‌ها، ماهانه و بعد روزانه", Monthly, people);
+        await (await fx.Client("rpt_analyst")).PutJson($"/api/reports/schedules/{id}", new { schedule = Daily, recipients = people.Select(p => new { type = "user", id = p }).ToArray() });
+        var (_, at) = await CancelRun(id);
         await Look();
-        var after = await After(schedule);
-        Assert.Equal(("skipped", first.Next.AddDays(1), 1), (after.Status, after.Next, after.Queued));
-        Assert.Equal("cancelled", await Db.Scalar<string>("select status from core.jobs where id = @job", new { job }));
-        Assert.Equal([0], (await Deliveries(schedule, people)).Sent);
+        var after = await After(id);
+        Assert.Equal(("skipped", at.AddDays(1), 1), (after.Status, after.Next, after.Queued));
+        // and where nothing is missing the round changes nothing
+        await Look();
+        Assert.Equal(after, await After(id));
     }
 
     [DbFact]

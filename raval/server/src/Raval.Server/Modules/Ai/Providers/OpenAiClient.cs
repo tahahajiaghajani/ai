@@ -39,6 +39,8 @@ internal abstract record StreamEvent;
 /// <summary>Text of the answer; <see cref="Reasoning"/> = the model's hidden reasoning channel (not shown).</summary>
 internal sealed record TextEvent(string Text, bool Reasoning = false) : StreamEvent;
 internal sealed record UsageEvent(int PromptTokens, int CompletionTokens) : StreamEvent;
+/// <summary>The model has begun to answer: the first piece of its answer came, perhaps without a word yet, and was no error.</summary>
+internal sealed record BegunEvent : StreamEvent;
 
 public enum HealthState { Ready, Loading, Down }
 
@@ -253,6 +255,7 @@ internal sealed class OpenAiClient
             await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             using var reader = new StreamReader(stream, Encoding.UTF8);
             var data = new StringBuilder();
+            var begun = false;
             while (true)
             {
                 var line = await ReadLine(reader, stall, stallTimeout, ct).ConfigureAwait(false);
@@ -265,6 +268,8 @@ internal sealed class OpenAiClient
                     if (payload == "[DONE]") yield break;
                     ThrowGoogleError(payload, call.Model);
                     foreach (var e in ParseChunk(payload)) yield return e;
+                    if (!begun) yield return new BegunEvent();
+                    begun = true;
                     continue;
                 }
                 if (line.StartsWith(':')) continue;

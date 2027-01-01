@@ -142,10 +142,19 @@ one's own, where anybody who knows a name could keep its owner out (`Core/Auth/S
 `iam.sign_in_failures`): the policy's number of tries locks the name for the network they came from alone (an IPv4
 address, an IPv6 /64), twenty times as many from everywhere together lock it for all, never an emergency account.
 
-- A try is **taken before its password is looked at**, in one statement, and given back once the password was right (or was
-  not looked at after all): a hundred tries sent at once are looked at no more often than a hundred sent one by one.
+- A try is **taken before its password is looked at**, one of its network's and one of those all networks have together, and
+  given back once the password was right (or was not looked at after all): a hundred tries sent at once, from one network or
+  from many, are looked at no more often than a hundred sent one by one. So more people than the policy's tries who sign in
+  to one account with the right password at the very same moment, from one network, are not all let in: who comes too late is
+  told to try again, and a moment later gets in.
+- Who hangs up is counted as who waits for the answer: what a refused try leaves behind is written without the request's
+  token (on a server of one's own too, `AuthModule.CountFailure`), and a right password whose sender has left gives no tries
+  back, or the next answer would tell that one of the guesses was right.
 - The owner's sign-in gives back the tries of their own network only, or a stranger would learn from the others' lifting
-  that the name exists. An administrator's unlock or new password and `iam.reset_admin` lift them all.
+  that the name exists; of all networks together it gives back its own try, and lifts no lock but the one that try had set.
+  An administrator's unlock or new password and `iam.reset_admin` lift them all.
+- While a name is locked for all, the guesses at an emergency account are counted (by their network) only until that lock
+  ends: nobody else's are counted then, and the answers afterwards would tell which name it is.
 - Names that nobody has, and accounts whose password is not looked at, are counted alike, answered alike and take as long
   (`PasswordHasher.Nobody`).
 - Guesses at an emergency account from outside the allowed networks are counted apart (`SignInLock.FromOutside`), so the

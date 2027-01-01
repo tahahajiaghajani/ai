@@ -19,6 +19,8 @@ public sealed class FakeGoogle
     public ConcurrentDictionary<string, (int Status, string Error)> Refusals { get; } = new();
     /// <summary>Errors a model sends inside a stream that began with 200.</summary>
     public ConcurrentDictionary<string, string> StreamErrors { get; } = new();
+    /// <summary>Models whose answer breaks off after its first piece, which has no word yet.</summary>
+    public HashSet<string> BreaksOff { get; } = [];
     /// <summary>Models that do not know reasoning_effort.</summary>
     public HashSet<string> WithoutThinking { get; } = [];
     /// <summary>Schemas it cannot compile.</summary>
@@ -100,8 +102,21 @@ public sealed class FakeGoogle
         if (StreamErrors.TryGetValue(model, out var inside)) events = [JsonNode.Parse("[{\"error\": " + inside + "}]")!];
         else events.Add(new { choices = new[] { new { index = 0, delta = new { }, finish_reason = Endings.GetValueOrDefault(model, "stop") } } });
         events.Add(new { choices = Array.Empty<object>(), usage = new { prompt_tokens = 9, completion_tokens = 5, total_tokens = 400 } });
-        var text = string.Concat(events.Select(e => "data: " + (e is JsonNode n ? n.ToJsonString() : JsonSerializer.Serialize(e)) + "\n\n")) + "data: [DONE]\n\n";
-        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(text, Encoding.UTF8, "text/event-stream") };
+        if (BreaksOff.Contains(model)) events = [new { choices = new[] { new { index = 0, delta = new { role = "assistant" } } } }];
+        var text = string.Concat(events.Select(e => "data: " + (e is JsonNode n ? n.ToJsonString() : JsonSerializer.Serialize(e)) + "\n\n"));
+        if (!BreaksOff.Contains(model))
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(text + "data: [DONE]\n\n", Encoding.UTF8, "text/event-stream") };
+        var broken = new StreamContent(new Broken(Encoding.UTF8.GetBytes(text)));
+        broken.Headers.ContentType = new("text/event-stream");
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = broken };
+    }
+
+    /// <summary>A connection that gives these bytes and is then lost.</summary>
+    private sealed class Broken(byte[] bytes) : MemoryStream(bytes)
+    {
+        // (the other ways of reading it come down to this one)
+        public override int Read(byte[] buffer, int offset, int count) =>
+            base.Read(buffer, offset, count) is > 0 and var n ? n : throw new IOException("the connection was lost");
     }
 
     /// <param name="list">the compatible endpoint puts its errors in a list</param>

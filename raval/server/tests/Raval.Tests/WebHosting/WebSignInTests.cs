@@ -1,6 +1,9 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using Dapper;
 using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
@@ -25,11 +28,11 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
     private static string Address() => $"203.0.113.{Interlocked.Increment(ref _last)}";
 
     /// <summary>A sign-in from an address, as the host's proxy forwards it: the status, the code and the message.</summary>
-    private async Task<(int Status, string? Code, string? Title)> Try(string ip, string username, string password = "not-the-password", Container? at = null)
+    private async Task<(int Status, string? Code, string? Title)> Try(string ip, string username, string password = "not-the-password", Container? at = null, CancellationToken left = default)
     {
         var c = (at ?? web.One).Client();
         c.DefaultRequestHeaders.Add("X-Vercel-Forwarded-For", ip);
-        using var r = await c.PostAsJsonAsync("/api/auth/login", new { username, password });
+        using var r = await c.PostAsJsonAsync("/api/auth/login", new { username, password }, left);
         var body = await r.Content.ReadFromJsonAsync<JsonNode>();
         return ((int)r.StatusCode, body.Str("code"), body.Str("title"));
     }
@@ -89,6 +92,75 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
     }
 
     [DbFact]
+    public async Task NorThanAllNetworksHaveTogether()
+    {
+        var (person, networks) = (Name("person"), Enumerable.Range(0, 8).Select(_ => Address()).ToArray());
+        await web.Person(person);
+        await Tried(person, "0.0.0.0/0", 97);
+        var tries = await Task.WhenAll(networks.SelectMany(ip => new[] { Try(ip, person), Try(ip, person, at: web.Two) }));
+        Assert.Equal((3, 13), (tries.Count(t => t.Status == 401), tries.Count(t => t.Status == 423)));
+        Assert.Equal(100, await Failures(person, "0.0.0.0/0"));
+        // (one of them was the last; who came after it has made no try)
+        Assert.Equal((3, 1), ((await Task.WhenAll(networks.Select(ip => Failures(person, ip)))).Sum(), (await Task.WhenAll(networks.Select(ip => Audited("auth.locked", ip)))).Sum()));
+    }
+
+    [DbFact]
+    public async Task AGuessIsListedThoughItsSenderHasLeft()
+    {
+        var (person, ip) = (Name("person"), Address());
+        await web.Person(person);
+        // someone else is writing to the count of this network's tries: the guess has been looked at and waits to be listed
+        await using var other = await web.Db.OpenAsync();
+        await using var tx = await other.BeginTransactionAsync();
+        await other.ExecuteAsync("insert into iam.sign_in_failures (username, network, failures, counts_until) values ('', @ip::cidr, 0, now() + interval '5 minutes')", new { ip }, tx);
+        using var left = new CancellationTokenSource();
+        var asked = Try(ip, person, left: left.Token);
+        await WebApp.Soon(() => web.Db.Scalar<bool>("""
+            select exists (select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%sign_in_failures%')
+            """), "the guess waits to be listed");
+        await left.CancelAsync();
+        await tx.CommitAsync();
+        try { await asked; }
+        catch (OperationCanceledException) { } // (the test server tells the sender once it is done with the request)
+        Assert.Equal((1, 1, 1), (await Audited("auth.login_failed", ip), await Failures(person, ip), await Failures(person, "0.0.0.0/0")));
+    }
+
+    [DbFact]
+    public async Task TheRightPasswordOfSomeoneWhoHasLeftGivesNoTriesBack()
+    {
+        var (person, ip) = (Name("person"), Address());
+        var id = await web.Person(person);
+        // (so many rounds that a look at it takes a while, in which its sender leaves)
+        const int rounds = 2_000_000;
+        var (salt, clock) = (new byte[16], Stopwatch.StartNew());
+        var hash = Rfc2898DeriveBytes.Pbkdf2(WebApp.Password, salt, rounds, HashAlgorithmName.SHA512, 32);
+        var look = clock.Elapsed;
+        await web.Db.Exec("update iam.users set password_hash = @hash where id = @id",
+            new { id, hash = $"pbkdf2$sha512${rounds}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}" });
+        int? tries = 4;
+        var answered = 0;
+        for (var i = 0; i < 10 && tries != 5; i++)
+        {
+            await web.Db.Exec("delete from iam.sign_in_failures where username = @person", new { person });
+            await Tried(person, ip, 4);
+            using var left = new CancellationTokenSource();
+            var asked = Try(ip, person, WebApp.Password, left: left.Token);
+            await WebApp.Soon(async () => await Failures(person, ip) != 4, "the try is taken");
+            await Task.Delay(look / 4);
+            await left.CancelAsync();
+            try { await asked; }
+            catch (OperationCanceledException) { } // (the test server tells the sender once it is done with the request)
+            // (still four: the line was long, and it was not looked at. None: it was answered before they left, and there is a session)
+            tries = await Failures(person, ip);
+            if (tries is null) Assert.Equal(++answered, await web.Db.Scalar<int>("select count(*)::int from iam.sessions where user_id = @id", new { id }));
+        }
+        // as after five wrong ones: whoever hangs up after each guess does not see by the next answer that a right one was among them
+        Assert.Equal(5, tries);
+        Assert.Equal(423, (await Try(ip, person)).Status);
+        Assert.Equal(200, await SignIn(Address(), person));
+    }
+
+    [DbFact]
     public async Task TheRightPasswordGivesItsNetworkTheTriesBack()
     {
         var (person, careful, ip) = (Name("person"), Name("careful"), Address());
@@ -104,6 +176,14 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
             Assert.Null(await Failures(name, ip));
             Assert.Equal(4, await Failures(name, "0.0.0.0/0")); // what came from everywhere goes on counting
         }
+        // the last try of all networks together is given back too: it has locked the name for nobody
+        var last = Name("last");
+        await web.Person(last);
+        await Tried(last, "0.0.0.0/0", 99);
+        Assert.Equal(200, await SignIn(ip, last));
+        Assert.Equal(99, await Failures(last, "0.0.0.0/0"));
+        Assert.Equal(401, (await Try(Address(), last)).Status);
+        Assert.Equal(423, await SignIn(ip, last));
     }
 
     [DbFact]
@@ -208,6 +288,53 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
         Assert.Equal(await Try(Address(), person), await Try(Address(), emergency));
         Assert.Equal(200, await SignIn(Address(), emergency));
         Assert.Equal(423, (await Try(Address(), emergency)).Status); // (nor by its sign-in)
+    }
+
+    [DbFact]
+    public async Task ALockForAllEndsAlikeForEveryName()
+    {
+        var (person, emergency, ip) = (Name("person"), Name("glass"), Address());
+        await web.Person(person);
+        var glass = await web.Person(emergency);
+        await web.Db.Exec("update iam.users set emergency = true where id = @glass", new { glass });
+        var names = new[] { person, Name("nobody"), emergency };
+        await web.Db.Exec("""
+            insert into iam.sign_in_failures (username, network, failures, counts_until, locked_until)
+            select name, '0.0.0.0/0', 100, now() + interval '1 minute', now() + interval '5 minutes' from unnest(@names) name
+            """, new { names });
+        // one network guesses at each of them meanwhile: only the emergency account's guesses are looked at
+        async Task<List<int>> Guess(string name)
+        {
+            var got = new List<int>();
+            for (var i = 0; i < 5; i++) got.Add((await Try(ip, name)).Status);
+            return got;
+        }
+        Assert.All(await Task.WhenAll(names.Select(Guess)), got => Assert.Equal([423, 423, 423, 423, 423], got));
+        Assert.Equal(5, await Failures(emergency, ip));
+        // the lock has run out: what was counted under it is over as well, or its answer would tell which name is the emergency account
+        await web.Db.Exec("""
+            update iam.sign_in_failures set counts_until = counts_until - interval '6 minutes', locked_until = locked_until - interval '6 minutes' where username = any(@names)
+            """, new { names });
+        Assert.Equal([401, 401, 401], (await Task.WhenAll(names.Select(n => Try(ip, n)))).Select(t => t.Status));
+    }
+
+    [DbFact]
+    public async Task AnAccountLockedByWrongCodesIsAnsweredLikeANameLockedForAll()
+    {
+        var (person, other) = (Name("person"), Name("nobody"));
+        var id = await web.Person(person);
+        await web.Db.Exec("update iam.users set locked_until = now() + interval '5 minutes' where id = @id", new { id });
+        await web.Db.Exec("""
+            insert into iam.sign_in_failures (username, network, failures, counts_until, locked_until) values (@other, '0.0.0.0/0', 100, now() + interval '1 minute', now() + interval '5 minutes')
+            """, new { other });
+        foreach (var name in new[] { person, other })
+        {
+            var clock = Stopwatch.StartNew();
+            var answer = await Try(Address(), name);
+            Assert.Equal((423, "locked", SignInLock.Closed().Message), (answer.Status, answer.Code, answer.Title));
+            // (300 ms at least, as the clocks count them: the time of the answer tells nobody which of the two exists)
+            Assert.True(clock.ElapsedMilliseconds >= 250, $"{(name == person ? "the account" : "the name")}: answered after {clock.ElapsedMilliseconds} ms");
+        }
     }
 
     [DbFact]

@@ -950,8 +950,9 @@ public static class ReportRecipients
     }
 }
 
-/// <summary>Safety net (every 15 minutes): due schedules and data alerts whose job went missing are queued again; a schedule whose
-/// run was given up goes on to its next time (<see cref="ReportStore.PassedOver"/>).</summary>
+/// <summary>Safety net (every 15 minutes): schedules and due data alerts whose job went missing are queued again; a schedule whose
+/// run was given up goes on to its next time (<see cref="ReportStore.PassedOver"/>) — however far off that time was: looked at only
+/// when it comes, a run cancelled weeks before would be gone from the queue's history, and be queued again.</summary>
 public sealed class ScheduleTickJob(Db db, ReportStore store, AlertStore alerts) : IJobHandler
 {
     public const string KindName = "reports.schedules.tick";
@@ -962,8 +963,11 @@ public sealed class ScheduleTickJob(Db db, ReportStore store, AlertStore alerts)
     {
         var due = await db.Query<(Guid Id, DateTime NextRunAt)>("""
             select s.id, s.next_run_at from rpt.schedules s
-            where s.enabled and s.next_run_at is not null and s.next_run_at < now() + interval '1 hour'
-              and not exists (select 1 from core.jobs j where j.kind = 'reports.schedule.run' and j.status in ('queued', 'running') and j.payload->>'scheduleId' = s.id::text)
+            where s.enabled and s.next_run_at is not null
+              -- (the run of this time, as ReportStore.SameTime tells it: one left of a time the schedule had before delivers nothing)
+              and not exists (select 1 from core.jobs j where j.kind = 'reports.schedule.run' and j.status in ('queued', 'running') and j.payload->>'scheduleId' = s.id::text
+                                and abs(extract(epoch from core.try_timestamptz(j.payload->>'runAt') - s.next_run_at)) <= 60)
+            order by s.next_run_at, s.id
             limit 200
             """, ct: ct);
         var n = 0;

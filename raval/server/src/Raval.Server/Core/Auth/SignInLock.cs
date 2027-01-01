@@ -13,9 +13,9 @@ namespace Raval.Core.Auth;
 /// at once stays slow — but for an emergency account, which nobody may keep shut from outside (<see cref="EmergencyAccess"/>)
 /// and whose sealed password is too long to guess.
 /// <para>
-/// A try is taken before its password is looked at and given back once it was right: checking one takes a while, and tries
-/// counted afterwards would, sent all at once, all be let through — a single address could make the many that lock a name for
-/// everyone. A name that no account has is counted and locked like any other, and neither a lock nor its end tells a stranger
+/// A try is taken before its password is looked at, of its network's tries and of those all networks have together, and given
+/// back once it was right: checking one takes a while, and tries counted afterwards would, sent all at once, all be let
+/// through. A name that no account has is counted and locked like any other, and neither a lock nor its end tells a stranger
 /// that somebody signed in: the owner's sign-in ends the count of the network they are in alone.
 /// </para>
 /// What takes more than a guess to get wrong counts for the account as it does everywhere (<see cref="AuthModule"/>): a two-step
@@ -43,21 +43,28 @@ internal static class SignInLock
 
     /// <summary>A network's try at a name.</summary>
     /// <param name="Taken">the password may be looked at; not when the network has none left, or the name is locked for all</param>
-    /// <param name="Last">the network's last: unless its password is right, it has locked the name there</param>
-    /// <param name="Everywhere">the name is locked for all networks: only an emergency account is let through, and a wrong
-    /// password of it is answered as that of any other name is then</param>
-    internal sealed record Try(bool Taken, bool Last, bool Everywhere);
+    /// <param name="Here">the network's last: unless its password is right, it has locked the name there</param>
+    /// <param name="All">the last of all networks together: unless its password is right, it has locked the name for all</param>
+    /// <param name="Everywhere">the name was locked for all networks before it: only an emergency account is let through then, and
+    /// a wrong password of it is answered as that of any other name</param>
+    internal sealed record Try(bool Taken, bool Here = false, bool All = false, bool Everywhere = false)
+    {
+        public bool Locks => Here || All;
+    }
 
-    /// <summary>Takes one of the tries a network has for a name (one statement: of however many at once, no more get through).</summary>
+    /// <summary>Takes one of the tries a network has for a name, and one of those all networks have together (one statement on one
+    /// row each: of however many at once, no more get through).</summary>
     public static async Task<Try> Take(Db db, SecuritySettings s, string username, string? ip, bool emergency, CancellationToken ct)
     {
-        if (s.LockoutThreshold <= 0) return new(true, false, false);
-        var (everywhere, last) = await db.One<(bool, bool?)>($"""
+        if (s.LockoutThreshold <= 0) return new(true);
+        // (what an emergency account's network tries while the name is locked for all is forgotten with that lock: nobody else's is
+        // counted then, and a stranger must not see afterwards which name it was)
+        var (until, here) = await db.One<(DateTime?, bool?)>($"""
             with everywhere as (
-              select exists(select 1 from iam.sign_in_failures where username = {Name} and network = '0.0.0.0/0' and locked_until > now()) as locked
+              select max(locked_until) as until from iam.sign_in_failures where username = {Name} and network = '0.0.0.0/0' and locked_until > now()
             ), taken as (
               insert into iam.sign_in_failures as f (username, network, counts_until)
-              select {Name}, {Network}, now() + make_interval(mins => @minutes) from everywhere where not locked or @emergency
+              select {Name}, {Network}, least(now() + make_interval(mins => @minutes), until) from everywhere where until is null or @emergency
               on conflict (username, network) do update set
                 failures = case when f.counts_until > now() then f.failures + 1 else 1 end,
                 counts_until = case when f.counts_until > now() then f.counts_until else excluded.counts_until end,
@@ -65,32 +72,54 @@ internal static class SignInLock
               where f.locked_until is null or f.locked_until <= now()
               returning f.locked_until is not null as last
             )
-            select locked, (select last from taken) from everywhere
+            select until, (select last from taken) from everywhere
             """, new { username, ip, emergency, minutes = s.LockoutMinutes, tries = s.LockoutThreshold }, ct);
-        return new(last is not null, last is true, everywhere);
-    }
-
-    /// <summary>Counts the wrong password of a taken try toward the lock for all networks; true when it set that lock.</summary>
-    public static async Task<bool> Failed(Db db, SecuritySettings s, string username, CancellationToken ct) =>
-        s.LockoutThreshold > 0 && await db.Scalar<bool>($"""
+        if (here is not { } lastHere) return new(false, Everywhere: until is not null);
+        if (until is not null) return new(true, Here: lastHere, Everywhere: true);
+        // (without the request's token: one who leaves now has both given back)
+        var all = await db.Scalar<bool?>($"""
             insert into iam.sign_in_failures as f (username, network, counts_until)
             values ({Name}, '0.0.0.0/0', now() + make_interval(mins => @minutes))
             on conflict (username, network) do update set
               failures = case when f.counts_until > now() then f.failures + 1 else 1 end,
               counts_until = case when f.counts_until > now() then f.counts_until else excluded.counts_until end,
-              locked_until = case when f.locked_until > now() then f.locked_until
-                                  when f.counts_until > now() and f.failures + 1 >= @all then excluded.counts_until end
-            returning coalesce(f.locked_until = now() + make_interval(mins => @minutes), false)
-            """, new { username, minutes = s.LockoutMinutes, all = s.LockoutThreshold * Everywhere }, ct);
+              locked_until = case when f.counts_until > now() and f.failures + 1 >= @all then excluded.counts_until end
+            where f.locked_until is null or f.locked_until <= now()
+            returning f.locked_until is not null
+            """, new { username, minutes = s.LockoutMinutes, all = s.LockoutThreshold * Everywhere });
+        if (all is { } last) return new(true, Here: lastHere, All: last);
+        // (tries from other networks have taken the last of them meanwhile)
+        var late = new Try(emergency, Here: lastHere, Everywhere: true);
+        if (!emergency) await Back(db, username, ip, late);
+        return late;
+    }
 
     /// <summary>The password was right: the network's tries at this name start anew.</summary>
-    public static Task Passed(Db db, string username, string? ip) =>
-        db.Exec($"delete from iam.sign_in_failures where username = {Name} and network = {Network}", new { username, ip });
+    public static async Task Passed(Db db, string username, string? ip, Try tried)
+    {
+        await db.Exec($"delete from iam.sign_in_failures where username = {Name} and network = {Network}", new { username, ip });
+        await BackToAll(db, username, tried);
+    }
 
     /// <summary>Gives back a try whose password was not looked at after all (the server was too busy, the person left).</summary>
-    public static Task Back(Db db, string username, string? ip) => db.Exec($"""
-        update iam.sign_in_failures set failures = failures - 1, locked_until = null where username = {Name} and network = {Network} and failures > 0
-        """, new { username, ip });
+    public static async Task Back(Db db, string username, string? ip, Try tried)
+    {
+        await db.Exec($"""
+            update iam.sign_in_failures set failures = failures - 1, locked_until = null where username = {Name} and network = {Network} and failures > 0
+            """, new { username, ip });
+        await BackToAll(db, username, tried);
+    }
+
+    /// <summary>All networks together have this try back, and the lock it set is lifted. One that another try set stays: a stranger
+    /// would see by its end that somebody has signed in.</summary>
+    private static async Task BackToAll(Db db, string username, Try tried)
+    {
+        if (tried.Everywhere) return; // (it took none of them)
+        await db.Exec($"""
+            update iam.sign_in_failures set failures = failures - 1, locked_until = case when not @last then locked_until end
+            where username = {Name} and network = '0.0.0.0/0' and failures > 0
+            """, new { username, last = tried.All });
+    }
 
     /// <summary>Counts a refused sign-in of this network, whatever the name: how many there were within the lockout's minutes.</summary>
     public static Task<int> FromHere(Db db, SecuritySettings s, string? ip, CancellationToken ct) => Count(db, s, "", Network, ip, ct);
