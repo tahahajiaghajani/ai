@@ -189,9 +189,8 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         {
             // the model said nothing (its thinking took all its room, or the provider held the answer back without saying so).
             // Another model may have a word. Without one, whoever watches is told; who reads the whole answer gets it as it is
-            // and knows what it is worth: a prompt may ask for nothing, a job asks again later, JSON is asked for once more (but
-            // not after another model has failed: no JSON is an empty text, and the second round would find the same)
-            if (!item.Visible && request.JsonSchema is null) item.SetResult(result);
+            // and knows what it is worth: a prompt may ask for nothing, JSON and a document's summary are asked for once more
+            if (!item.Visible) item.SetResult(result);
             var nothing = new AiUnavailableException("مدل پاسخی ننوشت؛ دوباره تلاش کنید یا متن را کوتاه‌تر کنید.");
             if (Another(item, conn.TargetId)) return ExecResult.Fallback(nothing);
             if (item.Visible) return ExecResult.Failed(nothing);

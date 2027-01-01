@@ -389,15 +389,22 @@ public class GoogleConnectionTests(AiTestApp app) : IClassFixture<AiTestApp>
         await app.FlushUsage();
         Assert.Equal((Chain[0], "ok"), await app.Database.Db.One<(string, string)>("select model, status from ai.usage where user_id = @person", new { person }));
 
-        // where JSON is asked for an empty text is none: the next model's refusal is told, and nothing asked a second time
+        // where JSON is asked for an empty text is none: the next model's refusal is told, and nothing asked a second time (it would
+        // be refused again)
         google.Chats.Clear();
         var schema = JsonNode.Parse("""{"type": "object", "properties": {"a": {"type": "string"}}}""")!;
         var refused = await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.ChatJson([ChatMessage.User("سلام")], schema, new AiCaller(person, "assistant")));
         Assert.Contains("نپذیرفت", refused.Message);
         Assert.DoesNotContain(Chain[0], google.Asked.Skip(1));
+        // one that merely fails has refused nothing: the first is asked once more, as where there is no other, and has an answer now
+        google.Chats.Clear();
+        foreach (var m in Chain[1..]) google.Refusals[m] = (500, """{"code": 500, "message": "boom", "status": "INTERNAL"}""");
+        google.Reply = body => body["model"]!.GetValue<string>() == Chain[0] && google.Asked.Count(m => m == Chain[0]) > 1 ? """{"a": "ب"}""" : "";
+        Assert.Equal("ب", (await app.Ai.ChatJson([ChatMessage.User("سلام")], schema, new AiCaller(person, "assistant")))["a"]!.ToString());
 
         // and what the rules of the next refuse is told to whoever can change the text
         google.Refusals.Clear();
+        google.Reply = body => body["model"]!.GetValue<string>() == Chain[0] ? "" : "پاسخ";
         google.Endings[Chain[1]] = "content_filter";
         Assert.Contains("محتوای آن را نپذیرفت", (await Assert.ThrowsAsync<AiUnavailableException>(() => Ask())).Message);
     }

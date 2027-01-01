@@ -76,17 +76,28 @@ internal static class SignInLock
             """, new { username, ip, emergency, minutes = s.LockoutMinutes, tries = s.LockoutThreshold }, ct);
         if (here is not { } lastHere) return new(false, Everywhere: until is not null);
         if (until is not null) return new(true, Here: lastHere, Everywhere: true);
-        // (without the request's token: one who leaves now has both given back)
-        var all = await db.Scalar<bool?>($"""
-            insert into iam.sign_in_failures as f (username, network, counts_until)
-            values ({Name}, '0.0.0.0/0', now() + make_interval(mins => @minutes))
-            on conflict (username, network) do update set
-              failures = case when f.counts_until > now() then f.failures + 1 else 1 end,
-              counts_until = case when f.counts_until > now() then f.counts_until else excluded.counts_until end,
-              locked_until = case when f.counts_until > now() and f.failures + 1 >= @all then excluded.counts_until end
-            where f.locked_until is null or f.locked_until <= now()
-            returning f.locked_until is not null
-            """, new { username, minutes = s.LockoutMinutes, all = s.LockoutThreshold * Everywhere });
+        bool? all;
+        try
+        {
+            // (without the request's token: one who leaves now has both given back)
+            all = await db.Scalar<bool?>($"""
+                insert into iam.sign_in_failures as f (username, network, counts_until)
+                values ({Name}, '0.0.0.0/0', now() + make_interval(mins => @minutes))
+                on conflict (username, network) do update set
+                  failures = case when f.counts_until > now() then f.failures + 1 else 1 end,
+                  counts_until = case when f.counts_until > now() then f.counts_until else excluded.counts_until end,
+                  locked_until = case when f.counts_until > now() and f.failures + 1 >= @all then excluded.counts_until end
+                where f.locked_until is null or f.locked_until <= now()
+                returning f.locked_until is not null
+                """, new { username, minutes = s.LockoutMinutes, all = s.LockoutThreshold * Everywhere });
+        }
+        catch
+        {
+            // (too busy for the second: no password is looked at, and the network has its try back, if the database takes that)
+            try { await Back(db, username, ip, new Try(false, Everywhere: true)); }
+            catch { }
+            throw;
+        }
         if (all is { } last) return new(true, Here: lastHere, All: last);
         // (tries from other networks have taken the last of them meanwhile)
         var late = new Try(emergency, Here: lastHere, Everywhere: true);

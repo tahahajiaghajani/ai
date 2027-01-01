@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
-using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.AspNetCore.Http.Metadata;
@@ -125,39 +124,50 @@ public class WebSignInTests(WebApp web) : IClassFixture<WebApp>
         Assert.Equal((1, 1, 1), (await Audited("auth.login_failed", ip), await Failures(person, ip), await Failures(person, "0.0.0.0/0")));
     }
 
+    /// <summary>Whoever hangs up after each guess sees by the next one's answer that a right one was among them; so does the audit
+    /// log, which says who signed in.</summary>
     [DbFact]
-    public async Task TheRightPasswordOfSomeoneWhoHasLeftGivesNoTriesBack()
+    public async Task TheSignInOfSomeoneWhoHasLeftIsFinished()
     {
         var (person, ip) = (Name("person"), Address());
         var id = await web.Person(person);
-        // (so many rounds that a look at it takes a while, in which its sender leaves)
-        const int rounds = 2_000_000;
-        var (salt, clock) = (new byte[16], Stopwatch.StartNew());
-        var hash = Rfc2898DeriveBytes.Pbkdf2(WebApp.Password, salt, rounds, HashAlgorithmName.SHA512, 32);
-        var look = clock.Elapsed;
-        await web.Db.Exec("update iam.users set password_hash = @hash where id = @id",
-            new { id, hash = $"pbkdf2$sha512${rounds}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}" });
-        int? tries = 4;
-        var answered = 0;
-        for (var i = 0; i < 10 && tries != 5; i++)
+        await Tried(person, ip, 4);
+        // someone else is writing to the account: the password was right, and there is no session yet
+        await using var other = await web.Db.OpenAsync();
+        await using var tx = await other.BeginTransactionAsync();
+        await other.ExecuteAsync("select 1 from iam.users where id = @id for update", new { id }, tx);
+        using var left = new CancellationTokenSource();
+        var asked = Try(ip, person, WebApp.Password, left: left.Token);
+        await WebApp.Soon(() => web.Db.Scalar<bool>("""
+            select exists (select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%last_login_at%')
+            """), "the sign-in waits for the account");
+        await left.CancelAsync();
+        await tx.RollbackAsync();
+        try { await asked; }
+        catch (OperationCanceledException) { } // (the test server tells the sender once it is done with the request)
+        Assert.Null(await Failures(person, ip));
+        Assert.Equal((1, 1), await web.Db.One<(int, int)>("""
+            select (select count(*)::int from iam.sessions where user_id = @id), (select count(*)::int from core.audit_log where action = 'auth.login' and object_id = @id::text)
+            """, new { id }));
+    }
+
+    [DbFact]
+    public async Task ATryTheDatabaseIsTooBusyForIsGivenBack()
+    {
+        var (person, ip) = (Name("person"), Address());
+        await web.Person(person);
+        await web.Db.Exec("""
+            create function iam.too_busy() returns trigger language plpgsql as $$ begin raise exception 'sorry, too many clients already' using errcode = '53300'; end $$
+            """);
+        // (it takes the network's try, and then not the one of all networks together)
+        await web.Db.Exec("create trigger too_busy before insert on iam.sign_in_failures for each row when (new.network = '0.0.0.0/0') execute function iam.too_busy()");
+        try
         {
-            await web.Db.Exec("delete from iam.sign_in_failures where username = @person", new { person });
-            await Tried(person, ip, 4);
-            using var left = new CancellationTokenSource();
-            var asked = Try(ip, person, WebApp.Password, left: left.Token);
-            await WebApp.Soon(async () => await Failures(person, ip) != 4, "the try is taken");
-            await Task.Delay(look / 4);
-            await left.CancelAsync();
-            try { await asked; }
-            catch (OperationCanceledException) { } // (the test server tells the sender once it is done with the request)
-            // (still four: the line was long, and it was not looked at. None: it was answered before they left, and there is a session)
-            tries = await Failures(person, ip);
-            if (tries is null) Assert.Equal(++answered, await web.Db.Scalar<int>("select count(*)::int from iam.sessions where user_id = @id", new { id }));
+            for (var i = 0; i < 6; i++) Assert.Equal(503, (await Try(ip, person, WebApp.Password)).Status);
         }
-        // as after five wrong ones: whoever hangs up after each guess does not see by the next answer that a right one was among them
-        Assert.Equal(5, tries);
-        Assert.Equal(423, (await Try(ip, person)).Status);
-        Assert.Equal(200, await SignIn(Address(), person));
+        finally { await web.Db.Exec("drop function iam.too_busy cascade"); }
+        Assert.Equal(0, await Failures(person, ip));
+        Assert.Equal(200, await SignIn(ip, person));
     }
 
     [DbFact]

@@ -688,7 +688,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     private static string RunKey(Guid scheduleId, DateTime runAt) => $"rpt-schedule:{scheduleId}:{runAt.Ticks.ToString(CultureInfo.InvariantCulture)}";
 
     /// <summary>Whether the schedule's time is the one of a run (or as good as: a time read back from a payload).</summary>
-    internal static bool SameTime(DateTime? next, DateTime runAt) => next is { } at && Math.Abs((at - runAt).TotalSeconds) <= 60;
+    internal static bool SameTime(DateTime? next, DateTime runAt) => next is { } at && Math.Abs((at - runAt).TotalSeconds) < 60;
 
     internal const string GivenUp = "ساخت یا ارسال این گزارش پس از چند بار تلاش ناتمام ماند؛ علت در «صف کارها» آمده است.";
 
@@ -966,7 +966,7 @@ public sealed class ScheduleTickJob(Db db, ReportStore store, AlertStore alerts)
             where s.enabled and s.next_run_at is not null
               -- (the run of this time, as ReportStore.SameTime tells it: one left of a time the schedule had before delivers nothing)
               and not exists (select 1 from core.jobs j where j.kind = 'reports.schedule.run' and j.status in ('queued', 'running') and j.payload->>'scheduleId' = s.id::text
-                                and abs(extract(epoch from core.try_timestamptz(j.payload->>'runAt') - s.next_run_at)) <= 60)
+                                and abs(extract(epoch from core.try_timestamptz(j.payload->>'runAt') - s.next_run_at)) < 60)
             order by s.next_run_at, s.id
             limit 200
             """, ct: ct);

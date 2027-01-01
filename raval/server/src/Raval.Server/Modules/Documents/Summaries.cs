@@ -120,7 +120,7 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
                 // the whole document fits one call
                 if (await BatchText(vid, state.Plan[0], ct) is not { } whole) return Restart(job);
                 var r = await Ask(WholePrompt, $"نام سند: {title}\n\nمتن سند:\n<<<\n{QueryText.Neutralize(whole.Text)}\n>>>", SummaryTokens, caller, ct);
-                return await Save(documentId, vid, state, r, ct);
+                return await Save(job, documentId, vid, state, r, ct);
             }
             // partial summaries that piled up are merged first (the lowest level first)
             while (Due(state) is { } due)
@@ -156,7 +156,7 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
             }
             // the summary of the whole, from the partial summaries of all its parts
             var final = await Ask(FinalPrompt, Parts(title, All(state)), SummaryTokens, caller, ct);
-            return await Save(documentId, vid, state, final, ct);
+            return await Save(job, documentId, vid, state, final, ct);
         }
         // nothing summarised yet: as without a model
         catch (AiUnavailableException e) when (state.Calls == 0) { return JobOutcome.Done(new JsonObject { ["skipped"] = "chat unavailable", ["error"] = e.Message }); }
@@ -178,11 +178,12 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
     private async Task<ChatResult> Ask(string system, string user, int maxTokens, AiCaller caller, CancellationToken ct) =>
         await ai.Chat(new ChatRequest { Messages = [ChatMessage.System(system), ChatMessage.User(user)], MaxTokens = maxTokens, Temperature = 0.2 }, caller, ct);
 
-    private async Task<JobOutcome> Save(Guid documentId, Guid vid, State state, ChatResult r, CancellationToken ct)
+    private async Task<JobOutcome> Save(JobContext job, Guid documentId, Guid vid, State state, ChatResult r, CancellationToken ct)
     {
         var summary = r.Content.Trim();
+        // (asked for once more first: the model may have a word then, or another one that was busy or too slow this time)
         if (summary.Length == 0)
-            return state.Plan.Count == 1 ? JobOutcome.Done(new JsonObject { ["skipped"] = "empty" }) : JobOutcome.Retry("مدل خلاصهٔ کل سند را ننوشت.");
+            return state.Plan.Count == 1 && job.Attempt > 1 ? JobOutcome.Done(new JsonObject { ["skipped"] = "empty" }) : JobOutcome.Retry("مدل خلاصهٔ کل سند را ننوشت.");
         await db.Exec("update docs.documents set summary = @summary, summary_version_id = @vid, summary_at = now() where id = @documentId",
             new { summary = summary.Length > 4000 ? summary[..4000] : summary, vid, documentId }, ct);
         return JobOutcome.Done(new JsonObject { ["model"] = r.Model, ["parts"] = state.Plan.Count, ["calls"] = state.Calls + 1 });

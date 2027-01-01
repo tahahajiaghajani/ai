@@ -251,9 +251,10 @@ public sealed class AuthModule : IModule
         else return await Fail("unknown_user", u?.Id);
         if (tried is not null)
         {
-            // (who has left gets neither a session nor their tries back: whoever hangs up after each guess would see by the next
-            // one's answer that a right one was among them)
-            ct.ThrowIfCancellationRequested();
+            // (from here on the sign-in is finished though its sender may have left: half done it would give the network its tries
+            // back and leave neither a session nor a line in the audit log, and whoever hangs up after each guess would see by the
+            // next one's answer, and nobody else, that a right one was among them)
+            ct = always;
             await SignInLock.Passed(db, username, ip, tried);
         }
 

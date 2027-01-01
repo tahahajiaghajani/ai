@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Raval.Core.Ai;
 using Raval.Core.Resources;
@@ -91,9 +92,9 @@ public class SchedulerTests
     private static readonly Guid[] Users = Enumerable.Range(1, 10).Select(i => new Guid($"00000000-0000-0000-0000-0000000000{i:D2}")).ToArray();
 
     private ChatWork Chat(int user, AiPriority priority = AiPriority.Interactive, long cost = 2048, string target = "t1", TimeSpan? timeout = null,
-        CancellationToken ct = default, List<AiQueueStatus>? statuses = null, params string[] fallback)
+        CancellationToken ct = default, List<AiQueueStatus>? statuses = null, JsonObject? schema = null, params string[] fallback)
     {
-        var w = new ChatWork(new ChatRequest { Messages = [ChatMessage.User("q")] }, AiCapability.Chat, new AiCaller(Users[user], "test", priority), cost,
+        var w = new ChatWork(new ChatRequest { Messages = [ChatMessage.User("q")], JsonSchema = schema }, AiCapability.Chat, new AiCaller(Users[user], "test", priority), cost,
             timeout ?? TimeSpan.FromMinutes(5), visible: false, ct)
         {
             Candidates = [new Candidate(target, 0), .. fallback.Select((f, i) => new Candidate(f, i + 1))],
@@ -1298,6 +1299,11 @@ public class SchedulerTests
         _s.Enqueue(late);
         await Wait.Until(() => late.IsFinished, what: "deadline");
         Assert.Equal((WorkOutcome.Ok, "provider a", "model-a"), (late.Outcome, late.Provider, late.Model));
+        // where JSON is asked for an empty text is none, and no time is left to ask once more
+        var json = Chat(1, target: "a", timeout: TimeSpan.FromSeconds(1), schema: new JsonObject(), fallback: ["b"]);
+        _s.Enqueue(json);
+        await Wait.Until(() => json.IsFinished, what: "deadline of the JSON");
+        Assert.Equal(WorkOutcome.Timeout, json.Outcome);
         // a call an administrator ends is over all the same
         var stopped = Chat(2, target: "a", fallback: ["b"]);
         _s.Enqueue(stopped);

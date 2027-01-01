@@ -148,8 +148,9 @@ address, an IPv6 /64), twenty times as many from everywhere together lock it for
   to one account with the right password at the very same moment, from one network, are not all let in: who comes too late is
   told to try again, and a moment later gets in.
 - Who hangs up is counted as who waits for the answer: what a refused try leaves behind is written without the request's
-  token (on a server of one's own too, `AuthModule.CountFailure`), and a right password whose sender has left gives no tries
-  back, or the next answer would tell that one of the guesses was right.
+  token (on a server of one's own too, `AuthModule.CountFailure`), and once the password was right the sign-in is finished
+  without it. Half done it would give the tries back and leave neither a session nor a line in the audit log, and the next
+  answer would tell, to nobody but the guesser, that one of the guesses was right.
 - The owner's sign-in gives back the tries of their own network only, or a stranger would learn from the others' lifting
   that the name exists; of all networks together it gives back its own try, and lifts no lock but the one that try had set.
   An administrator's unlock or new password and `iam.reset_admin` lift them all.

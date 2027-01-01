@@ -717,6 +717,8 @@ internal sealed class AiScheduler : IDisposable
                     t.Failed++;
                     foreach (var item in batch)
                         if (item.Token.IsCancellationRequested) FinishCancelled(item, now, finished);
+                        // (refused for what it asks: JSON would be asked for once more, and be refused again)
+                        else if (AsksJson(item)) Finish(item, WorkOutcome.Error, AsCallerError(r.Error), now, finished);
                         else GiveUp(item, r.Error, now, finished);
                     break;
                 default:
@@ -808,6 +810,10 @@ internal sealed class AiScheduler : IDisposable
     private static bool InTime(WorkItem item, SchedTarget t, DateTimeOffset now) =>
         item.Patience is not { } patience || t.Limiter.ClosedUntil - now <= patience;
 
+    /// <summary>JSON is asked for: an empty text is none, and only a reason to ask once more (<see cref="AiGateway"/> does, while
+    /// there is time and nobody has refused what it asks).</summary>
+    private static bool AsksJson(WorkItem item) => item is ChatWork { Request.JsonSchema: not null };
+
     /// <summary>No target is left that would take the call, or no time: it ends with the last error, or with the answer an earlier
     /// attempt kept in case no other model has a better one (<see cref="WorkItem.HasResult"/>: a model that wrote nothing). A
     /// provider that refused the text itself is told all the same: the person can change it.</summary>
@@ -870,7 +876,7 @@ internal sealed class AiScheduler : IDisposable
     {
         if (item.TimedOut)
         {
-            if (item.HasResult)
+            if (item.HasResult && !AsksJson(item))
             {
                 GiveUp(item, null, now, finished);
                 return;

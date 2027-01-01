@@ -237,7 +237,7 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         }, CancellationToken.None);
     }
 
-    private static object Daily => new { every = "day", at = Jalali.ToTehran(DateTime.UtcNow).AddMinutes(30).ToString("HH:mm", CultureInfo.InvariantCulture) };
+    private static object Daily(DateTime at) => new { every = "day", at = Jalali.ToTehran(at).ToString("HH:mm", CultureInfo.InvariantCulture) };
     private static object Monthly => new { every = "month", at = "09:00", jalaliDay = Jalali.Parts(DateTime.UtcNow.AddDays(20)).Day };
 
     /// <summary>A report sent to them as they chose, its first run waiting in the queue.</summary>
@@ -269,7 +269,7 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var people = await Readers("early", 1);
         // in half an hour, and in weeks: by then the clean-up has deleted what was cancelled, and the round could not tell it from a
         // run that was lost
-        foreach (var (title, schedule, days) in new[] { ("وام‌ها، لغوشده پیش از وقت", Daily, 1), ("وام‌ها، لغوشده هفته‌ها پیش از وقت", Monthly, 29) })
+        foreach (var (title, schedule, days) in new[] { ("وام‌ها، لغوشده پیش از وقت", Daily(DateTime.UtcNow.AddMinutes(30)), 1), ("وام‌ها، لغوشده هفته‌ها پیش از وقت", Monthly, 29) })
         {
             var id = await Scheduled(title, schedule, people);
             var (job, at) = await CancelRun(id);
@@ -286,16 +286,23 @@ public class JobStepsTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     public async Task ARunLeftOfAnEarlierTimeDoesNotStandForTheOneThatWasCancelled()
     {
         var people = await Readers("moved", 1);
-        // once a month, and then every day: the month's run stays in the queue, and will deliver nothing when its time comes
-        var id = await Scheduled("وام‌ها، ماهانه و بعد روزانه", Monthly, people);
-        await (await fx.Client("rpt_analyst")).PutJson($"/api/reports/schedules/{id}", new { schedule = Daily, recipients = people.Select(p => new { type = "user", id = p }).ToArray() });
-        var (_, at) = await CancelRun(id);
-        await Look();
-        var after = await After(id);
-        Assert.Equal(("skipped", at.AddDays(1), 1), (after.Status, after.Next, after.Queued));
-        // and where nothing is missing the round changes nothing
-        await Look();
-        Assert.Equal(after, await After(id));
+        var soon = DateTime.UtcNow.AddMinutes(30);
+        foreach (var (title, first, then) in new[] { ("وام‌ها، ماهانه و بعد روزانه", Monthly, Daily(soon)), ("وام‌ها، یک دقیقه دیرتر", Daily(soon), Daily(soon.AddMinutes(1))) })
+        {
+            var id = await Scheduled(title, first, people);
+            var earlier = (await After(id)).Next;
+            await (await fx.Client("rpt_analyst")).PutJson($"/api/reports/schedules/{id}", new { schedule = then, recipients = people.Select(p => new { type = "user", id = p }).ToArray() });
+            // the run of the earlier time stays in the queue, and delivers nothing when it comes
+            Assert.Equal("stale", (await Run(Payload((id, earlier)))).Result!["skipped"]!.ToString());
+            var (_, at) = await CancelRun(id);
+            await Look();
+            var after = await After(id);
+            Assert.Equal(("skipped", at.AddDays(1), 1), (after.Status, after.Next, after.Queued));
+            // and where nothing is missing the round changes nothing
+            await Look();
+            Assert.Equal(after, await After(id));
+        }
+        Assert.Equal([0], (await Deliveries(Guid.Empty, people)).Sent);
     }
 
     [DbFact]
